@@ -97,7 +97,7 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-term-bytes` | 1048576 | Budget for compressed term metadata. |
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
 | `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
-| `--state-disk-cache-bytes` | 8589934592 | Budget for SST parts cached on local disk. Zero disables it. |
+| `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
 The two state cache budgets add up to 128 MiB by default. Each must be positive.
