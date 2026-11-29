@@ -8,20 +8,24 @@ the `benchmark` arguments of each case.
 ## Summary
 
 - **Overall:** 49 of 60 cases reach 95% of etcd throughput or more. Before the cache, 47 did.
-  All 354 runs completed with no request errors.
+  All 330 runs of the 60 cases completed. One case had request errors: see `put-v65536` below.
 - **Random reads of 1M keys:** `big-get-l`, `big-get-s`, and `big-get-cold` went from 0.05x to
   0.07x of etcd, to 0.40x to 0.45x (about 15k to 19k ops/s, against 37k to 42k). Gets now read
   SST blocks from the local disk, not from the object store.
 - **Watch catch-up:** 0.71x to 0.75x of etcd, up from 0.31x to 0.52x. `big-scan-1000` went from
   0.93x to 1.08x.
 - **Block cache size:** a 512 MiB block cache raises `big-get-l` to about 24.6k ops/s (0.67x).
-  1 GiB adds almost nothing, so block cache size does not explain the rest of the gap. Without
-  the disk cache, a 1 GiB block cache reaches only 3.4k to 5.2k ops/s.
+  1 GiB gives about 10% more (27.0k on average, two runs each). The `big-get-cold` ranges of
+  512 MiB and 1 GiB overlap. Without the disk cache, a 1 GiB block cache reaches only 3.4k to
+  5.2k ops/s.
 - **Regression in `big-put`:** 0.98x of etcd, down from 1.27x. Device writes per Put rose from
   3.0 KB to 5.2 KB, and server CPU per Put by 31%. The cache writes a copy of each new SST from
   flushes and compactions. `put-v4096` also lost 20% of its earlier throughput.
 - **Large-value Puts:** `put-v4096`, `put-v16384`, `put-v65536`, and `put-v4096-snap100k` stay at
   0.47x to 0.63x of etcd. The cause is not known yet.
+- **Request errors in `put-v65536`:** `slatedb-etcd` rejected 4,630 of 45,000 Puts (10.29%) with
+  `Unavailable: too many pending requests`: 0, 2,898, and 1,732 in the three runs. etcd rejected
+  none.
 - **Other cases:** small reads and writes stay at 1.0x to 1.8x of etcd. `r3-off-rl-1x1`, three
   members with one client doing linearizable reads, stays at 0.75x.
 
@@ -41,6 +45,11 @@ the `benchmark` arguments of each case.
   tables show medians. "Ratio" is `slatedb-etcd` ops/s divided by etcd ops/s. "Before cache" is
   the same ratio on `2f1fb8f`.
 - RSS is the peak resident set size of the server processes during the load.
+- The 354 harness runs are the 330 runs of the 60 cases and 24 `slatedb-etcd` runs of a worker
+  sweep that this report does not show.
+- `compact-latency` times one compaction, then runs a single range request. Its ops/s are of
+  that one range, not of the compaction. The compaction took 9.32 ms on etcd and 8.73 ms on
+  `slatedb-etcd` (medians).
 - Rate-limited cases (`rate-put-*`, `long-put*`) are capped at the target rate. Their p99
   latency matters more than the throughput.
 - The harness is a local script on the benchmark host and is not in this repository. The TSV
@@ -193,6 +202,8 @@ Latency and peak memory:
 | compact-latency |  |  | 116 | 307 |
 | put-v4096-snap100k | 107.73 | 149.91 | 182 | 560 |
 
-Empty latency cells are cases where the tool reports no per-request latency. The `watch-mem-*`
-and `watch-catchup-*` rows show the rate that the tool reports for those commands.
+`put-v65536` had 10.29% failed requests on `slatedb-etcd`; see the summary. Empty latency cells
+are cases where the tool reports no per-request latency. The `watch-mem-*` and `watch-catchup-*`
+rows show the rate that the tool reports for those commands. The `compact-latency` row is the
+range after the compaction; see the method.
 
