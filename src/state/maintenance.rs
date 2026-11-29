@@ -196,7 +196,9 @@ impl StateMachine {
         if compact >= 0 {
             let mut scan = hash_rows(self.applied_state(), revision).await?;
             while let Some(row) = scan.next().await.map_err(KvError::storage)? {
-                let user_key = hash_record_key(&row.value).map_err(KvError::storage)?;
+                let user_key = hash_record_key(&row.value)
+                    .map_err(KvError::storage)?
+                    .into_owned();
                 let main = hash_main(&row.key)?;
                 if pending && main <= compact {
                     survivors.insert(user_key.clone(), row.key.clone());

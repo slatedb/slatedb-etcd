@@ -456,7 +456,7 @@ impl Stream {
         if !compacted.is_empty() {
             // Build the cancellations, release the view, then send. The next page takes a new
             // view for the other watchers.
-            let mut responses = vec![];
+            let mut responses = Vec::with_capacity(compacted.len());
             for id in compacted {
                 self.remove(id);
                 responses.push(WatchResponse {
@@ -1162,8 +1162,15 @@ async fn send_events(
         if !response.events.is_empty() && response.encoded_len() + event.encoded_len() > 1024 * 1024
         {
             response.fragment = true;
-            send(tx, response.clone()).await?;
-            response.events.clear();
+            let events = std::mem::take(&mut response.events);
+            send(
+                tx,
+                WatchResponse {
+                    events,
+                    ..response.clone()
+                },
+            )
+            .await?;
         }
         response.events.push(event);
     }

@@ -3,6 +3,8 @@
 //!
 //! Put and Watch write these rows. HashKV and physical compaction read them.
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use prost::Message;
 
@@ -54,7 +56,7 @@ pub(crate) fn hash_record(key: &[u8], kv: &[u8]) -> Vec<u8> {
 /// A decoded hash record.
 enum HashRecord<'a> {
     /// The CRC-32C and length of a `KeyValue` encoding.
-    Digest { key: Vec<u8>, crc: u32, len: u64 },
+    Digest { key: &'a [u8], crc: u32, len: u64 },
     /// The full bytes of a `KeyValue` encoding.
     Full(&'a [u8]),
 }
@@ -66,7 +68,7 @@ fn parse_hash_record(record: &[u8]) -> Result<HashRecord<'_>> {
             "unsupported hash record"
         );
         return Ok(HashRecord::Digest {
-            key: record[DIGEST_HEADER..].to_vec(),
+            key: &record[DIGEST_HEADER..],
             crc: u32::from_be_bytes(record[2..6].try_into()?),
             len: u64::from_be_bytes(record[6..14].try_into()?),
         });
@@ -75,10 +77,10 @@ fn parse_hash_record(record: &[u8]) -> Result<HashRecord<'_>> {
 }
 
 /// Return the user key of a hash record.
-pub(crate) fn hash_record_key(record: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn hash_record_key(record: &[u8]) -> Result<Cow<'_, [u8]>> {
     Ok(match parse_hash_record(record)? {
-        HashRecord::Digest { key, .. } => key,
-        HashRecord::Full(bytes) => HashUserKey::decode(bytes)?.key,
+        HashRecord::Digest { key, .. } => Cow::Borrowed(key),
+        HashRecord::Full(bytes) => Cow::Owned(HashUserKey::decode(bytes)?.key),
     })
 }
 
@@ -133,6 +135,10 @@ mod tests {
             let expected = (crc32c::crc32c_append(seed, &kv), kv.len() as u64);
             let digest = hash_record(&key, &kv);
             assert_eq!(digest[..2], [DIGEST, DIGEST_V1]);
+            assert!(matches!(
+                hash_record_key(&digest).unwrap(),
+                Cow::Borrowed(_)
+            ));
             for record in [digest, kv.clone()] {
                 assert_eq!(hash_append(seed, &record).unwrap(), expected);
                 assert_eq!(hash_record_key(&record).unwrap(), key);
@@ -144,7 +150,7 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec();
-        assert_eq!(hash_record_key(&tombstone).unwrap(), b"gone");
+        assert_eq!(hash_record_key(&tombstone).unwrap().as_ref(), b"gone");
         assert_eq!(
             hash_append(seed, &tombstone).unwrap(),
             (

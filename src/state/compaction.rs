@@ -643,10 +643,9 @@ impl<R: StateRead> Reader<'_, R> {
             }
         }
         // Transactions record later changes at higher sub-revisions.
-        let mut prefix = HASH.to_vec();
-        prefix.extend_from_slice(&version.revision.to_be_bytes());
-        prefix.push(b'_');
-        let mut scan = self.db.scan_under(&prefix, &Default::default()).await?;
+        // The revision prefix ends after the eight revision bytes and the separator.
+        let prefix = &key[..HASH.len() + 9];
+        let mut scan = self.db.scan_under(prefix, &Default::default()).await?;
         while let Some(row) = scan.next().await? {
             if (row.key.len() == HASH.len() + 18) == version.tombstone && matches(&row.value)? {
                 batch.delete_known(row.key, row.value.len());
