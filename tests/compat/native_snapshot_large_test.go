@@ -94,6 +94,11 @@ func TestNativeSnapshotStreamsLargeState(t *testing.T) {
 	// Flush the loaded rows first. The save would otherwise also pay for that memtable flush.
 	_, err = source.http(1, "/checkpoint", map[string]any{})
 	require.NoError(t, err)
+	// Compact them too. Background compactions of the loaded rows hold their SST upload buffers in
+	// memory, about 100 MiB on S3, and would count against the save (#157). Defragment returns
+	// after the data is one sorted run, so no compaction runs during the save.
+	_, err = api.Defragment(ctx, source.addresses[0])
+	require.NoError(t, err)
 	save := func(name string) (string, time.Duration) {
 		file := filepath.Join(t.TempDir(), name)
 		started := time.Now()
@@ -115,8 +120,8 @@ func TestNativeSnapshotStreamsLargeState(t *testing.T) {
 	require.Greater(t, info.Size(), int64(mib)<<20)
 	if linux {
 		_, peak := processMemory(t, pid)
-		// No bound yet: on S3 the save adds about 100 MiB to RSS (#157).
 		t.Logf("server RSS %d MiB before, peak %d MiB during the save", baseline>>20, peak>>20)
+		require.Less(t, peak-baseline, int64(64)<<20)
 	}
 
 	// Writes do not wait for a save. Pause a save after its first MiB: a Put completes
