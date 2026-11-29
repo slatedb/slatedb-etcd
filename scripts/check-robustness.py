@@ -3,7 +3,6 @@
 
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from reporting import write_report
+from reporting import sha256, write_report
 from rustfs_fixture import shared_store
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +28,7 @@ def main():
     binary, directory = args.binary.resolve(), args.results_dir.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     report = {"created_at": datetime.now(timezone.utc).isoformat(), "passed": True,
-              "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+              "binary_sha256": sha256(binary),
               "jepsen_requested": args.jepsen, "runs": []}
     # All seeds run their clusters of three members on one RustFS server. A failed start must
     # not leave an earlier passed report.

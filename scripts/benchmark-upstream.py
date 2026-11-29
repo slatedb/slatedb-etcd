@@ -140,7 +140,10 @@ def run_case(case, target, args, tools, source_revision, repeat):
         finally:
             if not result["passed"]:
                 for log in directory.glob("member-*.log"):
-                    Path(f"{prefix}-{log.name}").write_bytes(log.read_bytes()[-16000:])
+                    with log.open("rb") as source:
+                        size = source.seek(0, 2)
+                        source.seek(max(0, size - 16000))
+                        Path(f"{prefix}-{log.name}").write_bytes(source.read(16000))
     return result
 
 

@@ -4,13 +4,12 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 
-from reporting import write_report
+from reporting import sha256, write_report
 from rustfs_fixture import shared_store
 
 
@@ -36,7 +35,7 @@ def main():
     log.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "binary_sha256": sha256(binary),
         "reference_etcd": "3.6.5",
         "client": "go.etcd.io/etcd/client/v3 v3.6.5",
         "go": subprocess.check_output(["go", "version"], text=True).strip(),

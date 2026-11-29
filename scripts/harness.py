@@ -4,7 +4,6 @@
 import argparse
 import concurrent.futures
 import http.client
-import hashlib
 import json
 import math
 import os
@@ -20,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from reporting import write_report
+from reporting import sha256, write_report
 from rustfs_fixture import shared_args, shared_store, unique_prefix
 
 
@@ -381,7 +380,7 @@ def run_cluster(args, root, extra, store):
     cluster = Cluster(args.binary.resolve(), root, args.snapshot_every, extra)
     report = {"mode": args.mode, "host": platform.platform(), "machine": platform.machine(),
               "created_at": datetime.now(timezone.utc).isoformat(), "logical_cpus": os.cpu_count(),
-              "binary_sha256": hashlib.sha256(cluster.binary.read_bytes()).hexdigest(),
+              "binary_sha256": sha256(cluster.binary),
               "python": sys.version, "run_directory": str(root), "binary": str(cluster.binary),
               "deployment": "three processes on one host and disk; loopback HTTP; shared state "
               "mode on one local RustFS server", "object_store": store,

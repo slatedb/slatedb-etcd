@@ -4,7 +4,6 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,7 @@ import threading
 import time
 import urllib.request
 
-from reporting import write_pending, write_report
+from reporting import sha256, write_pending, write_report
 from rustfs_fixture import shared_args, shared_store, unique_prefix
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -383,7 +382,7 @@ def benchmark(args, kinds, store, report):
     if args.baseline_binary:
         binaries["baseline"] = args.baseline_binary.resolve()
     for kind in kinds:
-        report["binaries"][kind] = hashlib.sha256(binaries[kind].read_bytes()).hexdigest()
+        report["binaries"][kind] = sha256(binaries[kind])
     for repeat in range(args.repeat):
         shuffled = cases.copy()
         random.Random(args.seed+repeat).shuffle(shuffled)
