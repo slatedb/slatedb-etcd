@@ -17,6 +17,7 @@ Use `tmp/test-results/` for local output unless you intend to update a retained 
 | `latency.json`, `latency-with-snapshots.json` | Original local JSON benchmarks |
 | `before-background-snapshots.json` | An earlier failed benchmark kept for comparison |
 | `performance/shared-state.md`, `.jsonl` | Shared state mode compared with replicated mode |
+| `performance/etcd-comparison.md`, `.tsv` | 60 gRPC cases against etcd v3.6.5 |
 
 Read `passed`, `complete`, and `leaf_counts` where present.
 A parent Go test can pass while a child skips. Do not add overlapping profile counts together.

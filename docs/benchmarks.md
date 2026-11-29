@@ -4,6 +4,8 @@
 
 Run these commands from the repository root.
 
+See the [etcd comparison](../results/performance/etcd-comparison.md) for 60 gRPC cases against
+etcd v3.6.5 on Linux, with the SST disk cache.
 See the [quorum Put report](../results/performance/quorum-put/README.md) for slow-leader latency,
 Linux CPU cost, and native macOS comparisons.
 See the [read and apply report](../results/performance/linux-batch-apply.md) for the earlier Linux
