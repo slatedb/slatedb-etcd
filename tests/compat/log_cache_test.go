@@ -21,14 +21,18 @@ func TestBoundedLogCacheRecoversLaggingFollower(t *testing.T) {
 			c := newCluster(t, args...)
 			leader := c.leader()
 			offline := leader%3 + 1
-			c.stop(offline)
+			// A follower that restarts can adopt a newer shared base and skip the log. A running
+			// follower that is cut off must read the missing entries from the leader.
+			c.cutOff(offline, true)
 			api := client(t, []string{c.addresses[leader-1]})
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			value := strings.Repeat("x", 32*1024)
+			var last int64
 			for n := 0; n < 12; n++ {
-				_, err := api.Put(ctx, "cache-recovery", value)
+				reply, err := api.Put(ctx, "cache-recovery", value)
 				require.NoError(t, err)
+				last = reply.Header.Revision
 			}
 			before, err := c.http(leader, "/status", nil)
 			require.NoError(t, err)
@@ -44,7 +48,7 @@ func TestBoundedLogCacheRecoversLaggingFollower(t *testing.T) {
 				"delay_ms": delay, "fail": fail,
 			})
 			require.NoError(t, err)
-			c.start(offline)
+			c.cutOff(offline, false)
 			if fail {
 				require.Eventually(t, func() bool {
 					_, err := c.http(leader, "/status", nil)
@@ -75,7 +79,9 @@ func TestBoundedLogCacheRecoversLaggingFollower(t *testing.T) {
 			recovered := client(t, []string{c.addresses[offline-1]})
 			require.Eventually(t, func() bool {
 				result, err := recovered.Get(ctx, "cache-recovery", clientv3.WithSerializable())
-				return err == nil && len(result.Kvs) == 1 && string(result.Kvs[0].Value) == value
+				// All Puts write the same value, so the revision shows that the last one applied.
+				return err == nil && len(result.Kvs) == 1 && string(result.Kvs[0].Value) == value &&
+					result.Kvs[0].ModRevision == last
 			}, 10*time.Second, 20*time.Millisecond)
 			for id := 1; id <= 3; id++ {
 				state, err := c.http(id, "/status", nil)
