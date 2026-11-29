@@ -110,6 +110,10 @@ random read of data larger than the block cache goes to the object store. On a 1
 benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A block cache
 that holds the read set raised it to about 27k ops/s.
 
+The budget is per member, on the volume of the data directory. Leave space for the Raft log
+beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
+it does not delete the files that are already in `sst-cache`.
+
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.
 Small writes therefore keep more log between truncations, and each synced flush covers about one

@@ -1167,10 +1167,19 @@ async fn disk_cache(
             .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
             .with_cache_on_flush(true)
             .with_cache_on_compaction(true)
+            // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
+            // part files open by default.
+            .with_max_open_file_handles(DISK_CACHE_FILES)
+            // A periodic scan task keeps the cache and its open files alive after the store
+            // closes. The scan at open still runs, and the member evicts by the bytes it caches.
+            .with_scan_interval(None)
             .build()
             .await?;
     Ok(cached)
 }
+
+/// Open part files of the SST disk cache.
+const DISK_CACHE_FILES: usize = 64;
 
 /// The directory of the SST disk cache in the data directory.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
