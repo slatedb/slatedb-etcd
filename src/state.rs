@@ -129,6 +129,9 @@ pub struct StateCache {
     pub meta_bytes: u64,
     /// Budget for current rows of linearizable point reads. Zero disables the row cache.
     pub row_bytes: u64,
+    /// Budget for SST parts on local disk, under `<data-dir>/sst-cache`. Zero disables the disk
+    /// cache, so every SST read that misses the memory cache goes to the object store.
+    pub disk_bytes: u64,
 }
 
 impl Default for StateCache {
@@ -137,6 +140,7 @@ impl Default for StateCache {
             block_bytes: 64 * 1024 * 1024,
             meta_bytes: 64 * 1024 * 1024,
             row_bytes: 64 * 1024 * 1024,
+            disk_bytes: 0,
         }
     }
 }

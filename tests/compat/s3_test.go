@@ -129,12 +129,13 @@ func TestS3Recovery(t *testing.T) {
 		defer server.Close()
 		proxies[id].url = server.URL
 	}
+	// The proxies fail SST reads, so members read SSTs from the store and not from a disk cache.
 	c := newClusterConfigured(t, 3, func(c *cluster) {
 		// A cut-off member needs a log truncation to get a snapshot. See truncateLog.
 		c.snapshotEvery = 10
 		prefix := "compat/" + filepath.Base(c.root)
 		c.memberStore = func(id int) []string { return storeFlags(proxies[id].url, bucket, prefix) }
-	}, "--snapshot-min-bytes", "0")
+	}, "--snapshot-min-bytes", "0", "--state-disk-cache-bytes", "0")
 	check := func() {
 		t.Helper()
 		for _, address := range c.addresses {

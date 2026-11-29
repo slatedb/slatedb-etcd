@@ -1147,6 +1147,34 @@ pub(crate) struct Handles {
     pub opened: Arc<Opened>,
 }
 
+/// Put a cache of SST parts on local disk in front of `store`. The writer and every base of the
+/// member read through it. SSTs never change, so a cached part stays valid. SlateDB reads
+/// manifests and other objects without a cache tag, so these reads skip the cache.
+///
+/// SlateDB 0.18 deprecates `CachedObjectStore` for `slatedb_mirror::ObjectStoreMirror`. The mirror
+/// keeps every SST of the database on disk and has no size bound, so this cache stays for now.
+async fn disk_cache(
+    store: Arc<dyn ObjectStore>,
+    dir: &std::path::Path,
+    bytes: u64,
+) -> Result<Arc<dyn ObjectStore>> {
+    if bytes == 0 {
+        return Ok(store);
+    }
+    #[allow(deprecated)]
+    let cached =
+        slatedb::cached_object_store::CachedObjectStore::builder(dir.join(DISK_CACHE), store)
+            .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
+            .with_cache_on_flush(true)
+            .with_cache_on_compaction(true)
+            .build()
+            .await?;
+    Ok(cached)
+}
+
+/// The directory of the SST disk cache in the data directory.
+pub(crate) const DISK_CACHE: &str = "sst-cache";
+
 impl StateMachine {
     /// Bind the data directory `dir` to its namespace in `config`, and open the shared state
     /// with the quota and the store ID of the cluster claim.
@@ -1176,7 +1204,8 @@ impl StateMachine {
             }
             None => options.clone(),
         };
-        Self::open_shared(bound.store, &bound.root, cluster, cache, &options).await
+        let store = disk_cache(bound.store, dir, cache.disk_bytes).await?;
+        Self::open_shared(store, &bound.root, cluster, cache, &options).await
     }
 
     /// Open the shared state of the cluster at `root` in `store`. See the module comment.

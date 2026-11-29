@@ -13,6 +13,7 @@ const COLD: crate::state::StateCache = crate::state::StateCache {
     block_bytes: 1,
     meta_bytes: 1,
     row_bytes: 0,
+    disk_bytes: 0,
 };
 
 const HEADER: Header = Header {

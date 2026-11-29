@@ -176,6 +176,10 @@ struct Args {
     /// Budget for current rows of linearizable point reads, in bytes. Zero disables the row cache.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     state_row_cache_bytes: u64,
+    /// Budget for SST parts cached on local disk under `<data-dir>/sst-cache`, in bytes. New SSTs
+    /// go to the cache when they are written. Zero disables the disk cache.
+    #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
+    state_disk_cache_bytes: u64,
     /// Logical quota in bytes. Zero selects 2 GiB. A negative value disables the quota.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     quota_backend_bytes: i64,
@@ -288,6 +292,7 @@ async fn run(args: Args) -> Result<()> {
             block_bytes: args.state_block_cache_bytes,
             meta_bytes: args.state_meta_cache_bytes,
             row_bytes: args.state_row_cache_bytes,
+            disk_bytes: args.state_disk_cache_bytes,
         },
         quota_bytes: args.quota_backend_bytes,
         quota_warning_fraction: args.quota_warning_fraction,

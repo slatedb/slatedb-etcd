@@ -346,6 +346,7 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         block_bytes: 1,
         meta_bytes: 1,
         row_bytes: 0,
+        disk_bytes: 0,
     };
     let server = crate::server::Server::start(config).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
@@ -675,6 +676,7 @@ async fn a_failed_base_open_is_retried_on_an_idle_member() {
         block_bytes: 1,
         meta_bytes: 1,
         row_bytes: 0,
+        disk_bytes: 0,
     };
     let mut state = StateMachine::open_shared(faults.clone(), "root", "test", cache, &options)
         .await
@@ -735,6 +737,7 @@ async fn the_base_advances_under_a_stream_of_announcements() {
         block_bytes: 1,
         meta_bytes: 1,
         row_bytes: 0,
+        disk_bytes: 0,
     };
     let mut state = StateMachine::open_shared(faults.clone(), "root", "test", cache, &options)
         .await

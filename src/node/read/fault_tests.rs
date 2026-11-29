@@ -17,9 +17,9 @@ use tokio_stream::StreamExt;
 /// The tests that count corrupt reads run one at a time, so each sees only its own count.
 pub(crate) static COUNTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A replicated member on `faults` with no block, metadata, or row cache. Each read of a
-/// flushed row then reads the store.
-fn config(dir: &std::path::Path, faults: &Arc<FaultStore>) -> ServerConfig {
+/// A member on `faults` with no block, metadata, or row cache. Without a disk cache, each read of
+/// a flushed row then reads the store.
+fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> ServerConfig {
     let mut config = ServerConfig::single_node(
         dir,
         crate::object::Config::Test(faults.clone(), "root".into()),
@@ -28,6 +28,7 @@ fn config(dir: &std::path::Path, faults: &Arc<FaultStore>) -> ServerConfig {
         block_bytes: 1,
         meta_bytes: 1,
         row_bytes: 0,
+        disk_bytes,
     };
     config
 }
@@ -36,7 +37,18 @@ fn config(dir: &std::path::Path, faults: &Arc<FaultStore>) -> ServerConfig {
 /// again with empty caches. Each value fills its own SST block, so a read of a key that no
 /// earlier read touched loads its block from the store.
 async fn flushed(dir: &std::path::Path, faults: &Arc<FaultStore>) -> (Server, KvClient<Channel>) {
-    let server = Server::start(config(dir, faults)).await.unwrap();
+    flushed_with(dir, faults, 0).await
+}
+
+/// `flushed` with a disk cache of `disk_bytes`.
+async fn flushed_with(
+    dir: &std::path::Path,
+    faults: &Arc<FaultStore>,
+    disk_bytes: u64,
+) -> (Server, KvClient<Channel>) {
+    let server = Server::start(config(dir, faults, disk_bytes))
+        .await
+        .unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let body = r#"{"operations":[{"op":"put","key":"d","value":"diagnostic"}]}"#;
     let (code, reply) = http(&server, "POST", "/kv", body).await;
@@ -58,7 +70,9 @@ async fn flushed(dir: &std::path::Path, faults: &Arc<FaultStore>) -> (Server, Kv
         .await
         .unwrap();
     server.shutdown().await.unwrap();
-    let server = Server::start(config(dir, faults)).await.unwrap();
+    let server = Server::start(config(dir, faults, disk_bytes))
+        .await
+        .unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let kv = KvClient::new(connect(&server).await);
     (server, kv)
@@ -130,6 +144,27 @@ async fn a_failed_object_read_fails_only_its_request() {
         let reply = kv.range(request.clone()).await.unwrap().into_inner();
         assert!(!reply.kvs.is_empty(), "{request:?}");
     }
+    server.shutdown().await.unwrap();
+}
+
+/// The member writes each new SST to its disk cache, and the cache stays across a restart. Reads
+/// of flushed rows then succeed while every SST GET of the store fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed_with(dir.path(), &faults, 64 << 20).await;
+    assert!(dir.path().join(crate::state::shared::DISK_CACHE).is_dir());
+    faults.set(FAIL_SST_GET);
+    for request in [
+        range("k1", "", false),
+        range("k", "l", false),
+        range("k2", "", true),
+    ] {
+        let reply = kv.range(request.clone()).await.unwrap().into_inner();
+        assert!(!reply.kvs.is_empty(), "{request:?}");
+    }
+    faults.set(0);
     server.shutdown().await.unwrap();
 }
 

@@ -97,11 +97,18 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-term-bytes` | 1048576 | Budget for compressed term metadata. |
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
 | `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
+| `--state-disk-cache-bytes` | 8589934592 | Budget for SST parts cached on local disk. Zero disables it. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
 The two state cache budgets add up to 128 MiB by default. Each must be positive.
 Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
 metadata is about 2% of live SST data.
+
+The disk cache keeps SST parts in `sst-cache` under the data directory. The member writes each new
+SST to it, and reads that miss the memory caches use it before the object store. Without it, a
+random read of data larger than the block cache goes to the object store. On a 1M-key random-read
+benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A block cache
+that holds the read set raised it to about 27k ops/s.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.

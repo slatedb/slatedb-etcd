@@ -12,6 +12,7 @@ const COLD: StateCache = StateCache {
     block_bytes: 1,
     meta_bytes: 1,
     row_bytes: 0,
+    disk_bytes: 0,
 };
 
 /// A large value fills its own SST block, so a load of the base reads several blocks.
