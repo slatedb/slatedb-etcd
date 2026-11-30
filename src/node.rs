@@ -275,6 +275,8 @@ pub struct Node {
     read_executor: read::executor::Executor,
     /// The ReadIndex reads, the queued reads, and the revision waits. See `read::table`.
     reads: read::table::ReadIndexTable,
+    /// ReadIndex requests that other members forwarded to this leader. See `read::peer`.
+    peer_reads: read::peer::PeerReads,
     state: AppliedState,
     worker: Worker,
     /// The submitted apply jobs, the delivered commit index, and the queued state reads. See
@@ -566,6 +568,7 @@ impl Node {
             log: ready::pipeline::LogPipeline::new(),
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
+            peer_reads: Default::default(),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,
