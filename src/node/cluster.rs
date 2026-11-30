@@ -120,6 +120,7 @@ impl Node {
             id: format!("publish-{id}"),
             request: C::Publish { id, client_urls },
             credentials: crate::auth::Credentials::default(),
+            max_learners: None,
         };
         let data = command.encode()?;
         if self.raw.store().admits(
@@ -162,7 +163,11 @@ impl Node {
             self.state.auth.admin(&credentials)
         };
         let checked = permission
-            .and_then(|()| self.state.members.validate(&request))
+            .and_then(|()| {
+                self.state
+                    .members
+                    .validate(&request, self.options.max_learners)
+            })
             .and_then(|()| self.check_membership(&request))
             .and_then(|()| self.check_write_proof(&request));
         if let Err(error) = checked {
@@ -171,11 +176,13 @@ impl Node {
             })?));
             return Ok(());
         }
+        let max_learners = matches!(request, C::Add(_)).then_some(self.options.max_learners);
         self.propose(
             RaftCommand::Cluster {
                 id: uuid::Uuid::new_v4().to_string(),
                 request,
                 credentials,
+                max_learners,
             },
             response,
         )
@@ -550,6 +557,7 @@ mod tests {
             id: uuid::Uuid::new_v4().to_string(),
             request,
             credentials: Default::default(),
+            max_learners: None,
         };
         node.propose(command, tx).unwrap();
         settle(node).await;

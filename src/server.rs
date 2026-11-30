@@ -63,6 +63,8 @@ pub struct ServerConfig {
     pub auto_compaction: Option<crate::compactor::Retention>,
     pub auth_token: String,
     pub strict_reconfiguration: bool,
+    /// The most learners that a member add can leave. The leader's value applies.
+    pub max_learners: u32,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
@@ -134,6 +136,7 @@ impl ServerConfig {
             auto_compaction: None,
             auth_token: "simple".into(),
             strict_reconfiguration: true,
+            max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -339,6 +342,7 @@ impl Server {
                 quota_warning_fraction: config.quota_warning_fraction,
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
+                max_learners: config.max_learners,
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,

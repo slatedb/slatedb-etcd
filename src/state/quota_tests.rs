@@ -170,6 +170,7 @@ async fn quota_matches_scan_across_state_changes() {
                 ..Default::default()
             }),
             &credentials,
+            None,
         )
         .await
         .unwrap()
@@ -184,6 +185,7 @@ async fn quota_matches_scan_across_state_changes() {
                 client_urls: vec!["http://127.0.0.1:2379".into()],
             },
             &credentials,
+            None,
         )
         .await
         .unwrap()

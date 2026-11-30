@@ -57,6 +57,7 @@ impl StateMachine {
         index: u64,
         request: &crate::cluster::Command,
         credentials: &crate::auth::Credentials,
+        max_learners: Option<u32>,
     ) -> Result<Outcome<serde_json::Value>> {
         ensure!(index == self.applied + 1, "non-contiguous cluster apply");
         let allowed = if matches!(
@@ -80,15 +81,18 @@ impl StateMachine {
             })?,
             None => self.members.as_ref().clone(),
         };
-        let result = allowed.and_then(|()| members.validate(request)).map(|()| {
-            members.apply(request);
-            let mut response = serde_json::json!({"header": mvcc::header(self.revision),
+        let max_learners = max_learners.unwrap_or(crate::cluster::DEFAULT_MAX_LEARNERS);
+        let result = allowed
+            .and_then(|()| members.validate(request, max_learners))
+            .map(|()| {
+                members.apply(request);
+                let mut response = serde_json::json!({"header": mvcc::header(self.revision),
                 "members": members.members.values().collect::<Vec<_>>()});
-            if let crate::cluster::Command::Add(member) = request {
-                response["member"] = serde_json::json!(member);
-            }
-            response
-        });
+                if let crate::cluster::Command::Add(member) = request {
+                    response["member"] = serde_json::json!(member);
+                }
+                response
+            });
         // Stage the membership until the batch is stored. A failed store then leaves the
         // membership of the applied prefix. The size count takes the length of the row read
         // above, so it reads nothing.

@@ -458,6 +458,7 @@ async fn a_removed_member_loses_its_record() {
             id: uuid::Uuid::new_v4().to_string(),
             request,
             credentials: Default::default(),
+            max_learners: None,
         };
         node.propose(command, tx).unwrap();
         settle(node).await;

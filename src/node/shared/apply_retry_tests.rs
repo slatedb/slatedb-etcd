@@ -337,10 +337,16 @@ async fn a_membership_change_reads_its_row_once() {
     let admin = crate::auth::Credentials::default();
     let dir = tempfile::tempdir().unwrap();
     let mut state = StateMachine::open_test(dir.path()).await.unwrap();
-    state.apply_cluster(1, &voter(7), &admin).await.unwrap();
+    state
+        .apply_cluster(1, &voter(7), &admin, None)
+        .await
+        .unwrap();
     let reads = || crate::state::quota::SIZE_READS.with(std::cell::Cell::get);
     let before = reads();
-    let outcome = state.apply_cluster(2, &voter(8), &admin).await.unwrap();
+    let outcome = state
+        .apply_cluster(2, &voter(8), &admin, None)
+        .await
+        .unwrap();
     outcome.result.unwrap();
     assert_eq!(reads(), before, "the size count read the members row again");
     assert!(state.members.members.contains_key(&8));
@@ -520,6 +526,7 @@ async fn a_corrupt_members_row_holds_apply() {
         id: "6".into(),
         request: crate::cluster::Command::Remove(9),
         credentials: Default::default(),
+        max_learners: None,
     };
     worker.submit(entries(vec![entry(6, change)])).unwrap();
     let preempt = preempt_when_held(&worker, 6, 6);

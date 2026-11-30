@@ -617,6 +617,7 @@ async fn every_entry_kind_matches_in_a_shared_cluster() {
         id: id.into(),
         request,
         credentials: Default::default(),
+        max_learners: None,
     };
     use crate::cluster::Command as C;
     let url = format!("http://127.0.0.1:{}", 2479 + follower);

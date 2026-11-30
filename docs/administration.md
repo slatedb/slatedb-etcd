@@ -55,7 +55,10 @@ See [remote storage](remote-storage.md). Certificate reload remains future work.
 ## Member changes
 
 MemberAdd, MemberAddAsLearner, MemberUpdate, MemberRemove, and MemberPromote use the official API.
-Use a learner when replacing or adding a server. The service allows one learner at a time.
+Use a learner when replacing or adding a server. `--max-learners` sets how many learners the
+membership can hold, one by default as in etcd. The leader's value applies to each add.
+Unlike an etcd learner, a learner here serves linearizable reads and Watch, so extra learners
+can serve reads. A learner copies no state when it joins.
 
 1. Add its peer URL with `etcdctl member add NAME --learner --peer-urls=URL`.
 2. Start the new process with the returned member ID, `--join`, and the same cluster ID.

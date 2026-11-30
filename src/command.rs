@@ -194,6 +194,37 @@ mod tests {
     }
 
     /// An announcement keeps its coverage.
+    /// A cluster entry without `max_learners`, as earlier builds wrote it, still decodes, and a
+    /// command without a limit encodes as before.
+    #[test]
+    fn a_cluster_entry_carries_the_learner_limit_only_when_set() {
+        let old = br#"{"Cluster":{"id":"a","request":{"Remove":9},"credentials":{}}}"#;
+        let decoded: RaftCommand = serde_json::from_slice(old).unwrap();
+        assert!(matches!(
+            decoded,
+            RaftCommand::Cluster {
+                max_learners: None,
+                ..
+            }
+        ));
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert!(encoded["Cluster"].get("max_learners").is_none());
+        let limited = RaftCommand::Cluster {
+            id: "b".into(),
+            request: crate::cluster::Command::Remove(9),
+            credentials: Default::default(),
+            max_learners: Some(3),
+        };
+        let data = limited.encode().unwrap();
+        assert!(matches!(
+            RaftCommand::decode(&data).unwrap(),
+            RaftCommand::Cluster {
+                max_learners: Some(3),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn a_view_checkpoint_decodes_its_coverage() {
         let command = RaftCommand::ViewCheckpoint {

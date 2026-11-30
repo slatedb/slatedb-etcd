@@ -823,10 +823,11 @@ async fn apply_into(
             RaftCommand::Cluster {
                 request,
                 credentials,
+                max_learners,
                 ..
             } => {
                 let mut outcome = state
-                    .apply_cluster(entry.index, request, credentials)
+                    .apply_cluster(entry.index, request, credentials, *max_learners)
                     .await?;
                 if outcome.result.is_err() {
                     if let Some(change) = &mut change {
@@ -1140,6 +1141,7 @@ mod tests {
                     id: "cluster".into(),
                     request: crate::cluster::Command::List(MemberListRequest::default()),
                     credentials: credentials(),
+                    max_learners: None,
                 })],
             ),
             (

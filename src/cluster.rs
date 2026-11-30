@@ -7,6 +7,9 @@ use tonic::Code;
 
 pub const KEY: &[u8] = b"etcd/members";
 
+/// etcd's default for `--max-learners`.
+pub const DEFAULT_MAX_LEARNERS: u32 = 1;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     pub members: BTreeMap<u64, Member>,
@@ -105,7 +108,9 @@ impl Store {
         ))
     }
 
-    pub fn validate(&self, request: &Command) -> Result<(), KvError> {
+    /// Check `request` against this membership. A member add may leave at most `max_learners`
+    /// learners.
+    pub fn validate(&self, request: &Command, max_learners: u32) -> Result<(), KvError> {
         let missing = || KvError::new(Code::NotFound, "member not found");
         match request {
             Command::List(_) => (),
@@ -117,7 +122,8 @@ impl Store {
                     return Err(KvError::new(Code::AlreadyExists, "member ID already exist"));
                 }
                 self.check_urls(member.id, &member.peer_ur_ls)?;
-                if member.is_learner && self.members.values().any(|m| m.is_learner) {
+                let learners = self.members.values().filter(|m| m.is_learner).count();
+                if member.is_learner && learners >= max_learners as usize {
                     return Err(KvError::new(
                         Code::FailedPrecondition,
                         "too many learner members in cluster",

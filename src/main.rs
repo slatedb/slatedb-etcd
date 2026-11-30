@@ -199,6 +199,9 @@ struct Args {
     /// Reject member changes that would violate the quorum health checks.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict_reconfig_check: bool,
+    /// The most learners that the membership can hold, as etcd's flag. The leader's value applies.
+    #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_LEARNERS)]
+    max_learners: u32,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -302,6 +305,7 @@ async fn run(args: Args) -> Result<()> {
         )?,
         auth_token: args.auth_token,
         strict_reconfiguration: args.strict_reconfig_check,
+        max_learners: args.max_learners,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
         view_max_age: args.view_max_age,

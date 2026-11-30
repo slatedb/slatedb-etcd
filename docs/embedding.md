@@ -92,6 +92,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `join`, `restore_snapshot` | Select member join or native restore. They cannot both be enabled. |
 | `view_max_age` | Set the age of the oldest unflushed write that starts a checkpoint. |
 | `strict_reconfiguration` | Enable quorum health checks for membership changes. |
+| `max_learners` | Most learners that a member add can leave; 1 by default, as in etcd. |
 
 Start all initial members before waiting for readiness.
 A three-voter group needs two available voters.

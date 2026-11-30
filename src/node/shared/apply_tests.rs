@@ -206,6 +206,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         id: "22".into(),
         request,
         credentials: Default::default(),
+        max_learners: None,
     }
     .encode()
     .unwrap();

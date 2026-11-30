@@ -63,6 +63,7 @@ async fn held_member(dir: &std::path::Path) -> Node {
         id: "5".into(),
         request,
         credentials: Default::default(),
+        max_learners: None,
     }
     .encode()
     .unwrap();

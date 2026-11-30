@@ -170,6 +170,9 @@ pub struct NodeOptions {
     /// Automatic compaction retention. `None` disables automatic compaction.
     pub auto_compaction: Option<crate::compactor::Retention>,
     pub strict_reconfiguration: bool,
+    /// The most learners that a member add can leave. Each proposal carries it, so apply uses
+    /// the proposer's value on every member.
+    pub max_learners: u32,
     pub join: bool,
     pub client_peers: BTreeMap<u64, String>,
     pub transport: crate::tls::Transport,

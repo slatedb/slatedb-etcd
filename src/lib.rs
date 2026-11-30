@@ -100,6 +100,10 @@ pub enum RaftCommand {
         id: String,
         request: cluster::Command,
         credentials: auth::Credentials,
+        /// The proposer's `--max-learners`, set on a member add. Apply checks the add against it,
+        /// so every member reaches the same result. An entry without it allows one learner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_learners: Option<u32>,
     },
     Maintenance {
         id: String,

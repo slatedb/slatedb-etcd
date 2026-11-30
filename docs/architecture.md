@@ -11,7 +11,8 @@ Build an etcd v3 compatible service with Raft commit durability and a SlateDB st
 Keep object writes off the normal commit path. Preserve recovery of acknowledged writes.
 Validate correctness before making claims about latency, cost, or deployment readiness.
 
-The current service has one Raft group, a configurable voter set, and one optional learner.
+The current service has one Raft group, a configurable voter set, and up to `--max-learners`
+learners, one by default.
 It uses `raft-rs`, `raft-engine`, and SlateDB. It does not embed TiKV or use PD.
 
 The CLI and Rust hosts use one `server::Server` lifecycle.
