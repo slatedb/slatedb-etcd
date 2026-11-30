@@ -107,9 +107,7 @@ impl PreparedCheckpoint {
         File::open(dir)?.sync_all()?;
         crate::failpoint::hit("checkpoint-file-before-reference");
 
-        // The longest reference also has a compressed length and a generation.
-        let mut reference = Vec::with_capacity(29);
-        reference.extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+        let mut reference = (self.data.len() as u64).to_le_bytes().to_vec();
         reference.extend_from_slice(&self.checksum.to_le_bytes());
         if let Some(len) = self.compressed_len {
             reference.extend_from_slice(&len.to_le_bytes());
@@ -118,10 +116,8 @@ impl PreparedCheckpoint {
             reference.push(GENERATION_TAG);
             reference.extend_from_slice(&generation.to_le_bytes());
         }
-        let metadata = Snapshot {
-            data: Vec::new(),
-            metadata: snapshot.metadata.clone(),
-        };
+        let mut metadata = snapshot.clone();
+        metadata.data = Vec::new();
         batch.put_value::<ProstCodec, _>(GROUP, SNAPSHOT.to_vec(), &metadata)?;
         batch.put(GROUP, REFERENCE.to_vec(), reference)?;
         Ok(id)

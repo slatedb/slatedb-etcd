@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import select
 import signal
 import subprocess
 
-from reporting import sha256, write_report
+from reporting import write_report
 
 spec = importlib.util.spec_from_file_location(
     "benchmark", Path(__file__).with_name("benchmark-etcd.py"))
@@ -109,7 +110,7 @@ def main():
     subprocess.run(["go", "build", "-mod=readonly", "-o", str(tools / "benchmark"),
                     "./cmd/benchmark"], cwd=benchmark.ROOT / "tests/compat", check=True)
     binary = args.binary.resolve()
-    report["binary_sha256"] = sha256(binary)
+    report["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     report["perf_version"] = subprocess.check_output(["perf", "version"], text=True).strip()
     args.read_requests, args.seed, args.timeout_seconds = None, 42, 600
     args.quota_bytes = 2 * 1024**3

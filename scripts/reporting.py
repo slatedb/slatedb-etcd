@@ -1,20 +1,11 @@
 """Write portable reports without workstation paths."""
 
-import hashlib
 import json
 from pathlib import Path
 import re
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def portable(value):

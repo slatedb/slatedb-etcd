@@ -182,16 +182,16 @@ fn validate_op(request: &RequestOp, budget: usize) -> KvResult<()> {
     Ok(())
 }
 
-type Intervals<'a> = (BTreeSet<&'a [u8]>, Vec<(&'a [u8], &'a [u8])>);
+type Intervals = (BTreeSet<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>);
 
 // Puts must be disjoint on each possible path. Overlapping deletes are allowed.
-fn intervals(ops: &[RequestOp]) -> KvResult<Intervals<'_>> {
+fn intervals(ops: &[RequestOp]) -> KvResult<Intervals> {
     let mut puts = BTreeSet::new();
     let mut deletes = vec![];
     let duplicate = || KvError::invalid("duplicate key given in txn request");
     for op in ops {
         if let Some(Op::RequestDeleteRange(d)) = &op.request {
-            deletes.push((d.key.as_slice(), d.range_end.as_slice()));
+            deletes.push((d.key.clone(), d.range_end.clone()));
         }
     }
     for op in ops {
@@ -213,8 +213,7 @@ fn intervals(ops: &[RequestOp]) -> KvResult<Intervals<'_>> {
     }
     for op in ops {
         if let Some(Op::RequestPut(p)) = &op.request {
-            if !puts.insert(p.key.as_slice()) || deletes.iter().any(|(a, b)| contains(&p.key, a, b))
-            {
+            if !puts.insert(p.key.clone()) || deletes.iter().any(|(a, b)| contains(&p.key, a, b)) {
                 return Err(duplicate());
             }
         }

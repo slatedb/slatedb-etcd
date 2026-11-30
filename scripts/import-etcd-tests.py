@@ -3,12 +3,11 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
-
-from reporting import sha256
 
 PIN = "a0614505aff9b8ff469e9c59c2d979a5936d13f4"
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +32,7 @@ def main():
         (target / name).write_text("//go:build upstream\n\n" +
                                   content.replace("package common\n", "package compat\n", 1))
         copied.append({"source": str(path.relative_to(source)), "target": name,
-                       "sha256": sha256(path)})
+                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
     path = source / "tests/framework/integration/integration.go"
     text = path.read_text()
     license_header = text[:text.index("package integration")]
@@ -59,7 +58,7 @@ import (
         subprocess.run(["git", "apply", "--unidiff-zero",
                         str(ROOT / "tests/upstream" / patch)], cwd=ROOT, check=True)
     copied.append({"source": str(path.relative_to(source)), "target": "upstream_client_test.go",
-                   "sha256": sha256(path)})
+                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
     tests = []
     imported_sources = {item["source"] for item in copied}
     for path in sorted(source.rglob("*_test.go")):

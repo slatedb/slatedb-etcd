@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from reporting import sha256, write_pending
+from reporting import write_pending
 
 ROOT = Path(__file__).resolve().parents[1]
 # The server environment that `shared_store` exports, and that nested runners reuse.
@@ -44,6 +44,14 @@ PACKAGES = {
     ("Linux", "aarch64"): ("linux-aarch64-gnu",
                            "fde8485aa2580ad774ba8588b0b51b68790ff28677fb27024ea68d8ab2be8e00"),
 }
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def install(directory):

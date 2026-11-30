@@ -369,7 +369,7 @@ impl StateScan for SharedScan<'_> {
             if self.after.as_ref().is_none_or(|after| after.as_ref() < key) {
                 self.after = None;
                 if self.start.as_slice() < key {
-                    key.clone_into(&mut self.start);
+                    self.start = key.to_vec();
                 }
             }
             self.overlay_done = false;
@@ -412,11 +412,8 @@ impl StateRead for SharedView {
     ) -> Result<SharedScan<'_>, slatedb::Error> {
         let base = match &self.base.reader {
             Some(reader) => Some(
-                self.bounded(Box::pin(reader.scan_with_options(
-                    range.start.as_slice()..range.end.as_slice(),
-                    options,
-                )))
-                .await?,
+                self.bounded(Box::pin(reader.scan_with_options(range.clone(), options)))
+                    .await?,
             ),
             None => None,
         };

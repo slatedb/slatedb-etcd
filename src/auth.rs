@@ -158,20 +158,20 @@ impl Store {
             return Ok(());
         }
         let user = &self.users[name];
-        let mut grants = user
+        let mut ranges: Vec<_> = user
             .roles
             .iter()
             .filter_map(|r| self.roles.get(r))
             .flatten()
-            .filter(|p| p.perm_type == 2 || p.perm_type == i32::from(write));
+            .filter(|p| p.perm_type == 2 || p.perm_type == i32::from(write))
+            .collect();
+        ranges.sort_by(|a, b| a.key.cmp(&b.key));
         if end.is_empty() {
-            if grants.any(|p| covers(p, key)) {
+            if ranges.iter().any(|p| covers(p, key)) {
                 return Ok(());
             }
         } else {
             // A point covers [key, key + NUL). Merge adjacent grants before checking the request.
-            let mut ranges: Vec<_> = grants.collect();
-            ranges.sort_by(|a, b| a.key.cmp(&b.key));
             let mut covered = key.to_vec();
             for p in ranges {
                 if p.key > covered {
