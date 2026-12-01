@@ -11,6 +11,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         overlay_max_bytes: 1 << 30,
         view_retention: Default::default(),
         restore: None,
+        raft_timing: RaftTiming::default(),
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
@@ -2239,6 +2240,51 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
         .deadline(8)
         .saturating_duration_since(Instant::now());
     assert!(remaining <= Duration::from_secs(60), "{remaining:?}");
+}
+
+/// With a 500 ms heartbeat and a 5 s election timeout, a grant gets etcd's minimum TTL of
+/// 1.5 election timeouts, and a new leader extends inherited deadlines by the longest
+/// randomized election timeout of that timing.
+#[tokio::test]
+async fn lease_timing_follows_a_slow_raft_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    let timing = RaftTiming::new(500, 5000).unwrap();
+    let mut node = leader_node_with(dir.path(), |options| options.raft_timing = timing).await;
+    assert_eq!(node.raw.raft.election_timeout(), 10);
+    assert_eq!(node.promote_extend(), Duration::from_secs(10));
+
+    for (id, ttl, granted) in [(7, 1, 8), (8, -5, 8), (9, 8, 8), (10, 60, 60)] {
+        let (tx, reply) = oneshot::channel();
+        node.handle(
+            Event::Lease(LeaseCommand::Grant { id, ttl }, tx),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+        commit_with_peer(&mut node).await;
+        let value = reply.await.unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<LeaseReply> = serde_json::from_value(value).unwrap();
+        match outcome.result.unwrap() {
+            LeaseReply::Grant(response) => assert_eq!(response.ttl, granted, "lease {id}"),
+            _ => panic!("expected a Grant reply"),
+        }
+        assert_eq!(node.state.leases[&id].ttl, granted);
+    }
+
+    // A new leader of this timing grants the full TTL plus 10 s.
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term + 1, 2);
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.sync_lease_deadlines();
+    let remaining = node
+        .lease_clock
+        .deadline(7)
+        .saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        "{remaining:?}"
+    );
 }
 
 #[tokio::test]

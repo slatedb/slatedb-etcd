@@ -62,7 +62,7 @@ impl Node {
     /// next leader then adds this extension to each inherited deadline. A renewal is cancelled when
     /// it finishes more than this extension after its proof, so it cannot outlive that deadline.
     pub(super) fn promote_extend(&self) -> Duration {
-        TICK * (2 * self.raw.raft.election_timeout()) as u32
+        self.options.raft_timing.tick() * (2 * self.raw.raft.election_timeout()) as u32
     }
 
     pub(super) fn expire_leases(&mut self) -> Result<()> {
