@@ -726,11 +726,16 @@ impl Worker {
         self.task.as_ref().unwrap().abort_handle()
     }
 
+    /// Tests: run the next queued job. Checkpoint opens that earlier jobs started finish first,
+    /// so the job's base switch does not depend on how fast an open task ran.
     #[cfg(test)]
     pub async fn step(&mut self) -> Result<Option<Completion>> {
         let (executor, jobs) = self.manual.as_mut().context("worker is not manual")?;
         match jobs.try_recv() {
-            Ok(work) => Ok(Some(executor.execute(work).await?)),
+            Ok(work) => {
+                executor.state.settle_opens().await;
+                Ok(Some(executor.execute(work).await?))
+            }
             Err(mpsc::error::TryRecvError::Empty) => Ok(None),
             Err(error) => Err(error.into()),
         }
