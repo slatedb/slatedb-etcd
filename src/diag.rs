@@ -90,6 +90,15 @@ pub static APPLY_JOB: Stat = Stat::new("apply");
 pub static OBJ_PUT: Stat = Stat::new("oput");
 /// Object store GET (to the first byte).
 pub static OBJ_GET: Stat = Stat::new("oget");
+/// Oversleep of a 10 ms tokio sleep: runtime scheduling lag.
+pub static SCHED: Stat = Stat::new("sched");
+/// Node loop select branches: events, peers, log completion, apply completion, writer, read, tick.
+pub static B_EVENTS: Stat = Stat::new("b_ev");
+pub static B_LOG: Stat = Stat::new("b_log");
+pub static B_APPLY: Stat = Stat::new("b_apl");
+pub static B_WRITER: Stat = Stat::new("b_wr");
+pub static B_READ: Stat = Stat::new("b_rd");
+pub static B_TICK: Stat = Stat::new("b_tick");
 
 pub static OBJ_PUT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Writes rejected at admission (`too many pending requests`, backlog full).
@@ -130,7 +139,26 @@ pub fn start() {
             .name("diag".into())
             .spawn(report)
             .expect("diag thread");
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async {
+                loop {
+                    let t = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    SCHED.observe(t.elapsed().saturating_sub(Duration::from_millis(10)));
+                }
+            });
+        }
     });
+}
+
+/// User plus system CPU of this process in clock ticks.
+fn cpu_ticks() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let rest = s.rsplit(')').next().unwrap_or("");
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // After the comm field: state is index 0, utime 11, stime 12.
+    f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
 }
 
 /// Device counters of the disk that holds the working directory: sectors written, write
@@ -179,10 +207,17 @@ fn report() {
         &APPLY_JOB,
         &OBJ_PUT,
         &OBJ_GET,
+        &SCHED,
+        &B_EVENTS,
+        &B_LOG,
+        &B_APPLY,
+        &B_WRITER,
+        &B_READ,
+        &B_TICK,
     ];
     let mut paused = 0u32;
     let mut last = Instant::now();
-    let (mut d0, mut h0) = (disk(), host());
+    let (mut d0, mut h0, mut c0) = (disk(), host(), cpu_ticks());
     loop {
         std::thread::sleep(Duration::from_millis(50));
         if APPLY_PAUSED.load(Relaxed) {
@@ -201,7 +236,7 @@ fn report() {
             line.push(' ');
             line.push_str(&s.take());
         }
-        let (d1, h1) = (disk(), host());
+        let (d1, h1, c1) = (disk(), host(), cpu_ticks());
         let causes: Vec<String> = CAUSES
             .iter()
             .map(|c| c.swap(0, Relaxed).to_string())
@@ -225,7 +260,8 @@ fn report() {
             (h1[1] - h0[1]) / 1000,
             (h1[2] - h0[2]) / 1000,
         ));
-        (d0, h0) = (d1, h1);
+        line.push_str(&format!(" cpu={:.2}", (c1 - c0) as f64 / 100.0));
+        (d0, h0, c0) = (d1, h1, c1);
         paused = 0;
         eprintln!("{line}");
     }

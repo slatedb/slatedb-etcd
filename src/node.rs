@@ -721,23 +721,40 @@ impl Node {
                 _ = tokio::time::sleep_until(
                     self.compact_ready_at.unwrap_or_else(Instant::now).into()
                 ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
-                _ = ticks.tick() => self.tick()?,
-                persisted = self.log_worker.next() => { self.complete_log(persisted?)?; }
+                _ = ticks.tick() => {
+                    let b = Instant::now();
+                    self.tick()?;
+                    crate::diag::B_TICK.since(b);
+                }
+                persisted = self.log_worker.next() => {
+                    let b = Instant::now();
+                    self.complete_log(persisted?)?;
+                    crate::diag::B_LOG.since(b);
+                }
                 _ = self.compact_plan.changed() => {}
                 target = self.compaction.next(), if self.compaction.active() => {
                     self.finish_compaction_flush(target?)?;
                 }
-                completed = self.worker.next() => { self.complete_apply(completed?)?; }
+                completed = self.worker.next() => {
+                    let b = Instant::now();
+                    self.complete_apply(completed?)?;
+                    crate::diag::B_APPLY.since(b);
+                }
                 event = shared::next(&mut self.writer) => {
+                    let b = Instant::now();
                     if let shared::WriterEvent::Failed(error) = event {
                         return Err(error);
                     }
+                    crate::diag::B_WRITER.since(b);
                 }
                 read = self.read_executor.next(|query| self.reads.live(query)),
                     if self.read_executor.len() > 0 => {
+                    let b = Instant::now();
                     self.complete_read(read?)?;
+                    crate::diag::B_READ.since(b);
                 }
                 event = events.recv() => {
+                    let diag_b = Instant::now();
                     let Some(event) = event else { return Ok(()); };
                     let peer = matches!(
                         event,
@@ -757,6 +774,7 @@ impl Node {
                         let Ok(event) = events.try_recv() else { break; };
                         self.handle(event, &mut step_responses).await?;
                     }
+                    crate::diag::B_EVENTS.since(diag_b);
                 }
                 // A closed peer queue disables this branch. Batch frames like client events.
                 Some(event) = peers.recv() => {
