@@ -216,10 +216,14 @@ func TestVersionEndpoint(t *testing.T) {
 	refs, _ := referenceProcesses(t, 1)
 	c := newClusterSize(t, 1)
 	targets := []healthTarget{{name: "etcd", endpoint: refs[0]}, {name: "slatedb-etcd", endpoint: c.addresses[0]}}
+	// etcd reports storage 3.5.0 until it raises the storage version shortly after it starts.
+	// Compare the settled reply.
+	settled := `{"etcdserver":"3.6.5","etcdcluster":"3.6.0","storage":"3.6.0"}`
+	require.Eventually(t, func() bool {
+		return getHTTP(t, http.MethodGet, refs[0], "/version").Body == settled
+	}, 30*time.Second, 50*time.Millisecond)
 	requireSameHTTP(t, targets, http.MethodGet, "/version")
 	requireSameHTTP(t, targets, http.MethodPost, "/version")
-	require.Equal(t, `{"etcdserver":"3.6.5","etcdcluster":"3.6.0","storage":"3.6.0"}`,
-		getHTTP(t, http.MethodGet, refs[0], "/version").Body)
 }
 
 // TestHTTPReadyzLearner checks that a learner fails /readyz/non_learner from its start, also
