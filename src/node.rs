@@ -606,6 +606,8 @@ impl Node {
     /// One logical tick. A leader that this tick elects proposes its term-start entries before
     /// the `Publish` of this member.
     fn tick(&mut self) -> Result<()> {
+        crate::diag::overlay(self.state.view.2);
+        crate::diag::waiting(self.waiting_proposals.len());
         self.tick_raft()?;
         self.retry_reads();
         self.tick_apply_pause();
@@ -765,8 +767,10 @@ impl Node {
                     }
                 }
             }
+            let diag_turn = Instant::now();
             self.log.add_peer_waiters(step_responses);
             self.drive_ready().await?;
+            crate::diag::LOOP.since(diag_turn);
             self.sync_lease_deadlines();
             self.expire_pending();
             self.finish_revision_waiters();
@@ -1203,6 +1207,9 @@ impl Node {
                     self.put_proposals.bytes(),
                 ),
         ];
+        for (diag, hit) in crate::diag::CAUSES.iter().zip(causes) {
+            diag.fetch_add(u64::from(hit), std::sync::atomic::Ordering::Relaxed);
+        }
         for (count, hit) in self.backlog_rejects.iter_mut().zip(causes) {
             *count += u64::from(hit);
         }

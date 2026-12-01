@@ -314,7 +314,10 @@ impl Executor {
     /// Run one job. See `apply_retrying` for a storage error of a read.
     async fn execute(&mut self, work: Work) -> Result<Completion> {
         // Box the inner jobs. Their futures are large, and DST runs them on a test stack.
-        Box::pin(self.execute_once(work)).await
+        let diag_start = std::time::Instant::now();
+        let result = Box::pin(self.execute_once(work)).await;
+        crate::diag::APPLY_JOB.since(diag_start);
+        result
     }
 
     /// Rebuild the state from the newest checkpoint at or below `applied`, and replay the local

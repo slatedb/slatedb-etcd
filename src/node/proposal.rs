@@ -63,7 +63,6 @@ impl Waiting {
         self.requests.is_empty()
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.requests.len()
     }
@@ -103,6 +102,7 @@ impl Node {
             return Ok(());
         }
         if self.pending.len() + self.put_proposals.clients.len() >= 1024 || self.overlay_full() {
+            crate::diag::REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = response.send(Err(self.error("too many pending requests")));
             return Ok(());
         }
@@ -132,6 +132,7 @@ impl Node {
         if waiting.requests.len() >= MAX_WAITING
             || waiting.bytes + data.capacity() > MAX_WAITING_BYTES
         {
+            crate::diag::REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             response.error(self.error("state apply backlog is full"));
             return;
         }
@@ -164,6 +165,10 @@ impl Node {
                 break;
             }
             let waiting = self.waiting_proposals.requests.pop_front().unwrap();
+            crate::diag::DEFER.observe(
+                self.request_timeout
+                    .saturating_sub(waiting.expires.saturating_duration_since(Instant::now())),
+            );
             self.waiting_proposals.bytes -= waiting.data.capacity();
             if waiting.response.is_closed() {
                 continue;

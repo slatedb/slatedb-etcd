@@ -15,6 +15,7 @@ use slatedb::object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode,
 pub(crate) mod cluster_claim;
 #[cfg(test)]
 pub(crate) mod faults;
+mod diag_store;
 
 use cluster_claim::Claimed;
 
@@ -138,6 +139,10 @@ impl S3 {
     }
 
     pub fn store(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(diag_store::DiagStore(self.store_inner()?)))
+    }
+
+    fn store_inner(&self) -> Result<Arc<dyn ObjectStore>> {
         // Read credential settings only. Endpoint and TLS policy come from validated options.
         let mut builder = AmazonS3Builder::new();
         for name in [

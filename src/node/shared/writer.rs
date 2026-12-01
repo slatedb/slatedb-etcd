@@ -581,6 +581,7 @@ impl Writer {
             // A dropped base explains a pause only. Any way out of the pause ends its report.
             self.rejected.clear();
         }
+        crate::diag::APPLY_PAUSED.store(self.paused, std::sync::atomic::Ordering::Relaxed);
         self.paused
     }
 

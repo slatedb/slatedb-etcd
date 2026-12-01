@@ -5,6 +5,7 @@ mod crc;
 mod error;
 pub use batch::WriteBatch;
 
+pub mod diag;
 pub mod api;
 pub mod auth;
 pub mod cluster;

@@ -368,9 +368,15 @@ impl Service {
     ) -> Result<Response<R>, Status> {
         let credentials = credentials(&request);
         let forwarded = is_forwarded(&request);
-        let reply = self
-            .execute(op(request.into_inner()), forwarded, credentials)
-            .await?;
+        crate::diag::start();
+        let diag_start = std::time::Instant::now();
+        let op = op(request.into_inner());
+        let write = !matches!(op, Op::RequestRange(_));
+        let reply = self.execute(op, forwarded, credentials).await;
+        if write {
+            crate::diag::GRPC_WRITE.since(diag_start);
+        }
+        let reply = reply?;
         reply
             .response
             .and_then(response)
