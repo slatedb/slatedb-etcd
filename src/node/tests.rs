@@ -2284,6 +2284,34 @@ async fn lease_timing_follows_a_slow_raft_timing() {
         .deadline(11)
         .saturating_duration_since(Instant::now());
     assert!(remaining > Duration::from_secs(7), "{remaining:?}");
+    // With Auth, KeepAlive goes through the log; its reply and TimeToLive report the minimum.
+    let logged = |lease| RaftCommand::Lease {
+        origin: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        lease,
+    };
+    for lease in [
+        LeaseCommand::KeepAlive { id: 11 },
+        LeaseCommand::TimeToLive {
+            id: 11,
+            keys: false,
+        },
+    ] {
+        let (tx, reply) = oneshot::channel();
+        node.propose(logged(lease), tx).unwrap();
+        commit_with_peer(&mut node).await;
+        let value = reply.await.unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<LeaseReply> = serde_json::from_value(value).unwrap();
+        match outcome.result.unwrap() {
+            LeaseReply::KeepAlive(response) => assert_eq!(response.ttl, 8),
+            LeaseReply::TimeToLive(response) => {
+                assert_eq!(response.granted_ttl, 8);
+                assert!((7..=8).contains(&response.ttl), "{}", response.ttl);
+            }
+            _ => panic!("unexpected reply"),
+        }
+    }
+    assert_eq!(node.state.leases[&11].ttl, 2, "the stored record stays");
 
     // A new leader of this timing grants the full TTL plus 10 s, and at least the minimum.
     let term = node.raw.raft.term;

@@ -307,15 +307,28 @@ impl Node {
                                 unreachable!()
                             }
                             Reply::Lease(mut outcome) => {
+                                // A lease stored below this member's minimum TTL lives for the
+                                // minimum, as `renew_lease` and the promotion deadline use it.
+                                let min_ttl = self.options.raft_timing.min_lease_ttl();
                                 if let Ok(response) = &mut outcome.result {
-                                    if let LeaseReply::TimeToLive(response) = response {
-                                        if response.ttl >= 0 {
-                                            if let Some(ttl) =
-                                                self.lease_clock.remaining_secs(response.id)
-                                            {
-                                                response.ttl = ttl;
+                                    match response {
+                                        LeaseReply::TimeToLive(response) => {
+                                            if response.ttl >= 0 {
+                                                if let Some(ttl) =
+                                                    self.lease_clock.remaining_secs(response.id)
+                                                {
+                                                    response.ttl = ttl;
+                                                }
+                                            }
+                                            if response.granted_ttl > 0 {
+                                                response.granted_ttl =
+                                                    response.granted_ttl.max(min_ttl);
                                             }
                                         }
+                                        LeaseReply::KeepAlive(response) if response.ttl > 0 => {
+                                            response.ttl = response.ttl.max(min_ttl);
+                                        }
+                                        _ => {}
                                     }
                                     self.fill_header(response.header_mut());
                                 }
