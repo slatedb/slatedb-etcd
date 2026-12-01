@@ -1153,7 +1153,7 @@ impl Node {
         let health = self.writer.health_report(term, self.apply_held_at);
         let body = json!({"member": self.options.id, "checkpoints": pinned, "publish": publish,
             "coverage": crate::peer::process_id(), "writer": health});
-        let client = self.options.transport.http.clone();
+        let client = self.options.transport.http();
         let identity = self.peer.clone();
         tokio::spawn(async move {
             let sent = identity
@@ -1442,7 +1442,7 @@ impl Node {
             return;
         };
         let url = format!("{}{WRITE_PROBE_ROUTE}", crate::cluster::url(address));
-        let request = self.peer.headers(self.options.transport.http.post(url));
+        let request = self.peer.headers(self.options.transport.http().post(url));
         let events = self.events.clone();
         tokio::spawn(async move {
             let replied = async {

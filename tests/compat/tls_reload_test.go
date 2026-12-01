@@ -61,7 +61,8 @@ func servedIssuer(address string, config *tls.Config) (string, error) {
 }
 
 // rejected tells whether `address` refuses the client certificate of `config`. With TLS 1.3 the
-// refusal arrives after the client's handshake, as an alert on the first read.
+// refusal arrives after the client's handshake, as an alert on the first read. The read also
+// receives session tickets for a session cache in `config`.
 func rejected(address string, config *tls.Config) bool {
 	conn, err := tls.Dial("tcp", strings.TrimPrefix(address, "https://"), config)
 	if err != nil {
@@ -111,6 +112,17 @@ func TestTLSCertificateReload(t *testing.T) {
 	newPeer := makeTLS(t, next, "peer2", "peer")
 	clientBundle := append(readFile(t, client.ca), readFile(t, newClient.ca)...)
 	peerBundle := append(readFile(t, peer.ca), readFile(t, newPeer.ca)...)
+	// A client with identities of both CAs offers the one that the listener's CA hints name.
+	both := func(first, second testTLS) *tls.Config {
+		config := trusting(t, first.config, clientBundle)
+		config.Certificates = append(config.Certificates, second.config.Certificates...)
+		return config
+	}
+	_, err = tlsClient(t, c.addresses[:1], both(newClient, client)).Put(ctx, "rotation", "second identity")
+	require.NoError(t, err)
+	// This client caches TLS sessions of the first CA.
+	resumed := trusting(t, client.config, clientBundle)
+	resumed.ClientSessionCache = tls.NewLRUClientSessionCache(4)
 
 	// Trust both CAs, then switch every member to an identity of the new CA.
 	installTLS(t, client, newClient, clientBundle)
@@ -140,14 +152,18 @@ func TestTLSCertificateReload(t *testing.T) {
 	requireServed(t, c.addresses[0], rotatedClient, "client2 CA")
 	replaceFile(t, client.cert, readFile(t, newClient.cert))
 
+	require.False(t, rejected(c.addresses[0], resumed))
+
 	// Drop the old CA. Old client certificates fail new handshakes, but the open connection works.
 	replaceFile(t, client.ca, readFile(t, newClient.ca))
 	replaceFile(t, peer.ca, readFile(t, newPeer.ca))
 	c.httpClient = &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{TLSClientConfig: newPeer.config}}
 	require.Eventually(t, func() bool {
-		return rejected(c.addresses[0], trusting(t, client.config, clientBundle))
+		return rejected(c.addresses[0], resumed)
 	}, 10*time.Second, 100*time.Millisecond, "a client certificate of the old CA still connects")
 	_, err = open.Put(ctx, "rotation", "after")
+	require.NoError(t, err)
+	_, err = tlsClient(t, c.addresses[:1], both(client, newClient)).Put(ctx, "rotation", "second identity")
 	require.NoError(t, err)
 
 	// Restart a follower. The other members dial it with their reloaded peer identities, and it

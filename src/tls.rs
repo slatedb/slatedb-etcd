@@ -5,13 +5,17 @@ mod reload;
 mod self_signed;
 
 use anyhow::{ensure, Context, Result};
+use axum::http::Uri;
 use axum::{Extension, Router};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+pub use reload::Watched;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::{self, RootCertStore};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 #[derive(Clone, Default)]
@@ -28,9 +32,9 @@ pub struct Options {
 pub struct Transport {
     /// AutoTLS peer connections, which trust any self-signed peer.
     auto_tls: Option<ClientTlsConfig>,
-    /// Mutual TLS peer connections. The identity and the CA reload when their files change.
-    peer_tls: Option<Arc<rustls::ClientConfig>>,
-    pub http: reqwest::Client,
+    /// Mutual TLS peer connections. They reload when the certificate, key, or CA files change.
+    peer_tls: Option<Arc<Watched<PeerClients>>>,
+    http: reqwest::Client,
 }
 
 #[derive(Clone)]
@@ -75,33 +79,91 @@ pub fn validate_url(address: &str, allow_remote: bool, require_tls: bool) -> Res
     Ok(())
 }
 
+/// A server TLS configuration that follows its files. See [`Watched`].
+pub type ServerTls = Watched<rustls::ServerConfig>;
+
+/// The peer clients of one version of the peer certificate, key, and CA files.
+pub struct PeerClients {
+    grpc: Arc<rustls::ClientConfig>,
+    http: reqwest::Client,
+}
+
+fn server_config(cert: &Path, key: &Path, ca: Option<&Path>) -> Result<rustls::ServerConfig> {
+    let certificates = CertificateDer::pem_file_iter(cert)
+        .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
+    let config = rustls::ServerConfig::builder();
+    let config = match ca {
+        Some(ca) => config.with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(ca)?)).build()?,
+        ),
+        None => config.with_no_client_auth(),
+    };
+    let mut config = config.with_single_cert(certificates, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn roots(ca: &Path) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(ca)
+        .with_context(|| format!("cannot read TLS CA {}", ca.display()))?
+    {
+        roots.add(cert?)?;
+    }
+    ensure!(!roots.is_empty(), "no CA certificate in {}", ca.display());
+    Ok(roots)
+}
+
+fn peer_clients(ca: &Path, cert: &Path, key: &Path) -> Result<PeerClients> {
+    let certificates = CertificateDer::pem_file_iter(cert)
+        .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots(ca)?)
+        .with_client_auth_cert(certificates, key)?;
+    let http = reqwest::Client::builder()
+        .https_only(true)
+        .tls_backend_preconfigured(config.clone())
+        .build()?;
+    let mut grpc = config;
+    grpc.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(PeerClients {
+        grpc: Arc::new(grpc),
+        http,
+    })
+}
+
 impl Options {
-    pub fn server(&self) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    /// The listener TLS configuration. It reloads when the certificate, key, or CA files change.
+    pub fn server(&self) -> Result<Option<Arc<ServerTls>>> {
         ensure!(
             self.cert.is_some() == self.key.is_some(),
             "TLS requires both certificate and key"
         );
-        let Some(cert) = &self.cert else {
+        let Some(cert) = self.cert.clone() else {
             ensure!(
                 !self.client_auth && self.ca.is_none(),
                 "TLS authentication requires a certificate"
             );
             return Ok(None);
         };
-        let identity = reload::Identity::open(cert, self.key.as_ref().unwrap())?;
-        let config = rustls::ServerConfig::builder();
-        let config = if self.client_auth {
-            let ca = self
-                .ca
-                .as_ref()
-                .context("client certificate authentication requires a CA")?;
-            config.with_client_cert_verifier(reload::ClientVerifier::open(ca)?)
+        let key = self.key.clone().unwrap();
+        let ca = if self.client_auth {
+            Some(
+                self.ca
+                    .clone()
+                    .context("client certificate authentication requires a CA")?,
+            )
         } else {
-            config.with_no_client_auth()
+            None
         };
-        let mut config = config.with_cert_resolver(identity);
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(Some(Arc::new(config)))
+        let mut paths = vec![cert.clone(), key.clone()];
+        paths.extend(ca.clone());
+        let load = move || server_config(&cert, &key, ca.as_deref());
+        Ok(Some(Arc::new(Watched::open(paths, load)?)))
     }
 
     pub fn transport(&self) -> Result<Transport> {
@@ -123,27 +185,28 @@ impl Options {
                 http,
             });
         }
-        let ca = self.ca.as_ref().context("peer TLS requires a trusted CA")?;
-        let key = self.key.as_ref().context("peer TLS requires a key")?;
-        let config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(reload::ServerVerifier::open(ca)?)
-            .with_client_cert_resolver(reload::Identity::open(self.cert.as_ref().unwrap(), key)?);
-        let http = reqwest::Client::builder()
-            .https_only(true)
-            .tls_backend_preconfigured(config.clone())
-            .build()?;
-        let mut grpc = config;
-        grpc.alpn_protocols = vec![b"h2".to_vec()];
+        let ca = self.ca.clone().context("peer TLS requires a trusted CA")?;
+        let cert = self.cert.clone().unwrap();
+        let key = self.key.clone().context("peer TLS requires a key")?;
+        let paths = vec![ca.clone(), cert.clone(), key.clone()];
+        let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key))?;
         Ok(Transport {
             auto_tls: None,
-            peer_tls: Some(Arc::new(grpc)),
-            http,
+            peer_tls: Some(Arc::new(clients)),
+            http: reqwest::Client::default(),
         })
     }
 }
 
 impl Transport {
+    /// The HTTP client for peer requests, with the current peer TLS files.
+    pub fn http(&self) -> reqwest::Client {
+        match &self.peer_tls {
+            Some(clients) => clients.current().http.clone(),
+            None => self.http.clone(),
+        }
+    }
+
     /// Peer connections use TLS.
     pub fn is_secure(&self) -> bool {
         self.auto_tls.is_some() || self.peer_tls.is_some()
@@ -158,17 +221,19 @@ impl Transport {
             !self.is_secure() || url.starts_with("https://"),
             "peer TLS cannot use a plaintext peer URL"
         );
-        if let Some(config) = &self.peer_tls {
+        if let Some(clients) = &self.peer_tls {
             // Tonic's own TLS fixes the client identity, so this connector runs the handshake
-            // with the reloading configuration. Tonic sees a plain connection.
-            let uri: axum::http::Uri = url.parse()?;
-            let host = uri.host().context("peer URL has no host")?.to_owned();
-            let port = uri.port_u16().unwrap_or(443);
-            let endpoint = Endpoint::from_shared(format!("http://{}", uri.authority().unwrap()))?
+            // with the current configuration. Tonic connects to the `http` URI, and the requests
+            // carry the `https` origin.
+            let origin: Uri = url.parse()?;
+            let authority = origin.authority().context("peer URL has no host")?.clone();
+            let host = authority.host().trim_matches(['[', ']']).to_owned();
+            let endpoint = Endpoint::from_shared(format!("http://{authority}"))?
+                .origin(origin)
                 .timeout(Duration::from_secs(10));
-            let config = config.clone();
-            let connector = tower::service_fn(move |_: axum::http::Uri| {
-                connect_tls(config.clone(), host.clone(), port)
+            let clients = clients.clone();
+            let connector = tower::service_fn(move |uri: Uri| {
+                connect_tls(clients.current().grpc.clone(), uri, host.clone())
             });
             return Ok(endpoint.connect_with_connector_lazy(connector));
         }
@@ -181,26 +246,24 @@ impl Transport {
     }
 }
 
-/// Open a TCP connection to `host` and run the TLS handshake with the current identity and CA.
+/// Connect to `uri` and run the TLS handshake for `host` with `config`. Hyper's connector tries
+/// each address family in turn, like Tonic's own connector.
 async fn connect_tls(
     config: Arc<rustls::ClientConfig>,
+    uri: Uri,
     host: String,
-    port: u16,
 ) -> std::io::Result<TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
-    let name = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
-    let server_name = rustls::pki_types::ServerName::try_from(name.clone())
+    let server_name = rustls::pki_types::ServerName::try_from(host)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let connect = async {
-        let stream = tokio::net::TcpStream::connect((name.as_str(), port)).await?;
-        stream.set_nodelay(true)?;
-        tokio_rustls::TlsConnector::from(config)
-            .connect(server_name, stream)
-            .await
-    };
-    let stream = tokio::time::timeout(Duration::from_secs(10), connect)
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(Duration::from_secs(10)));
+    let stream = tower::ServiceExt::oneshot(http, uri)
+        .await
+        .map_err(std::io::Error::other)?
+        .into_inner();
+    let handshake = tokio_rustls::TlsConnector::from(config).connect(server_name, stream);
+    let stream = tokio::time::timeout(Duration::from_secs(10), handshake)
         .await
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
@@ -208,11 +271,7 @@ async fn connect_tls(
     Ok(TokioIo::new(stream))
 }
 
-pub async fn serve(
-    listener: TcpListener,
-    app: Router,
-    tls: Option<Arc<rustls::ServerConfig>>,
-) -> Result<()> {
+pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<ServerTls>>) -> Result<()> {
     serve_until(listener, app, tls, std::future::pending()).await
 }
 
@@ -245,10 +304,9 @@ impl ConnectionService for Router {
 pub(crate) async fn serve_until<S: ConnectionService>(
     listener: TcpListener,
     app: S,
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: Option<Arc<ServerTls>>,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let permits = Arc::new(tokio::sync::Semaphore::new(1024));
     let mut connections = tokio::task::JoinSet::new();
     tokio::pin!(stop);
@@ -269,7 +327,10 @@ pub(crate) async fn serve_until<S: ConnectionService>(
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
-        let acceptor = acceptor.clone();
+        // Each connection takes the current configuration of the TLS files.
+        let acceptor = tls
+            .as_ref()
+            .map(|tls| tokio_rustls::TlsAcceptor::from(tls.current()));
         let app = app.clone();
         connections.spawn(async move {
             let _permit = permit;
@@ -340,5 +401,87 @@ mod url_tests {
         }
         assert!(validate_url("http://localhost:2379", false, false).is_err());
         assert!(validate_url("http://192.0.2.1:2379", false, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
+
+    /// Write a new CA and a peer identity that it signs to `ca`, `cert`, and `key`.
+    fn write_pki(ca: &Path, cert: &Path, key: &Path, name: &str) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{name} CA"));
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        leaf.distinguished_name.push(DnType::CommonName, "peer");
+        leaf.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let leaf_pem = leaf.signed_by(&leaf_key, &issuer).unwrap().pem();
+        for (path, data) in [
+            (ca, ca_pem),
+            (cert, leaf_pem),
+            (key, leaf_key.serialize_pem()),
+        ] {
+            let next = path.with_extension("next");
+            std::fs::write(&next, data).unwrap();
+            std::fs::rename(next, path).unwrap();
+        }
+    }
+
+    /// The peer HTTP client and a listener that requires client certificates both follow a
+    /// rotation to a new CA. After it, each side trusts only the new CA.
+    #[tokio::test]
+    async fn peer_http_client_and_listener_follow_rotated_files() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let [ca, cert, key] = ["ca.pem", "cert.pem", "key.pem"].map(|name| dir.path().join(name));
+        write_pki(&ca, &cert, &key, "first");
+        let options = Options {
+            cert: Some(cert.clone()),
+            key: Some(key.clone()),
+            ca: Some(ca.clone()),
+            client_auth: true,
+            auto_tls: None,
+        };
+        let server = options.server().unwrap().unwrap();
+        let transport = options.transport().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let app = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let task = tokio::spawn(serve(listener, app, Some(server)));
+        let get = |client: reqwest::Client| {
+            let url = url.clone();
+            async move { client.get(url).send().await.map(|r| r.status()) }
+        };
+        assert_eq!(get(transport.http()).await.unwrap(), 200);
+
+        write_pki(&ca, &cert, &key, "second");
+        tokio::time::sleep(reload::CHECK_INTERVAL + Duration::from_millis(100)).await;
+        assert_eq!(get(transport.http()).await.unwrap(), 200);
+        // A client of the first files cannot open a new connection.
+        let first = tempfile::tempdir().unwrap();
+        let [old_ca, old_cert, old_key] =
+            ["ca.pem", "cert.pem", "key.pem"].map(|name| first.path().join(name));
+        write_pki(&old_ca, &old_cert, &old_key, "first");
+        let stale = peer_clients(&old_ca, &old_cert, &old_key).unwrap().http;
+        assert!(get(stale).await.is_err());
+        task.abort();
     }
 }
