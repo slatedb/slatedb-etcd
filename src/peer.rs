@@ -228,15 +228,7 @@ pub(crate) async fn transport_to(
             }
         }
         if first.get_msg_type() == MessageType::MsgSnapshot {
-            spawn_snapshot(
-                &transport.http().await,
-                &url,
-                &identity,
-                first,
-                &traffic,
-                &events,
-                peer,
-            );
+            spawn_snapshot(&transport, &url, &identity, first, &traffic, &events, peer);
             continue;
         }
         let mut client =
@@ -292,7 +284,7 @@ pub(crate) async fn transport_to(
             loop {
                 if acknowledged == sent {
                     if let Some(message) = snapshot.take() {
-                        spawn_snapshot(&transport.http().await, &url, &identity, message, &traffic, &events, peer);
+                        spawn_snapshot(&transport, &url, &identity, message, &traffic, &events, peer);
                     }
                 }
                 tokio::select! {
@@ -360,7 +352,7 @@ pub(crate) async fn transport_to(
 /// Send a snapshot in its own task. The follower copies the checkpoint objects before it
 /// replies, so the request can take minutes. Heartbeats continue on the stream meanwhile.
 fn spawn_snapshot(
-    client: &reqwest::Client,
+    transport: &crate::tls::Transport,
     url: &str,
     identity: &Identity,
     message: Message,
@@ -368,9 +360,11 @@ fn spawn_snapshot(
     events: &mpsc::Sender<Event>,
     peer: u64,
 ) {
-    let (client, url, identity) = (client.clone(), url.to_owned(), identity.clone());
+    let (transport, url, identity) = (transport.clone(), url.to_owned(), identity.clone());
     let (traffic, events) = (traffic.clone(), events.clone());
     tokio::spawn(async move {
+        // The task picks the HTTP client: a TLS file check must not delay the heartbeats.
+        let client = transport.http().await;
         let sent = post_snapshot(&client, &url, &identity, message, &traffic).await;
         report(&events, peer, true, sent).await;
     });
