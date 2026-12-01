@@ -363,10 +363,20 @@ impl Source {
                     .insert("min_compaction_sources".into(), "1000000".into());
             }
         }
+        // EXPERIMENT (G1): run the compactor and its worker on a small low-priority runtime.
+        let mut settings = settings;
+        let compactor = settings.compactor_options.take().map(|options| {
+            slatedb::CompactorBuilder::new(self.state(), self.store.clone())
+                .with_options(options)
+                .with_runtime(compaction_runtime())
+        });
         let mut builder = Db::builder(self.state(), self.store.clone())
             .with_db_cache(self.cache.clone(), 0)
             .with_settings(settings)
             .with_block_cache_policy(block_cache_policy());
+        if let Some(compactor) = compactor {
+            builder = builder.with_compactor_builder(compactor);
+        }
         if let Some(clock) = clock {
             builder = builder.with_system_clock(clock);
         }
@@ -1461,4 +1471,41 @@ impl StateMachine {
             shared.overlay.bytes(),
         )
     }
+}
+
+/// EXPERIMENT (G1): a runtime for SlateDB compaction. `G1_COMPACT_THREADS` (default 2) worker
+/// threads at nice `G1_COMPACT_NICE` (default 10). Zero threads keeps the caller's runtime.
+fn compaction_runtime() -> tokio::runtime::Handle {
+    static RUNTIME: std::sync::LazyLock<Option<tokio::runtime::Runtime>> =
+        std::sync::LazyLock::new(|| {
+            let threads: usize = std::env::var("G1_COMPACT_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            if threads == 0 {
+                return None;
+            }
+            let nice: i32 = std::env::var("G1_COMPACT_NICE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
+            Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(threads)
+                    .thread_name("slatedb-compact")
+                    .on_thread_start(move || {
+                        // SAFETY: setpriority on the calling thread only.
+                        unsafe {
+                            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as u32, nice);
+                        }
+                    })
+                    .enable_all()
+                    .build()
+                    .expect("compaction runtime"),
+            )
+        });
+    RUNTIME
+        .as_ref()
+        .map(|r| r.handle().clone())
+        .unwrap_or_else(tokio::runtime::Handle::current)
 }
