@@ -638,6 +638,12 @@ impl Simulation {
     }
 
     async fn propose(&mut self) {
+        self.submit();
+        self.drive().await;
+    }
+
+    /// Send one client Put to the leader without driving the members.
+    fn submit(&mut self) {
         let Some(leader) = self.leader() else {
             return;
         };
@@ -671,7 +677,6 @@ impl Simulation {
             value,
             reply: rx,
         });
-        self.drive().await;
     }
 
     async fn assert_acknowledged(&self, id: u64) {
@@ -1244,13 +1249,17 @@ impl Simulation {
                         let limit = node.options.overlay_max_bytes;
                         node.options.overlay_max_bytes = 0;
                         let held = node.overlay_full();
+                        let waiting = node.waiting_proposals.len();
+                        let last = node.raw.raft.raft_log.last_index();
+                        // All three writes arrive in one turn, so no base switch comes between.
                         for _ in 0..3 {
-                            sim.propose().await;
+                            sim.submit();
                         }
                         let node = sim.nodes.get_mut(&leader).unwrap();
                         if held {
                             node.drive_ready().await.unwrap();
-                            assert!(node.waiting_proposals.len() >= 3, "seed {seed}");
+                            assert_eq!(node.waiting_proposals.len(), waiting + 3, "seed {seed}");
+                            assert_eq!(node.raw.raft.raft_log.last_index(), last, "seed {seed}");
                         }
                         node.options.overlay_max_bytes = limit;
                         sim.trace.push(format!("overlay held {held}"));
