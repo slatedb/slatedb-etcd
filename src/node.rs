@@ -30,6 +30,7 @@ pub(crate) const MAX_APPLY_BARRIERS: usize = apply::MAX_QUERIES;
 pub(crate) const WIDE_READ_LIMIT: Duration = Duration::from_secs(60);
 mod cache;
 pub use cache::LogMemory;
+pub use cache::MAX_ENTRY_BYTES as DEFAULT_MAX_ENTRY_BYTES;
 mod cluster;
 mod compaction;
 mod forwarding;
@@ -66,7 +67,7 @@ mod tests;
 pub type Response = oneshot::Sender<Result<Value, ApiError>>;
 pub type KvResponse = oneshot::Sender<Result<KvReply, ApiError>>;
 /// etcd's default `--max-request-bytes`: the largest proposal of a client write.
-pub(crate) const MAX_REQUEST_BYTES: usize = 1536 * 1024;
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1536 * 1024;
 /// Typed lease reply. It skips the JSON round trip on the KeepAlive path.
 pub type LeaseResponse = oneshot::Sender<Result<crate::mvcc::Outcome<LeaseReply>, ApiError>>;
 
@@ -166,6 +167,8 @@ pub struct NodeOptions {
     /// Size of one Raft log file. Truncation frees disk space one whole file at a time.
     pub log_file_bytes: u64,
     pub log_memory: LogMemory,
+    /// etcd's `--max-request-bytes`: the largest proposal of a client write.
+    pub max_request_bytes: usize,
     pub state_cache: crate::state::StateCache,
     pub quota_bytes: i64,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
@@ -1263,7 +1266,7 @@ impl Node {
     }
 
     fn admits_proposal(&self, data: &[u8]) -> bool {
-        data.len() + 64 <= cache::MAX_ENTRY_BYTES
+        data.len() + 64 <= self.options.log_memory.entry_bytes
             && self.raw.store().admits(
                 self.raw.raft.raft_log.unstable_entries(),
                 &[],
@@ -1501,7 +1504,7 @@ impl Node {
             header += 1 + varint(auth.revision);
         }
         let proposal = request.encoded_len() + 2 + varint(header as u64) + header;
-        proposal > MAX_REQUEST_BYTES
+        proposal > self.options.max_request_bytes
     }
 
     fn error(&self, message: &str) -> ApiError {

@@ -26,6 +26,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         snapshot_min_bytes: 0,
         log_file_bytes: 256 * 1024,
         log_memory: LogMemory::default(),
+        max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
         state_cache: Default::default(),
     }
 }

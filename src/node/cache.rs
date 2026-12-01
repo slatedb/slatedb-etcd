@@ -6,7 +6,8 @@ use raft::{GetEntriesContext, RaftState, StorageError};
 
 // Charges include encoded payloads and a fixed allowance for each entry or term run.
 pub(super) const ENTRY_OVERHEAD: usize = 256;
-pub(super) const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+/// The default largest Raft entry that this member proposes. See `LogMemory::entry_bytes`.
+pub const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 const TERM_BYTES: usize = 64;
 const CONTROL_RESERVE: usize = 64 * 1024;
 pub(super) const FETCH_ENTRIES: u64 = 128;
@@ -18,6 +19,9 @@ pub struct LogMemory {
     pub pending_bytes: usize,
     pub read_bytes: usize,
     pub term_bytes: usize,
+    /// The largest Raft entry that this member proposes. Entries from the leader can be larger,
+    /// up to what `read_bytes` holds, so that members with other request limits keep up.
+    pub entry_bytes: usize,
 }
 
 impl Default for LogMemory {
@@ -27,6 +31,7 @@ impl Default for LogMemory {
             pending_bytes: 32 * 1024 * 1024,
             read_bytes: 16 * 1024 * 1024,
             term_bytes: 1024 * 1024,
+            entry_bytes: MAX_ENTRY_BYTES,
         }
     }
 }
@@ -38,15 +43,20 @@ impl LogMemory {
             "log cache quota is too small"
         );
         ensure!(
-            self.pending_bytes > MAX_ENTRY_BYTES + CONTROL_RESERVE,
+            self.pending_bytes > self.entry_bytes + CONTROL_RESERVE,
             "pending log quota must exceed the entry limit and control reserve"
         );
         ensure!(
-            self.read_bytes >= MAX_ENTRY_BYTES + ENTRY_OVERHEAD,
+            self.read_bytes >= self.entry_bytes + ENTRY_OVERHEAD,
             "log read quota must hold one maximum entry"
         );
         ensure!(self.term_bytes >= TERM_BYTES, "log term quota is too small");
         Ok(())
+    }
+
+    /// The largest entry that the log takes from the leader: one that a log read can hold.
+    fn stored_entry_bytes(&self) -> usize {
+        self.read_bytes - ENTRY_OVERHEAD
     }
 }
 
@@ -212,7 +222,7 @@ impl Cache {
             for entry in entries {
                 ensure!(entry.index == self.last + 1, "cached log gap");
                 ensure!(
-                    entry.encoded_len() <= MAX_ENTRY_BYTES,
+                    entry.encoded_len() <= self.limits.stored_entry_bytes(),
                     "Raft entry exceeds size limit"
                 );
                 if self.terms.last_key_value().map(|(_, term)| *term) != Some(entry.term) {
@@ -298,7 +308,7 @@ impl Cache {
             message
                 .entries
                 .iter()
-                .all(|e| e.encoded_len() <= MAX_ENTRY_BYTES)
+                .all(|e| e.encoded_len() <= self.limits.entry_bytes)
                 && self.admits(unstable, &[], message.entries.iter().map(charge).sum())
         } else {
             self.admits(unstable, &message.entries, 0)
@@ -326,7 +336,7 @@ impl Cache {
     pub fn admits(&self, unstable: &[Entry], incoming: &[Entry], proposal_bytes: usize) -> bool {
         if incoming
             .iter()
-            .any(|entry| entry.encoded_len() > MAX_ENTRY_BYTES)
+            .any(|entry| entry.encoded_len() > self.limits.stored_entry_bytes())
         {
             return false;
         }
@@ -971,5 +981,29 @@ mod tests {
         assert!(!reply.reject);
         assert_eq!(reply.index, 9);
         assert_eq!(node.raw.store().pending_bytes, used + extra);
+    }
+}
+
+#[cfg(test)]
+mod entry_limit_tests {
+    use super::*;
+
+    #[test]
+    fn log_quotas_must_hold_the_entry_limit() {
+        let memory = LogMemory {
+            entry_bytes: 12 * 1024 * 1024,
+            ..LogMemory::default()
+        };
+        assert!(memory.validate().is_ok());
+        let memory = LogMemory {
+            entry_bytes: 20 * 1024 * 1024,
+            ..LogMemory::default()
+        };
+        assert!(memory.validate().is_err());
+        // A follower takes larger entries from the leader, up to its read quota.
+        assert_eq!(
+            LogMemory::default().stored_entry_bytes(),
+            16 * 1024 * 1024 - ENTRY_OVERHEAD
+        );
     }
 }

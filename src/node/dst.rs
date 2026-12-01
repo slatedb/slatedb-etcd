@@ -291,6 +291,7 @@ impl Simulation {
                     cache_bytes: 1024,
                     ..LogMemory::default()
                 },
+                max_request_bytes: crate::node::DEFAULT_MAX_REQUEST_BYTES,
                 state_cache: Default::default(),
             },
             events,

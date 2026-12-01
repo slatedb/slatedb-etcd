@@ -131,9 +131,21 @@ pub fn read_only(request: &RequestOp, serializable: bool) -> bool {
     }
 }
 
-/// Check both transaction branches before evaluating any predicate.
+/// Check a client request, with at most `max_txn_ops` operations in each list of a Txn, like
+/// etcd's `--max-txn-ops`.
+pub fn validate_client(request: &RequestOp, max_txn_ops: usize) -> KvResult<()> {
+    validate_with(request, max_txn_ops)
+}
+
+/// Check both transaction branches before evaluating any predicate. Apply and reads run this
+/// check. Like etcd, they do not count Txn operations: the member that took the request did, and
+/// members can have other limits.
 pub fn validate(request: &RequestOp) -> KvResult<()> {
-    validate_op(request, 128)?;
+    validate_with(request, usize::MAX)
+}
+
+fn validate_with(request: &RequestOp, max_txn_ops: usize) -> KvResult<()> {
+    validate_op(request, max_txn_ops)?;
     if let Some(Op::RequestTxn(txn)) = &request.request {
         intervals(&txn.success)?;
         intervals(&txn.failure)?;
@@ -1325,6 +1337,35 @@ pub(crate) async fn revoke_keys(
     }
     batch.put(REVISION, next.to_be_bytes());
     Ok((batch, next, view.writes.deletes))
+}
+
+#[cfg(test)]
+mod validate_tests {
+    use super::*;
+
+    fn txn(success: usize) -> RequestOp {
+        let put = |i: usize| RequestOp {
+            request: Some(Op::RequestPut(PutRequest {
+                key: format!("k{i}").into_bytes(),
+                ..Default::default()
+            })),
+        };
+        RequestOp {
+            request: Some(Op::RequestTxn(TxnRequest {
+                success: (0..success).map(put).collect(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// Only a client request counts Txn operations. Apply takes what the proposing member took.
+    #[test]
+    fn only_client_requests_count_txn_operations() {
+        assert!(validate_client(&txn(128), 128).is_ok());
+        assert!(validate_client(&txn(129), 128).is_err());
+        assert!(validate_client(&txn(200), 200).is_ok());
+        assert!(validate(&txn(1000)).is_ok());
+    }
 }
 
 #[cfg(test)]

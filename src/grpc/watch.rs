@@ -1754,6 +1754,7 @@ mod tests {
                 crate::auth::TokenIssuer::parse("simple").unwrap(),
                 Default::default(),
                 DEFAULT_WATCH_PROGRESS_INTERVAL,
+                Default::default(),
             )
             .unwrap()
             .router();

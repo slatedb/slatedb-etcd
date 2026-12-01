@@ -190,7 +190,7 @@ impl Node {
         if self.put_proposals.bytes + charge > apply::BATCH_BYTES as usize {
             self.flush_puts();
         }
-        if data.len() + 64 > cache::MAX_ENTRY_BYTES
+        if data.len() + 64 > self.options.log_memory.entry_bytes
             || !self.raw.store().admits(
                 self.raw.raft.raft_log.unstable_entries(),
                 &[],

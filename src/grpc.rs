@@ -39,6 +39,8 @@ pub struct Service {
     local_reads: std::sync::Arc<tokio::sync::Semaphore>,
     member: u64,
     tokens: crate::auth::TokenIssuer,
+    /// etcd's `--max-txn-ops`.
+    max_txn_ops: usize,
 }
 
 pub fn service(
@@ -66,7 +68,45 @@ pub(crate) fn service_with_watch_interval(
     transport: crate::tls::Transport,
     interval: Duration,
 ) -> anyhow::Result<axum::Router> {
-    Ok(Servers::new(member, events, peers, tokens, transport, interval)?.router())
+    Ok(Servers::new(
+        member,
+        events,
+        peers,
+        tokens,
+        transport,
+        interval,
+        RequestLimits::default(),
+    )?
+    .router())
+}
+
+/// etcd's `--max-request-bytes` and `--max-txn-ops`.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestLimits {
+    /// The largest proposal of a client write.
+    pub max_request_bytes: usize,
+    /// The most operations in each list of a Txn request.
+    pub max_txn_ops: usize,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_request_bytes: crate::node::DEFAULT_MAX_REQUEST_BYTES,
+            max_txn_ops: DEFAULT_MAX_TXN_OPS,
+        }
+    }
+}
+
+/// etcd's default `--max-txn-ops`.
+pub const DEFAULT_MAX_TXN_OPS: usize = 128;
+
+impl RequestLimits {
+    /// The largest message that etcd's gRPC server receives: `--max-request-bytes` plus 512 KiB
+    /// of gRPC overhead. The node checks the request limit on each proposed write.
+    pub(crate) fn max_message_bytes(self) -> usize {
+        self.max_request_bytes.saturating_add(512 * 1024)
+    }
 }
 
 /// The tonic servers for one member, configured once and shared by every listener.
@@ -84,10 +124,6 @@ pub(crate) struct Servers {
 /// The largest encoded KV response. etcd sends up to `math.MaxInt32` bytes, so an unpaginated
 /// Range of a large prefix succeeds as it does on etcd.
 pub(crate) const MAX_RANGE_RESPONSE_BYTES: usize = i32::MAX as usize;
-
-/// The largest KV message that etcd's gRPC server receives: its 1.5 MiB `--max-request-bytes`
-/// plus 512 KiB of gRPC overhead. The node checks the 1.5 MiB limit on each proposed write.
-const MAX_REQUEST_MESSAGE_BYTES: usize = crate::node::MAX_REQUEST_BYTES + 512 * 1024;
 
 /// Give a message that is over the decode limit grpc-go's status. Tonic answers `OutOfRange`,
 /// and etcd's gRPC server answers `ResourceExhausted` with this text.
@@ -134,19 +170,28 @@ impl Servers {
         tokens: crate::auth::TokenIssuer,
         transport: crate::tls::Transport,
         interval: Duration,
+        limits: RequestLimits,
     ) -> anyhow::Result<Self> {
-        let service = Service::new(member, events, peers, tokens, transport, interval)?;
+        let service = Service::new(member, events, peers, tokens, transport, interval)?
+            .with_max_txn_ops(limits.max_txn_ops);
+        // Like etcd, every service receives messages up to the request limit and its overhead.
+        let receive = limits.max_message_bytes();
         Ok(Self {
-            cluster: cluster_server::ClusterServer::new(service.clone()),
-            health: tonic_health::pb::health_server::HealthServer::new(service.clone()),
+            cluster: cluster_server::ClusterServer::new(service.clone())
+                .max_decoding_message_size(receive),
+            health: tonic_health::pb::health_server::HealthServer::new(service.clone())
+                .max_decoding_message_size(receive),
             maintenance: maintenance_server::MaintenanceServer::new(service.clone())
+                .max_decoding_message_size(receive)
                 .max_encoding_message_size(64 * 1024 * 1024),
-            auth: auth_server::AuthServer::new(service.clone()),
+            auth: auth_server::AuthServer::new(service.clone()).max_decoding_message_size(receive),
             kv: KvServer::new(service.clone())
-                .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
+                .max_decoding_message_size(receive)
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
-            lease: lease_server::LeaseServer::new(service.clone()),
+            lease: lease_server::LeaseServer::new(service.clone())
+                .max_decoding_message_size(receive),
             watch: watch_server::WatchServer::new(service)
+                .max_decoding_message_size(receive)
                 .max_encoding_message_size(64 * 1024 * 1024),
         })
     }
@@ -190,7 +235,13 @@ impl Service {
             local_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_LOCAL_READS)),
             member,
             tokens,
+            max_txn_ops: DEFAULT_MAX_TXN_OPS,
         })
+    }
+
+    fn with_max_txn_ops(mut self, max_txn_ops: usize) -> Self {
+        self.max_txn_ops = max_txn_ops;
+        self
     }
 
     /// Queue `event` for the node. A full queue fails at once.
@@ -228,7 +279,7 @@ impl Service {
         credentials: crate::auth::Credentials,
     ) -> Result<ResponseOp, Status> {
         let request = RequestOp { request: Some(op) };
-        mvcc::validate(&request).map_err(|e| e.status())?;
+        mvcc::validate_client(&request, self.max_txn_ops).map_err(|e| e.status())?;
         if let Some(response) = self.local_read(&request, &credentials).await? {
             return Ok(response);
         }

@@ -195,6 +195,12 @@ struct Args {
     /// The most learners that the membership can hold, as etcd's flag. The leader's value applies.
     #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_LEARNERS)]
     max_learners: u32,
+    /// Maximum client request size in bytes the server will accept, as in etcd.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_MAX_REQUEST_BYTES)]
+    max_request_bytes: usize,
+    /// Maximum number of operations permitted in a transaction, as in etcd.
+    #[arg(long, default_value_t = slatedb_etcd::grpc::DEFAULT_MAX_TXN_OPS)]
+    max_txn_ops: usize,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -283,6 +289,11 @@ async fn run(args: Args) -> Result<()> {
             pending_bytes: args.log_pending_bytes,
             read_bytes: args.log_read_bytes,
             term_bytes: args.log_term_bytes,
+            entry_bytes: slatedb_etcd::node::DEFAULT_MAX_ENTRY_BYTES,
+        },
+        request_limits: slatedb_etcd::grpc::RequestLimits {
+            max_request_bytes: args.max_request_bytes,
+            max_txn_ops: args.max_txn_ops,
         },
         state_cache: slatedb_etcd::state::StateCache {
             block_bytes: args.state_block_cache_bytes,

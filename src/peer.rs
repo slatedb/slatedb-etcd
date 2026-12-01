@@ -30,7 +30,9 @@ pub(crate) fn decode_message(payload: bytes::Bytes) -> Result<Message> {
 
 const WINDOW: usize = 64;
 const BYTE_TARGET: usize = 16 * 1024 * 1024;
-const FRAME_LIMIT: usize = 8 * 1024 * 1024 + 1024;
+/// The largest peer frame. A Raft message carries at most 1 MiB of entries, or one larger entry,
+/// which `--max-request-bytes` bounds. See `server::MAX_REQUEST_BYTES_LIMIT`.
+pub(crate) const FRAME_LIMIT: usize = 64 * 1024 * 1024 + 1024;
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct Service(ApiState);

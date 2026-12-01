@@ -27,6 +27,13 @@ pub const DEFAULT_OVERLAY_MAX_BYTES: u64 = 1 << 30;
 /// The default quota usage fraction for the early warning.
 pub const DEFAULT_QUOTA_WARNING_FRACTION: f64 = 0.8;
 
+/// The largest `--max-request-bytes`: a write and its Raft fields fit in one peer frame.
+pub const MAX_REQUEST_BYTES_LIMIT: usize = crate::peer::FRAME_LIMIT - 1024 * 1024;
+/// etcd warns above this `--max-request-bytes`.
+const RECOMMENDED_MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+/// Room for the Raft entry fields around a write of `--max-request-bytes`.
+const ENTRY_MARGIN_BYTES: usize = 64 * 1024;
+
 /// Configuration for one member. Preserve its ID, cluster ID, and directory across restarts.
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -52,6 +59,8 @@ pub struct ServerConfig {
     /// Size of one Raft log file.
     pub log_file_bytes: u64,
     pub log_memory: LogMemory,
+    /// etcd's `--max-request-bytes` and `--max-txn-ops`.
+    pub request_limits: crate::grpc::RequestLimits,
     /// Weight budgets for cached SST blocks and SST metadata.
     pub state_cache: crate::state::StateCache,
     /// Zero selects the default 2 GiB quota. A negative value disables the quota.
@@ -127,6 +136,7 @@ impl ServerConfig {
             snapshot_min_bytes: crate::node::DEFAULT_SNAPSHOT_MIN_BYTES,
             log_file_bytes: crate::storage::DEFAULT_LOG_FILE_BYTES,
             log_memory: LogMemory::default(),
+            request_limits: Default::default(),
             state_cache: crate::state::StateCache::default(),
             quota_bytes: 0,
             quota_warning_fraction: DEFAULT_QUOTA_WARNING_FRACTION,
@@ -174,7 +184,26 @@ impl Server {
 
     async fn start_inner(mut config: ServerConfig) -> Result<Self> {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-        config.log_memory.validate()?;
+        let limits = config.request_limits;
+        ensure!(
+            limits.max_request_bytes <= MAX_REQUEST_BYTES_LIMIT,
+            "--max-request-bytes must be at most {MAX_REQUEST_BYTES_LIMIT}"
+        );
+        if limits.max_request_bytes > RECOMMENDED_MAX_REQUEST_BYTES {
+            tracing::warn!(
+                max_request_bytes = limits.max_request_bytes,
+                recommended = RECOMMENDED_MAX_REQUEST_BYTES,
+                "--max-request-bytes exceeds the recommended size"
+            );
+        }
+        // The log takes the largest write, with room for its Raft entry fields.
+        config.log_memory.entry_bytes = config
+            .log_memory
+            .entry_bytes
+            .max(limits.max_request_bytes + ENTRY_MARGIN_BYTES);
+        config.log_memory.validate().context(
+            "the log memory quotas must hold one entry of --max-request-bytes; raise them",
+        )?;
         config.state_cache.validate()?;
         ensure!(
             (0.0..=1.0).contains(&config.quota_warning_fraction),
@@ -324,6 +353,7 @@ impl Server {
             tokens,
             transport.clone(),
             config.watch_progress_notify_interval,
+            limits,
         )?;
         let node = Node::open(
             NodeOptions {
@@ -336,6 +366,7 @@ impl Server {
                 snapshot_min_bytes: config.snapshot_min_bytes,
                 log_file_bytes: config.log_file_bytes,
                 log_memory: config.log_memory,
+                max_request_bytes: limits.max_request_bytes,
                 state_cache: config.state_cache,
                 quota_bytes: config.quota_bytes,
                 quota_warning_fraction: config.quota_warning_fraction,

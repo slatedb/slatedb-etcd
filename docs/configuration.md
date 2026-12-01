@@ -90,6 +90,8 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-file-bytes` | 67108864 | Log file size, at least 65536. Truncation frees whole files. |
 | `--quota-backend-bytes` | 0 | Seeds the quota of a new cluster. Zero selects 2 GiB. |
 | `--quota-warning-fraction` | 0.8 | Quota share that raises the early warning; zero disables it. |
+| `--max-request-bytes` | 1572864 | Largest client write, as in etcd. gRPC takes 512 KiB more. |
+| `--max-txn-ops` | 128 | Most operations in each list of a Txn, as in etcd. |
 | `--auto-compaction-mode` | periodic | `periodic` keeps a duration; `revision` keeps a count. |
 | `--auto-compaction-retention` | 0 | History to keep. Zero disables automatic compaction. |
 | `--log-cache-bytes` | 8388608 | Cache budget for log entries. |
@@ -100,7 +102,11 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
 
-The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
+Use the same `--max-request-bytes` and `--max-txn-ops` on every member. etcd warns above
+10 MiB requests; this service accepts at most 63 MiB.
+
+The read budget must hold one maximum entry, and the pending budget must exceed it. An encoded
+entry is at most 8 MiB, or `--max-request-bytes` plus 64 KiB when that is larger.
 The two memory caches of the state add up to 128 MiB by default. Both budgets must be positive.
 Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
 metadata is about 2% of live SST data.
