@@ -1666,7 +1666,11 @@ async fn recovery_replays_a_backlog_larger_than_the_pending_quota() {
 async fn read_index_retries_after_the_first_commit_in_a_new_term() {
     let dir = tempfile::tempdir().unwrap();
     let (events, _) = mpsc::channel(256);
-    let mut node = Node::open_with_transport(options(dir.path()), events, Some(BTreeMap::new()))
+    // A 3 s heartbeat: the retry runs on the 100 ms member tick, so it comes long before the
+    // 5 s read deadline.
+    let mut config = options(dir.path());
+    config.raft_timing = RaftTiming::new(3000, 15_000).unwrap();
+    let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
         .await
         .unwrap();
     node.raw.raft.become_candidate();
@@ -1695,8 +1699,8 @@ async fn read_index_retries_after_the_first_commit_in_a_new_term() {
     node.drain_apply().await.unwrap();
     assert!(node.raw.raft.commit_to_current_term());
     let syncs = node.raw.store().durable.sync_writes;
-    node.retry_reads();
-    node.retry_reads();
+    node.tick().unwrap();
+    node.tick().unwrap();
     confirm_read(&mut node, &id).await;
     node.drain_apply().await.unwrap();
     assert!(reply.await.unwrap().is_ok());
@@ -2243,8 +2247,8 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
 }
 
 /// With a 500 ms heartbeat and a 5 s election timeout, a grant gets etcd's minimum TTL of
-/// 1.5 election timeouts, and a new leader extends inherited deadlines by the longest
-/// randomized election timeout of that timing.
+/// 1.5 election timeouts, a shorter stored lease renews for that minimum, and a new leader
+/// extends inherited deadlines by the longest randomized election timeout of that timing.
 #[tokio::test]
 async fn lease_timing_follows_a_slow_raft_timing() {
     let dir = tempfile::tempdir().unwrap();
@@ -2270,8 +2274,18 @@ async fn lease_timing_follows_a_slow_raft_timing() {
         }
         assert_eq!(node.state.leases[&id].ttl, granted);
     }
+    // A lease stored with two seconds, as a member with the default timing grants it, renews
+    // for the minimum of this timing.
+    grant_lease(&mut node, 11, 2).await;
+    assert_eq!(node.state.leases[&11].ttl, 2);
+    assert_eq!(keep_alive(&mut node, 11).await.unwrap(), 8);
+    let remaining = node
+        .lease_clock
+        .deadline(11)
+        .saturating_duration_since(Instant::now());
+    assert!(remaining > Duration::from_secs(7), "{remaining:?}");
 
-    // A new leader of this timing grants the full TTL plus 10 s.
+    // A new leader of this timing grants the full TTL plus 10 s, and at least the minimum.
     let term = node.raw.raft.term;
     node.raw.raft.become_follower(term + 1, 2);
     node.raw.raft.become_candidate();
@@ -2280,6 +2294,14 @@ async fn lease_timing_follows_a_slow_raft_timing() {
     let remaining = node
         .lease_clock
         .deadline(7)
+        .saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        "{remaining:?}"
+    );
+    let remaining = node
+        .lease_clock
+        .deadline(11)
         .saturating_duration_since(Instant::now());
     assert!(
         remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),

@@ -239,8 +239,9 @@ struct Pending {
     term: u64,
 }
 
-/// Interval of the periodic member work: lease expiry, shared-mode reports and polls, and
-/// automatic compaction. The Raft tick is the heartbeat interval; see `RaftTiming`.
+/// Interval of the periodic member work: ReadIndex retries, lease expiry, shared-mode reports
+/// and polls, and automatic compaction. The Raft tick is the heartbeat interval; see
+/// `RaftTiming`.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
 /// A client write fails if it waits longer than this before proposal, or after it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -608,17 +609,10 @@ impl Node {
         self.propose_members()
     }
 
-    /// One logical tick. A leader that this tick elects proposes its term-start entries before
-    /// the `Publish` of this member.
-    /// One Raft tick: the election and heartbeat timers, and the ReadIndex retry, which counts
-    /// heartbeats.
-    fn tick_raft_timers(&mut self) -> Result<()> {
-        self.tick_raft()?;
-        self.retry_reads();
-        Ok(())
-    }
-
+    /// The periodic member work. The ReadIndex retry stays on this timer, so a slow heartbeat
+    /// cannot delay a lost proof past the request deadline.
     fn tick(&mut self) -> Result<()> {
+        self.retry_reads();
         self.tick_apply_pause();
         self.expire_leases()?;
         self.publish_member()?;
@@ -732,7 +726,7 @@ impl Node {
                 _ = tokio::time::sleep_until(
                     self.compact_ready_at.unwrap_or_else(Instant::now).into()
                 ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
-                _ = raft_ticks.tick() => self.tick_raft_timers()?,
+                _ = raft_ticks.tick() => self.tick_raft()?,
                 _ = ticks.tick() => self.tick()?,
                 persisted = self.log_worker.next() => { self.complete_log(persisted?)?; }
                 _ = self.compact_plan.changed() => {}

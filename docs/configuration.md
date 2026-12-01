@@ -92,10 +92,13 @@ the old leader finished late, and each member derives both from its own flags. W
 differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
 election timeout can promise more TTL than a new leader grants.
 
-The minimum lease TTL is 1.5 election timeouts rounded up to whole seconds, two seconds by
-default. A new leader extends each inherited lease by twice the election timeout. When a failed
-writer hands leadership to a voter that does not take it within two election timeouts, the leader
-tries another voter. A ReadIndex request is sent again every two heartbeats.
+The minimum lease TTL is etcd's: 1.5 election timeouts counted in whole ticks (the half tick is
+dropped), times the heartbeat, then rounded up to whole seconds. It is never below two seconds;
+etcd grants one second when its minimum is one. Leases stored with a shorter TTL, for example
+under a shorter election timeout, renew for the minimum. A new leader extends each inherited
+lease by twice the election timeout, the longest randomized election timeout. The writer handoff
+aborts a transfer that Raft still holds after two election timeouts; see
+[shared state](shared-state.md). ReadIndex retries stay on the 100 ms member tick.
 
 ## Watch progress
 

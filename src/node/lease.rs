@@ -51,7 +51,9 @@ impl Node {
             .sync_term(self.raw.raft.term, leader, &self.state.leases)
         {
             let extend = self.promote_extend();
-            self.lease_clock.rebuild(&self.state.leases, extend);
+            let min_ttl = self.options.raft_timing.min_lease_ttl();
+            self.lease_clock
+                .rebuild(&self.state.leases, extend, min_ttl);
         }
     }
 
@@ -276,7 +278,8 @@ impl Node {
         Ok(())
     }
 
-    /// Extend one lease deadline on the current leader and return its TTL.
+    /// Extend one lease deadline on the current leader and return its TTL. A lease stored with
+    /// a TTL below the minimum of this member's timing renews for the minimum.
     ///
     /// A lease past its deadline is not renewed, so an Expire proposal from this term stays
     /// valid. The reply then reports TTL 0, as etcd does for a missing lease.
@@ -285,9 +288,10 @@ impl Node {
         let Some(lease) = self.state.leases.get(&id) else {
             return 0;
         };
-        if !self.lease_clock.renew(id, lease.ttl) {
+        let ttl = lease.ttl.max(self.options.raft_timing.min_lease_ttl());
+        if !self.lease_clock.renew(id, ttl) {
             return 0;
         }
-        lease.ttl
+        ttl
     }
 }

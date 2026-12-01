@@ -69,12 +69,14 @@ impl RaftTiming {
         (self.election_ms / self.heartbeat_ms) as usize
     }
 
-    /// The shortest lease TTL that a grant receives, in seconds, as etcd's `minTTL`: one and a
-    /// half election timeouts, rounded up. A shorter lease could expire during the election
-    /// that follows a leader failure, before its client can reach the new leader.
+    /// The shortest lease TTL that a grant receives, in seconds: etcd's `minTTL`, which is 1.5
+    /// election ticks rounded down, times the heartbeat, rounded up to seconds. A shorter lease
+    /// could expire during the election that follows a leader failure, before its client can
+    /// reach the new leader. It is never below two seconds, the floor that apply keeps for log
+    /// entries written before this setting; etcd grants one second when its minimum is one.
     pub fn min_lease_ttl(&self) -> i64 {
         let ms = (3 * self.election_ticks() as u64 / 2) * self.heartbeat_ms;
-        ms.div_ceil(1000) as i64
+        (ms.div_ceil(1000) as i64).max(2)
     }
 }
 
@@ -104,6 +106,12 @@ mod tests {
         assert_eq!(timing.election_ticks(), 33);
         // 49 ticks of 30 ms = 1.47 s.
         assert_eq!(timing.min_lease_ttl(), 2);
+
+        // etcd would grant one second here; apply keeps two.
+        assert_eq!(RaftTiming::new(50, 500).unwrap().min_lease_ttl(), 2);
+
+        // The half tick is dropped before the rounding: 7 ticks of 1 s.
+        assert_eq!(RaftTiming::new(1000, 5000).unwrap().min_lease_ttl(), 7);
 
         let timing = RaftTiming::new(100, 2500).unwrap();
         assert_eq!(timing.election_ticks(), 25);
