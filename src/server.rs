@@ -384,9 +384,18 @@ impl Server {
             None,
             diagnostics.clone(),
         );
-        let metrics_app = node.metrics.scrape_router(events.clone());
+        // Like etcd, both listeners serve metrics and health; only the client serves `/version`.
+        let health = crate::grpc::health_router(events.clone());
+        let metrics_app = node
+            .metrics
+            .scrape_router(events.clone())
+            .merge(health.clone());
         let (watch_meters, rpc) = node.metrics.rpc(config.metrics)?;
-        let scrape = node.metrics.scrape_router(events.clone());
+        let scrape = node
+            .metrics
+            .scrape_router(events.clone())
+            .merge(health)
+            .merge(crate::grpc::version_router());
         let client_app = if peer_listener.is_some() {
             App::new(
                 servers,

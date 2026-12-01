@@ -48,7 +48,9 @@ Peer TLS requires client certificates. Keep peer and client trust roots separate
 The peer listener carries Raft, forwarded requests, and trusted diagnostic controls.
 The client listener carries only gRPC services and cannot supply a forwarded peer identity.
 Remote listeners require `--allow-remote` and mutual TLS on separate ports.
-See [remote storage](remote-storage.md). Certificate reload remains future work.
+See [remote storage](remote-storage.md).
+Certificate, key, and CA files reload without a restart; see
+[configuration](configuration.md#tls-and-auth).
 `--auto-tls` and `--peer-auto-tls` generate self-signed certificates, as in etcd. See
 [configuration](configuration.md#tls-and-auth).
 

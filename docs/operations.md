@@ -8,6 +8,10 @@ Read [compatibility limits](../COMPATIBILITY.md) before storing valuable data.
 ## Health and shutdown
 
 Use `etcdctl endpoint health` to check quorum and local apply progress.
+Like etcd, the client and `--listen-metrics-urls` listeners serve HTTP `/health`, `/livez`, and
+`/readyz` with etcd's bodies and query options (`exclude=NOSPACE`, `serializable=true`,
+`verbose`). Probes can use `/livez` for the process and `/readyz` for quorum reads. The client
+listener also serves `/version`.
 `etcdctl endpoint status --write-out=table` reports local identity, leader, sizes, and Raft
 progress.
 Status and serializable member queries can work without quorum; they do not prove write

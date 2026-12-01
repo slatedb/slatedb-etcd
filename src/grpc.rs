@@ -11,6 +11,7 @@ mod auth;
 mod cluster;
 mod forwarding;
 mod health;
+pub(crate) use health::{http_router as health_router, version_router};
 mod lease;
 mod maintenance;
 mod watch;
@@ -202,23 +203,7 @@ impl Service {
 
     // A forwarded result can supply a revision for the next local STM read.
     async fn local_barrier(&self) -> Result<(), Status> {
-        let (tx, rx) = oneshot::channel();
-        self.submit(Event::LinearRead(
-            RequestOp {
-                request: Some(Op::RequestRange(RangeRequest {
-                    key: vec![0],
-                    limit: 1,
-                    ..Default::default()
-                })),
-            },
-            tx,
-        ))?;
-        let timed_out = "etcdserver: local apply timed out; outcome unknown";
-        let value = wait_reply(rx, Duration::from_secs(10), timed_out)
-            .await?
-            .map_err(|e| Status::unavailable(e.error))?;
-        decode::<ResponseOp>(value)?;
-        Ok(())
+        health::read_check(&self.events, false, Duration::from_secs(10)).await
     }
 
     async fn execute(

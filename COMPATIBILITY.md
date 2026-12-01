@@ -111,7 +111,8 @@ A Watch create that comes while a progress reply waits waits behind it. A Cancel
 returns only Canceled, where etcd returns Created and then Canceled. This matters only to
 clients that pick their own watch IDs. See [Shared state](docs/shared-state.md).
 Downgrade returns Unimplemented after administrator authorization.
-Certificate reload remains unsupported. `--auto-tls` and `--peer-auto-tls` are supported.
+Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd
+does not do. `--auto-tls` and `--peer-auto-tls` are supported.
 HashKV requires revision records from database creation; older databases return a format error.
 
 Physical Compact waits for flushed MVCC deletions. Defragment rewrites active SSTs.
