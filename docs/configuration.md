@@ -120,10 +120,12 @@ caching, but it does not delete the files that are already in `sst-cache`.
 The cache writes each new SST without syncing it, so the kernel writes it back in bursts. On a
 shared disk the Raft log syncs wait behind those bursts, which raises write tail latency, much as
 etcd recommends a dedicated disk for its WAL. `--state-disk-cache-dir` puts the cache on another
-disk or filesystem. Give each member its own directory: the member locks `sst-cache.lock` there
-and refuses to start when another member holds it. The cache is only a copy of the object store,
-so the directory can be empty or lost at a restart. Moving the cache does not delete the files in
-the old location.
+disk or filesystem. Give each member its own directory. While its cache is enabled, a member
+locks `sst-cache.lock` beside `sst-cache` and refuses to start when another member holds it,
+whether that member names the directory by flag or uses its data directory. The cache evicts any
+file under `sst-cache`, so the member also refuses a cache that holds its data directory or that
+sits elsewhere inside it. The cache is only a copy of the object store, so the directory can be
+empty or lost at a restart. Moving the cache does not delete the files in the old location.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.

@@ -329,12 +329,6 @@ impl Server {
             transport.clone(),
             config.watch_progress_notify_interval,
         )?;
-        // Two members must not share a disk cache: each evicts by its own count of the files.
-        let disk_cache_lock = config
-            .state_disk_cache_dir
-            .as_deref()
-            .map(crate::state::shared::lock_disk_cache)
-            .transpose()?;
         let node = Node::open(
             NodeOptions {
                 id: config.id,
@@ -426,12 +420,7 @@ impl Server {
                 stopped(stop.subscribe()),
             ));
         }
-        let node_stopped = stopped(stop.subscribe());
-        tasks.spawn(async move {
-            // The member keeps the disk cache directory until its node stops.
-            let _disk_cache_lock = disk_cache_lock;
-            node.run_until(receiver, peer_receiver, node_stopped).await
-        });
+        tasks.spawn(node.run_until(receiver, peer_receiver, stopped(stop.subscribe())));
         tasks.spawn(crate::tls::serve_until(
             listener,
             client_app,

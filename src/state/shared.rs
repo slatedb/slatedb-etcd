@@ -1164,13 +1164,28 @@ const DISK_CACHE_FILES: usize = 64;
 /// The subdirectory of the SST disk cache, in the data directory or in `--state-disk-cache-dir`.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
 
-/// Create the configured disk cache directory and lock it for this process. A second member on
-/// the same directory fails here instead of evicting the files of the first. The lock file is
-/// beside `sst-cache`, so the cache never counts or evicts it.
-pub(crate) fn lock_disk_cache(dir: &std::path::Path) -> Result<std::fs::File> {
+/// Create the directory of the SST disk cache and lock it for this process, for as long as the
+/// node holds the file. A second member on the same cache, by flag or by its data directory, fails
+/// here instead of evicting the files of the first. The lock file is beside `sst-cache`, so the
+/// cache never counts or evicts it.
+///
+/// The cache scans and evicts every file under `<dir>/sst-cache`, so that directory must not hold
+/// the data directory, and the only place inside the data directory is the default one.
+pub(crate) fn lock_disk_cache(
+    dir: &std::path::Path,
+    data: &std::path::Path,
+) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("create the disk cache directory {}", dir.display()))?;
+    let cache = dir.join(DISK_CACHE);
+    std::fs::create_dir_all(&cache)
+        .with_context(|| format!("create the disk cache directory {}", cache.display()))?;
+    let (cache, data) = (cache.canonicalize()?, data.canonicalize()?);
+    ensure!(
+        !data.starts_with(&cache) && (!cache.starts_with(&data) || cache == data.join(DISK_CACHE)),
+        "the disk cache {} overlaps the data directory {}",
+        cache.display(),
+        data.display()
+    );
     let path = dir.join(format!("{DISK_CACHE}.lock"));
     let file = std::fs::OpenOptions::new()
         .create(true)

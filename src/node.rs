@@ -245,6 +245,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UNCOMMITTED_BYTES: usize = 2 * log::MAX_BYTES;
 
 pub struct Node {
+    /// The lock of the SST disk cache directory while the cache is enabled. See `lock_disk_cache`.
+    _disk_cache_lock: Option<std::fs::File>,
     pub(crate) metrics: std::sync::Arc<crate::metrics::Member>,
     /// The cluster and the shared store that this member names on its peer traffic.
     peer: crate::peer::Identity,
@@ -381,6 +383,14 @@ impl Node {
             record: crate::state::shared::Record::of(storage.recovery_snapshot())?,
             store_id: None,
         };
+        // Two members must not share a disk cache: each evicts by its own count of the files.
+        let cache_dir = options
+            .state_disk_cache_dir
+            .as_deref()
+            .unwrap_or(&options.dir);
+        let disk_cache_lock = (options.state_cache.disk_bytes > 0)
+            .then(|| crate::state::shared::lock_disk_cache(cache_dir, &options.dir))
+            .transpose()?;
         let mut state = StateMachine::open_bound(
             &options.object_store,
             &options.dir,
@@ -529,6 +539,7 @@ impl Node {
             auto_compaction::AutoCompaction::new(retention, Instant::now(), applied.revision)
         });
         let mut node = Self {
+            _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
             #[cfg(test)]
