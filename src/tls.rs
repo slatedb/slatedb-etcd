@@ -192,10 +192,12 @@ impl Options {
         let key = self.key.clone().context("peer TLS requires a key")?;
         let paths = vec![ca.clone(), cert.clone(), key.clone()];
         let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key))?;
+        // `http()` takes the current client. A default client would need system CA roots.
+        let http = clients.current().http.clone();
         Ok(Transport {
             auto_tls: None,
             peer_tls: Some(Arc::new(clients)),
-            http: reqwest::Client::default(),
+            http,
         })
     }
 }
@@ -279,6 +281,10 @@ async fn connect_tls(
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
         })??;
+    // gRPC needs HTTP/2, which Tonic's own TLS also requires.
+    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Err(std::io::Error::other("the peer did not negotiate HTTP/2"));
+    }
     Ok(TokioIo::new(stream))
 }
 
@@ -510,12 +516,39 @@ mod reload_tests {
         assert_eq!(get(first.clone(), urls[0].clone()).await.unwrap(), ok);
 
         write_pki(&ca, &cert, &key, "second");
-        tokio::time::sleep(reload::CHECK_INTERVAL + Duration::from_millis(100)).await;
+        server.settle();
+        transport.peer_tls.as_ref().unwrap().settle();
         assert_eq!(get(transport.http(), urls[1].clone()).await.unwrap(), ok);
         // The client of the first files cannot open a new connection.
         assert!(get(first, urls[1].clone()).await.is_err());
         for task in tasks {
             task.abort();
         }
+    }
+
+    /// The gRPC connector refuses a TLS peer that does not select HTTP/2.
+    #[tokio::test]
+    async fn peer_grpc_requires_http2() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let [ca, cert, key] = ["ca.pem", "cert.pem", "key.pem"].map(|name| dir.path().join(name));
+        write_pki(&ca, &cert, &key, "alpn");
+        let mut config = server_config(&cert, &key, Some(&ca)).unwrap();
+        config.alpn_protocols.clear();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _stream = acceptor.accept(stream).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let clients = peer_clients(&ca, &cert, &key).unwrap();
+        let uri: Uri = format!("http://{address}").parse().unwrap();
+        let error = connect_tls(clients.grpc, uri, "127.0.0.1".into())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("HTTP/2"), "{error}");
+        task.abort();
     }
 }
