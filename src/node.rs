@@ -167,6 +167,8 @@ pub struct NodeOptions {
     pub log_file_bytes: u64,
     pub log_memory: LogMemory,
     pub state_cache: crate::state::StateCache,
+    /// The directory of the SST disk cache. `None` uses `dir`. See `ServerConfig`.
+    pub state_disk_cache_dir: Option<PathBuf>,
     pub quota_bytes: i64,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
     pub quota_warning_fraction: f64,
@@ -382,6 +384,7 @@ impl Node {
         let mut state = StateMachine::open_bound(
             &options.object_store,
             &options.dir,
+            options.state_disk_cache_dir.as_deref(),
             &options.cluster_id,
             options.id,
             options.state_cache,

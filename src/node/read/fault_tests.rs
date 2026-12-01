@@ -46,9 +46,21 @@ async fn flushed_with(
     faults: &Arc<FaultStore>,
     disk_bytes: u64,
 ) -> (Server, KvClient<Channel>) {
-    let server = Server::start(config(dir, faults, disk_bytes))
-        .await
-        .unwrap();
+    flushed_in(dir, faults, disk_bytes, None).await
+}
+
+/// `flushed_with`, with the disk cache in `cache_dir` when one is given.
+async fn flushed_in(
+    dir: &std::path::Path,
+    faults: &Arc<FaultStore>,
+    disk_bytes: u64,
+    cache_dir: Option<&std::path::Path>,
+) -> (Server, KvClient<Channel>) {
+    let config = |dir| ServerConfig {
+        state_disk_cache_dir: cache_dir.map(std::path::Path::to_path_buf),
+        ..config(dir, faults, disk_bytes)
+    };
+    let server = Server::start(config(dir)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let body = r#"{"operations":[{"op":"put","key":"d","value":"diagnostic"}]}"#;
     let (code, reply) = http(&server, "POST", "/kv", body).await;
@@ -70,9 +82,7 @@ async fn flushed_with(
         .await
         .unwrap();
     server.shutdown().await.unwrap();
-    let server = Server::start(config(dir, faults, disk_bytes))
-        .await
-        .unwrap();
+    let server = Server::start(config(dir)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let kv = KvClient::new(channel(&server).await);
     (server, kv)
@@ -157,6 +167,40 @@ async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
         assert!(!reply.kvs.is_empty(), "{request:?}");
     }
     faults.set(0);
+    server.shutdown().await.unwrap();
+}
+
+/// `--state-disk-cache-dir` moves the disk cache out of the data directory. The cache there
+/// survives the restart in `flushed_in` and serves reads while SST GETs fail. A second member on
+/// the same cache directory does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_separate_disk_cache_directory_holds_the_cache() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cache_dir = cache.path().join("member-1");
+    let (server, mut kv) = flushed_in(dir.path(), &faults, 64 << 20, Some(&cache_dir)).await;
+    let cached = cache_dir.join(crate::state::shared::DISK_CACHE);
+    assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
+    assert!(!dir.path().join(crate::state::shared::DISK_CACHE).exists());
+    faults.set(FAIL_SST_GET);
+    for request in [range("k1", "", false), range("k", "l", false)] {
+        let reply = kv.range(request.clone()).await.unwrap().into_inner();
+        assert!(!reply.kvs.is_empty(), "{request:?}");
+    }
+    faults.set(0);
+
+    let other = tempfile::tempdir().unwrap();
+    let error = Server::start(ServerConfig {
+        state_disk_cache_dir: Some(cache_dir.clone()),
+        ..config(other.path(), &faults, 64 << 20)
+    })
+    .await
+    .err()
+    .expect("a second member on the cache directory started");
+    assert!(
+        error.to_string().contains("in use by another member"),
+        "{error:#}"
+    );
     server.shutdown().await.unwrap();
 }
 

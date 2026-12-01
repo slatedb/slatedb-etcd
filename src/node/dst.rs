@@ -270,6 +270,7 @@ impl Simulation {
                 },
                 view_retention: Default::default(),
                 restore: None,
+                state_disk_cache_dir: None,
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
                 max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
