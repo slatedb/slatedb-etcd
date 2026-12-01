@@ -161,7 +161,8 @@ that amount until real time catches up. See [Clocks](shared-state.md#clocks).
   writes, or more when S3 is slow.
 - New client writes wait before proposal while the overlay is above `--overlay-max-bytes`. A
   write that waits 5 s fails with `ResourceExhausted` "etcdserver: too many requests", as in
-  etcd; it was not proposed. Membership changes fail at once. Apply waits above twice that limit. Raft still persists and acknowledges entries.
+  etcd; it was not proposed. Membership changes fail at once. Apply waits above twice that
+  limit. Raft still persists and acknowledges entries.
 - `--view-pin-max` is a storage deadline of each read attempt. A read that runs again keeps
   its view. A native backup has no deadline. It ends when its client takes no message for 60 s.
 - Reads and backups keep the overlay segments of their views after a base switch. Reads have no
