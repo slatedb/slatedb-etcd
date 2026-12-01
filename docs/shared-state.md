@@ -172,7 +172,7 @@ not store commands.
 segments that the overlay holds. The leader checks it only when it admits a new proposal. Over the
 limit, new client writes wait before proposal in the write queue. A write that waits 5 s fails with
 `ResourceExhausted` "etcdserver: too many requests", and a write that does not fit in the queue
-fails with it at once. Cluster requests fail at once. `ViewCheckpoint` proposals and lease expiry
+fails with it at once. Membership changes fail at once. `ViewCheckpoint` proposals and lease expiry
 are exempt. Apply of committed entries does not wait for this limit. A
 wait there could block the very entry that frees the memory. Only the hard limit below pauses
 apply.

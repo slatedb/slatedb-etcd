@@ -186,8 +186,8 @@ pub struct NodeOptions {
     pub view_max_age: Duration,
     /// Shared mode: the longest time that a read view may pin its base checkpoint.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size. Apply waits
-    /// above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout. Apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: whether the leader deletes old view checkpoints.
     pub view_retention: crate::state::ViewRetention,

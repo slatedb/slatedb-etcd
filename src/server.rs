@@ -71,8 +71,8 @@ pub struct ServerConfig {
     pub view_max_age: Duration,
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size, and apply
-    /// waits above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout, and apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: whether the leader deletes old view checkpoints. `Fenced` by default.
     pub view_retention: crate::state::ViewRetention,
