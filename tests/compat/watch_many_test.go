@@ -53,19 +53,25 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 	}
 	send := func(r *pb.WatchRequest) { t.Helper(); require.NoError(t, stream.Send(r)) }
 	key := func(id int64) string { return fmt.Sprintf("%s%d", prefix, id) }
-	// Even IDs watch the prefix. Odd IDs watch their own key.
-	for id := int64(1); id <= watchers; id++ {
-		create := &pb.WatchCreateRequest{Key: []byte(key(id)), WatchId: id}
-		if id%2 == 0 {
-			create.Key, create.RangeEnd = []byte(prefix), []byte(clientv3.GetPrefixRangeEnd(prefix))
+	// Even IDs watch the prefix. Odd IDs watch their own key. The creates go in windows: the
+	// service reads the next request after each create, so a long pipeline of small requests
+	// waits in the HTTP/2 receive buffer.
+	const window = 64
+	for first := int64(1); first <= watchers; first += window {
+		last := min(first+window-1, watchers)
+		for id := first; id <= last; id++ {
+			create := &pb.WatchCreateRequest{Key: []byte(key(id)), WatchId: id}
+			if id%2 == 0 {
+				create.Key, create.RangeEnd = []byte(prefix), []byte(clientv3.GetPrefixRangeEnd(prefix))
+			}
+			send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{CreateRequest: create}})
 		}
-		send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{CreateRequest: create}})
-	}
-	for id := int64(1); id <= watchers; id++ {
-		created := recv()
-		require.True(t, created.Created, "response %d: %v", id, created)
-		require.False(t, created.Canceled, "watcher %d: %s", id, created.CancelReason)
-		require.Equal(t, id, created.WatchId)
+		for id := first; id <= last; id++ {
+			created := recv()
+			require.True(t, created.Created, "response %d: %v", id, created)
+			require.False(t, created.Canceled, "watcher %d: %s", id, created.CancelReason)
+			require.Equal(t, id, created.WatchId)
+		}
 	}
 	// One put reaches every prefix watcher and the watcher of its key, each once.
 	put, err := api.Put(ctx, key(1), "one")
@@ -83,14 +89,17 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 		require.Equal(t, 1, got[id], "watcher %d", id)
 	}
 	// Cancel every prefix watcher.
-	for id := int64(2); id <= watchers; id += 2 {
-		send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CancelRequest{
-			CancelRequest: &pb.WatchCancelRequest{WatchId: id}}})
-	}
-	for id := int64(2); id <= watchers; id += 2 {
-		canceled := recv()
-		require.True(t, canceled.Canceled, "response for %d: %v", id, canceled)
-		require.Equal(t, id, canceled.WatchId)
+	for first := int64(2); first <= watchers; first += 2 * window {
+		last := min(first+2*window-2, watchers)
+		for id := first; id <= last; id += 2 {
+			send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CancelRequest{
+				CancelRequest: &pb.WatchCancelRequest{WatchId: id}}})
+		}
+		for id := first; id <= last; id += 2 {
+			canceled := recv()
+			require.True(t, canceled.Canceled, "response for %d: %v", id, canceled)
+			require.Equal(t, id, canceled.WatchId)
+		}
 	}
 	// No watcher remains on the prefix or on an even key, so only the last put is delivered.
 	_, err = api.Put(ctx, key(2), "nobody")
