@@ -409,7 +409,7 @@ impl Node {
             }
             if options.require_peer_tls {
                 ensure!(
-                    options.transport.tls.is_some(),
+                    options.transport.is_secure(),
                     "remote peers require a TLS transport"
                 );
                 for member in state.members.members.values() {

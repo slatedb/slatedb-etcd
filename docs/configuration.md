@@ -56,7 +56,11 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 Auth starts disabled. Configure users and roles through the official Auth API before enabling it.
 All members must use the same JWT key pair and token settings.
 The default simple-token lifetime is 300 seconds. Auth changes invalidate existing tokens.
-Certificates are read at startup. Certificate reload is unsupported.
+Certificate, key, and CA files reload while the member runs, like etcd. A new handshake checks
+the files at most once per second and loads them again after a change; open connections keep their
+identity. A file that does not load, such as a key that does not match its certificate, keeps the
+previous version and logs `cannot reload TLS files`. Replace each file with a rename. To rotate
+the CA, first trust a bundle of the old and new CAs, then switch identities, then drop the old CA.
 Keep client and peer trust roots separate. See [security](../SECURITY.md).
 
 ## Monitoring
