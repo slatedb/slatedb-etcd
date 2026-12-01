@@ -205,9 +205,10 @@ async fn quota_matches_scan_across_state_changes() {
         .apply_maintenance(
             state.applied + 1,
             &crate::maintenance::Command::Alarm(AlarmRequest {
+                // The NOSPACE alarm of origin member 1, from the full Put above.
                 action: alarm_request::AlarmAction::Deactivate as i32,
-                member_id: 0,
-                alarm: 0,
+                member_id: 1,
+                alarm: 1,
             }),
             &credentials,
         )
@@ -215,6 +216,7 @@ async fn quota_matches_scan_across_state_changes() {
         .unwrap()
         .result
         .unwrap();
+    assert!(state.alarms.is_empty());
     check(&state).await;
     state
         .apply_etcd(

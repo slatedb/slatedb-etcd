@@ -97,28 +97,37 @@ impl StateMachine {
         let result = self.auth.admin(credentials).and_then(|()| match command {
             Command::Alarm(request) => {
                 use alarm_request::AlarmAction;
-                let matches = |a: &AlarmMember| {
-                    (request.member_id == 0 || request.member_id == a.member_id)
-                        && (request.alarm == 0 || request.alarm == a.alarm)
-                };
-                let selected: Vec<_> = alarms.iter().filter(|a| matches(a)).cloned().collect();
-                match AlarmAction::try_from(request.action) {
-                    Ok(AlarmAction::Get) => (),
-                    Ok(AlarmAction::Activate) if request.alarm == 1 || request.alarm == 2 => {
-                        if selected.is_empty() {
-                            alarms.push(AlarmMember {
+                // etcd keys each alarm by its type and member. Get filters by type only, and
+                // AlarmType NONE selects all types. Activate and Deactivate act on the exact
+                // member and type; member ID 0 is a member ID like any other.
+                let exact =
+                    |a: &AlarmMember| a.member_id == request.member_id && a.alarm == request.alarm;
+                let response: Vec<AlarmMember> = match AlarmAction::try_from(request.action) {
+                    Ok(AlarmAction::Get) => alarms
+                        .iter()
+                        .filter(|a| request.alarm == 0 || a.alarm == request.alarm)
+                        .cloned()
+                        .collect(),
+                    // etcd ignores an activation without an alarm type.
+                    Ok(AlarmAction::Activate) if request.alarm == 0 => vec![],
+                    Ok(AlarmAction::Activate) => match alarms.iter().find(|a| exact(a)) {
+                        Some(existing) => vec![*existing],
+                        None => {
+                            let alarm = AlarmMember {
                                 member_id: request.member_id,
                                 alarm: request.alarm,
-                            });
+                            };
+                            alarms.push(alarm);
+                            vec![alarm]
                         }
+                    },
+                    Ok(AlarmAction::Deactivate) => match alarms.iter().position(exact) {
+                        Some(index) => vec![alarms.remove(index)],
+                        None => vec![],
+                    },
+                    Err(_) => {
+                        return Err(KvError::new(Code::InvalidArgument, "invalid alarm request"))
                     }
-                    Ok(AlarmAction::Deactivate) => alarms.retain(|a| !matches(a)),
-                    _ => return Err(KvError::new(Code::InvalidArgument, "invalid alarm request")),
-                }
-                let response = if request.action == AlarmAction::Deactivate as i32 {
-                    selected
-                } else {
-                    alarms.iter().filter(|a| matches(a)).cloned().collect()
                 };
                 Ok(json!({"header": mvcc::header(self.revision), "alarms": response}))
             }
