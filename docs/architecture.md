@@ -683,7 +683,8 @@ journal from the newest pinned view. That scan runs in the stream task, not on t
 One scan page serves all such watchers of the stream and contains at most 32 revisions.
 Each delivered revision advances the watcher start revision, so the feed handoff has no duplicates.
 The output channel buffers 32 responses.
-Each stream supports at most 1,024 watches.
+A stream has no watch limit, as in etcd. Watcher state grows with the watchers of the stream; the
+create queue and the output channel bound only the requests and responses in flight.
 Automatic progress uses the configured progress interval, 10 seconds by default.
 A stream check runs at that interval, or every second if shorter. It sends automatic progress and
 rechecks token expiry.

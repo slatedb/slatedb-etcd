@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,8 +74,9 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 			require.Equal(t, id, created.WatchId)
 		}
 	}
-	// One put reaches every prefix watcher and the watcher of its key, each once.
-	put, err := api.Put(ctx, key(1), "one")
+	// One put reaches every prefix watcher and the watcher of its key, each once. Its 4 KiB value
+	// makes the responses exceed the service's byte budget for one batch, so delivery resumes.
+	put, err := api.Put(ctx, key(1), strings.Repeat("v", 4096))
 	require.NoError(t, err)
 	got := map[int64]int{}
 	for range watchers/2 + 1 {
