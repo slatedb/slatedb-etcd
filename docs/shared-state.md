@@ -779,10 +779,10 @@ The [operator guide](shared-state-guide.md#operations) lists the behavior of eac
 | --- | --- |
 | Leader crashes with unflushed batches | The new leader materializes them from its overlay |
 | Old leader is partitioned | It cannot commit L0 changes. Its uploads are orphans |
-| S3 is slow or down | New proposals fail at the soft limit. Apply pauses at the hard limit |
+| S3 is slow or down | New writes wait at the soft limit, up to 5 s. Apply pauses at the hard limit |
 | The leader's own path to S3 fails | Leadership moves once to a healthy voter, which publishes |
 | Writes fail for all members | The writer retries with a capped backoff. Reads continue |
-| Writes fail for a long time | Proposals fail at the soft limit. Apply pauses at the hard limit |
+| Writes fail for a long time | New writes fail with "too many requests" after 5 s at the soft limit. Apply pauses at the hard limit |
 | The writer finds data that it cannot use | The writer halts, and leadership moves once |
 | A client read meets a storage error | Only that request fails. See [Read faults](#read-faults) |
 | A client read meets a transient error | The request fails with `Unavailable` |

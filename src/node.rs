@@ -46,6 +46,7 @@ pub(crate) use shared::WriterReport;
 pub(crate) use shared::{Prober, WriteProbeReply, WriteProbeRequest, WRITE_PROBE_ROUTE};
 mod quorum_put;
 mod read;
+pub(crate) use proposal::TOO_MANY_REQUESTS;
 pub(crate) use read::table::MAX_PENDING_READS;
 mod ready;
 mod response;
@@ -241,6 +242,9 @@ pub(crate) const TICK: Duration = Duration::from_millis(100);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Raft's uncommitted byte limit. Writers wait at half of it; see `Node::backlog`.
 const MAX_UNCOMMITTED_BYTES: usize = 2 * log::MAX_BYTES;
+/// Proposed client requests that wait for apply. More ordinary writes wait before proposal;
+/// a membership change fails.
+const MAX_PENDING: usize = 1024;
 
 pub struct Node {
     pub(crate) metrics: std::sync::Arc<crate::metrics::Member>,
@@ -284,8 +288,8 @@ pub struct Node {
     /// The checkpoint schedule and the manual checkpoint requests. See `checkpoint`.
     checkpoints: checkpoint::Checkpointer,
     // Full backlog checks by cause: apply lag, queued log jobs, queued log bytes,
-    // uncommitted Raft bytes, unapplied log bytes.
-    backlog_rejects: [u64; 5],
+    // uncommitted Raft bytes, unapplied log bytes, pending requests, overlay bytes.
+    backlog_rejects: [u64; 7],
     // `REQUEST_TIMEOUT`. Tests that are slow by design raise it.
     request_timeout: Duration,
     compact_step: Option<(u64, u64)>,
@@ -568,7 +572,7 @@ impl Node {
             installed_snapshots: 0,
             recovered_from_index,
             checkpoints: checkpoint::Checkpointer::new(next_checkpoint),
-            backlog_rejects: [0; 5],
+            backlog_rejects: [0; 7],
             request_timeout: REQUEST_TIMEOUT,
             compact_step: None,
             compact_ready_at: None,
@@ -1172,14 +1176,15 @@ impl Node {
         self.backlog(true)
     }
 
-    /// Return true when a membership change must fail. The change skips the byte holds for
-    /// ordinary writes: they keep room for it, so the remaining voters can remove a failed
-    /// voter while the writes wait for a quorum. The caller checks room for the entry.
+    /// Return true when a membership change must fail. The change skips the holds for ordinary
+    /// writes: the byte holds keep room for it, so the remaining voters can remove a failed
+    /// voter while the writes wait for a quorum. The caller checks room for the entry, pending
+    /// requests, and the overlay.
     fn membership_backlogged(&mut self) -> bool {
         self.backlog(false)
     }
 
-    fn backlog(&mut self, byte_holds: bool) -> bool {
+    fn backlog(&mut self, writes: bool) -> bool {
         let causes = [
             self.raw
                 .store()
@@ -1193,15 +1198,20 @@ impl Node {
             // a dropped Put. Raft counts each proposed entry until it leaves in a Ready
             // as committed, so this also covers entries that are on disk but need a
             // quorum. The open put group is not in Raft yet.
-            byte_holds
+            writes
                 && self.raw.raft.uncommitted_size() + self.put_proposals.bytes() >= log::MAX_BYTES,
             // The pending log quota holds each entry until it is applied. Hold writers at
             // half of it, so a put fails on this quota only if it is very large.
-            byte_holds
+            writes
                 && self.raw.store().pending_half_full(
                     self.raw.raft.raft_log.unstable_entries(),
                     self.put_proposals.bytes(),
                 ),
+            // Replies wait in `pending` until apply. The open put group is counted too.
+            writes && self.pending.len() + self.put_proposals.len() >= MAX_PENDING,
+            // Apply pauses at twice the overlay soft limit. Hold writers above the soft limit
+            // until a base switch frees the overlay.
+            writes && self.overlay_full(),
         ];
         for (count, hit) in self.backlog_rejects.iter_mut().zip(causes) {
             *count += u64::from(hit);
@@ -1216,10 +1226,6 @@ impl Node {
         let response = response.into();
         if self.raw.raft.state != StateRole::Leader {
             response.error(self.error("not leader"));
-            return Ok(());
-        }
-        if self.pending.len() >= 1024 || self.overlay_full() {
-            response.error(self.error("too many pending requests"));
             return Ok(());
         }
         let data = command.encode()?;
@@ -1245,6 +1251,11 @@ impl Node {
             }
             return Ok(());
         };
+        // A membership change fails at once, so its checks stay current.
+        if self.pending.len() >= MAX_PENDING || self.overlay_full() {
+            response.error(self.error("too many pending requests"));
+            return Ok(());
+        }
         if self.membership_backlogged() {
             response.error(self.error("state apply backlog is full"));
             return Ok(());
@@ -1523,6 +1534,7 @@ impl Node {
             "snapshot_index": self.raw.store().snapshot_index(),
             "first_log_index": self.raw.store().snapshot_index() + 1, "last_log_index": self.raw.store().durable.last_index,
             "sync_writes": self.raw.store().durable.sync_writes, "pending": self.pending.len(),
+            "waiting_proposals": self.waiting_proposals.len(),
             "blocked_peers": self.blocked, "installed_snapshots": self.installed_snapshots,
             "recovered_from_index": self.recovered_from_index,
             "checkpoint_running": self.checkpoints.running(),
@@ -1573,6 +1585,8 @@ impl Node {
             "log_bytes": self.backlog_rejects[2],
             "uncommitted_bytes": self.backlog_rejects[3],
             "pending_log_bytes": self.backlog_rejects[4],
+            "pending_requests": self.backlog_rejects[5],
+            "overlay_bytes": self.backlog_rejects[6],
         });
         Ok(status)
     }
