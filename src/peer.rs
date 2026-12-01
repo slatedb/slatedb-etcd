@@ -370,6 +370,7 @@ fn spawn_snapshot(
             Ok(client) => post_snapshot(&client, &url, &identity, message, &traffic).await,
             Err(_) => {
                 tracing::warn!(peer, "timed out waiting for the peer TLS files");
+                traffic.failed(1);
                 false
             }
         };

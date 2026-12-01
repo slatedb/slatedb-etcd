@@ -1154,15 +1154,22 @@ impl Node {
         let body = json!({"member": self.options.id, "checkpoints": pinned, "publish": publish,
             "coverage": crate::peer::process_id(), "writer": health});
         // The task picks the HTTP client: that can read TLS files, which must not delay Raft.
+        // One deadline covers the file check and the request. A report that comes late could
+        // replace a newer one on the leader and drop a pin; the next report carries the pins.
         let transport = self.options.transport.clone();
         let identity = self.peer.clone();
         tokio::spawn(async move {
-            let sent = identity
-                .headers(transport.http().await.post(url))
-                .timeout(Duration::from_secs(2))
-                .json(&body)
-                .send()
-                .await;
+            let send = async {
+                identity
+                    .headers(transport.http().await.post(url))
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let sent = tokio::time::timeout(Duration::from_secs(2), send)
+                .await
+                .unwrap_or_else(|_| Err("timed out".to_owned()));
             if let Err(error) = sent {
                 tracing::debug!(%error, "cannot send a view report");
             }
