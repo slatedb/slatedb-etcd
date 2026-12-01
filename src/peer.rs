@@ -229,7 +229,7 @@ pub(crate) async fn transport_to(
         }
         if first.get_msg_type() == MessageType::MsgSnapshot {
             spawn_snapshot(
-                &transport.http(),
+                &transport.http().await,
                 &url,
                 &identity,
                 first,
@@ -292,7 +292,7 @@ pub(crate) async fn transport_to(
             loop {
                 if acknowledged == sent {
                     if let Some(message) = snapshot.take() {
-                        spawn_snapshot(&transport.http(), &url, &identity, message, &traffic, &events, peer);
+                        spawn_snapshot(&transport.http().await, &url, &identity, message, &traffic, &events, peer);
                     }
                 }
                 tokio::select! {

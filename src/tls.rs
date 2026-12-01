@@ -193,7 +193,7 @@ impl Options {
         let paths = vec![ca.clone(), cert.clone(), key.clone()];
         let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key))?;
         // `http()` takes the current client. A default client would need system CA roots.
-        let http = clients.current().http.clone();
+        let http = clients.last().http.clone();
         Ok(Transport {
             auto_tls: None,
             peer_tls: Some(Arc::new(clients)),
@@ -204,9 +204,9 @@ impl Options {
 
 impl Transport {
     /// The HTTP client for peer requests, with the current peer TLS files.
-    pub fn http(&self) -> reqwest::Client {
+    pub async fn http(&self) -> reqwest::Client {
         match &self.peer_tls {
-            Some(clients) => clients.current().http.clone(),
+            Some(clients) => clients.current().await.http.clone(),
             None => self.http.clone(),
         }
     }
@@ -237,7 +237,8 @@ impl Transport {
                 .timeout(Duration::from_secs(10));
             let clients = clients.clone();
             let connector = tower::service_fn(move |uri: Uri| {
-                connect_tls(clients.current().grpc.clone(), uri, host.clone())
+                let (clients, host) = (clients.clone(), host.clone());
+                async move { connect_tls(clients.current().await.grpc.clone(), uri, host).await }
             });
             return Ok(endpoint.connect_with_connector_lazy(connector));
         }
@@ -344,14 +345,11 @@ pub(crate) async fn serve_until<S: ConnectionService>(
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
-        // Each connection takes the current configuration of the TLS files.
-        let acceptor = tls
-            .as_ref()
-            .map(|tls| tokio_rustls::TlsAcceptor::from(tls.current()));
+        let tls = tls.clone();
         let app = app.clone();
         connections.spawn(async move {
             let _permit = permit;
-            let Some(acceptor) = acceptor else {
+            let Some(tls) = tls else {
                 let (executor, streams) = local::executor();
                 let builder = hyper_util::server::conn::auto::Builder::new(executor);
                 let connection = builder.serve_connection_with_upgrades(
@@ -361,11 +359,15 @@ pub(crate) async fn serve_until<S: ConnectionService>(
                 let _ = local::drive(connection, streams).await;
                 return;
             };
-            let stream =
-                match tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await {
-                    Ok(Ok(stream)) => stream,
-                    _ => return,
-                };
+            // Each connection takes the current configuration of the TLS files.
+            let accept = async {
+                let acceptor = tokio_rustls::TlsAcceptor::from(tls.current().await);
+                acceptor.accept(stream).await
+            };
+            let stream = match tokio::time::timeout(Duration::from_secs(5), accept).await {
+                Ok(Ok(stream)) => stream,
+                _ => return,
+            };
             // Rustls verifies the certificate chain before exposing its subject.
             let user = stream
                 .get_ref()
@@ -511,14 +513,17 @@ mod reload_tests {
                 .await
                 .map(|r| (r.status(), r.version()))
         };
-        let first = transport.http();
+        let first = transport.http().await;
         let ok = (reqwest::StatusCode::OK, reqwest::Version::HTTP_2);
         assert_eq!(get(first.clone(), urls[0].clone()).await.unwrap(), ok);
 
         write_pki(&ca, &cert, &key, "second");
-        server.settle();
-        transport.peer_tls.as_ref().unwrap().settle();
-        assert_eq!(get(transport.http(), urls[1].clone()).await.unwrap(), ok);
+        server.expire();
+        transport.peer_tls.as_ref().unwrap().expire();
+        assert_eq!(
+            get(transport.http().await, urls[1].clone()).await.unwrap(),
+            ok
+        );
         // The client of the first files cannot open a new connection.
         assert!(get(first, urls[1].clone()).await.is_err());
         for task in tasks {

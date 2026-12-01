@@ -1,9 +1,8 @@
 //! TLS configurations that reload when their certificate, key, or CA files change.
 //!
 //! Each new connection asks for the current configuration. At most once per [`CHECK_INTERVAL`]
-//! that call starts a thread, which compares the files' metadata with the loaded version and
-//! builds the configuration again after a change. Until it finishes, connections use the
-//! previous configuration. A rebuilt configuration starts with an empty session cache, so a session
+//! that call compares the files' metadata with the loaded version on a blocking thread, and
+//! builds the configuration again after a change. A rebuilt configuration starts with an empty session cache, so a session
 //! of the previous files cannot resume. A load that fails, such as a key that does not match its
 //! certificate or a file that the process cannot read, keeps the previous configuration. It logs
 //! an error once, and later checks retry it. Open connections keep the identity of their handshake.
@@ -70,32 +69,35 @@ impl<T: Send + Sync + 'static> Watched<T> {
         })))
     }
 
-    /// The value of the last good files. When a check is due, a thread checks the files and
-    /// loads a change, so that slow file access cannot hold up the caller's runtime worker.
-    pub fn current(&self) -> Arc<T> {
-        let mut state = self.0.lock();
-        if !state.checking && state.checked.elapsed() >= CHECK_INTERVAL {
+    /// The value of the current files. When a check is due, the caller waits for it on a
+    /// blocking thread, so that slow file access cannot hold up a runtime worker. Calls during
+    /// another caller's check take the last good value.
+    pub async fn current(&self) -> Arc<T> {
+        let due = {
+            let mut state = self.0.lock();
+            let due = !state.checking && state.checked.elapsed() >= CHECK_INTERVAL;
+            state.checking |= due;
+            due
+        };
+        if due {
             let inner = self.0.clone();
-            let spawned = std::thread::Builder::new()
-                .name("tls-reload".into())
-                .spawn(move || inner.check());
-            // Without a thread, the next due call tries again.
-            state.checking = spawned.is_ok();
-            state.checked = Instant::now();
+            // The check resets `checking` itself, also when this caller goes away.
+            let _ = tokio::task::spawn_blocking(move || inner.check()).await;
         }
-        state.value.clone()
+        self.0.lock().value.clone()
+    }
+
+    /// The last good value, without a check.
+    pub(super) fn last(&self) -> Arc<T> {
+        self.0.lock().value.clone()
     }
 }
 
 #[cfg(test)]
 impl<T: Send + Sync + 'static> Watched<T> {
-    /// Check the files now and wait for the check.
-    pub(super) fn settle(&self) {
+    /// Make the next call check the files.
+    pub(super) fn expire(&self) {
         self.0.lock().checked = Instant::now() - CHECK_INTERVAL;
-        self.current();
-        while self.0.lock().checking {
-            std::thread::sleep(Duration::from_millis(1));
-        }
     }
 }
 
@@ -143,8 +145,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[test]
-    fn reloads_after_a_change_and_retries_a_failed_load() {
+    #[tokio::test]
+    async fn reloads_after_a_change_and_retries_a_failed_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         std::fs::write(&path, "1").unwrap();
@@ -158,28 +160,28 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(*watched.current(), "1");
+        assert_eq!(*watched.current().await, "1");
 
         // A change is seen only after the check interval.
         std::fs::write(&path, "22").unwrap();
-        assert_eq!(*watched.current(), "1");
-        watched.settle();
-        assert_eq!(*watched.current(), "22");
+        assert_eq!(*watched.current().await, "1");
+        watched.expire();
+        assert_eq!(*watched.current().await, "22");
 
         // A failed load keeps the value. Fixing the cause without a change of the file reloads it.
         std::fs::write(&path, "333").unwrap();
         broken.store(true, Ordering::SeqCst);
-        watched.settle();
-        assert_eq!(*watched.current(), "22");
-        watched.settle();
-        assert_eq!(*watched.current(), "22");
+        watched.expire();
+        assert_eq!(*watched.current().await, "22");
+        watched.expire();
+        assert_eq!(*watched.current().await, "22");
         broken.store(false, Ordering::SeqCst);
-        watched.settle();
-        assert_eq!(*watched.current(), "333");
+        watched.expire();
+        assert_eq!(*watched.current().await, "333");
     }
 
-    #[test]
-    fn a_slow_load_does_not_hold_up_callers() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_load_does_not_hold_up_callers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         std::fs::write(&path, "1").unwrap();
@@ -194,13 +196,24 @@ mod tests {
             })
             .unwrap()
         };
+        let watched = Arc::new(watched);
         std::fs::write(&path, "2").unwrap();
-        watched.0.lock().checked = Instant::now() - CHECK_INTERVAL;
+        watched.expire();
+        // The check runs off the only runtime worker: a timer keeps firing while it loads.
+        let reload = tokio::spawn({
+            let watched = watched.clone();
+            async move { watched.current().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let started = Instant::now();
-        assert_eq!(*watched.current(), "1");
-        assert_eq!(*watched.current(), "1");
-        assert!(started.elapsed() < Duration::from_millis(250));
-        watched.settle();
-        assert_eq!(*watched.current(), "2");
+        // A call during the check takes the last good value at once.
+        assert_eq!(*watched.current().await, "1");
+        let mut ticks = 0;
+        while !reload.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            ticks += 1;
+        }
+        assert!(ticks >= 10, "{ticks} ticks in {:?}", started.elapsed());
+        assert_eq!(*reload.await.unwrap(), "2");
     }
 }

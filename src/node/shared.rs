@@ -1158,7 +1158,7 @@ impl Node {
         let identity = self.peer.clone();
         tokio::spawn(async move {
             let sent = identity
-                .headers(transport.http().post(url))
+                .headers(transport.http().await.post(url))
                 .timeout(Duration::from_secs(2))
                 .json(&body)
                 .send()
@@ -1449,7 +1449,7 @@ impl Node {
         tokio::spawn(async move {
             let replied = async {
                 let body = WriteProbeRequest { member, nonce };
-                let request = identity.headers(transport.http().post(url));
+                let request = identity.headers(transport.http().await.post(url));
                 let response = request.timeout(REPLY_WAIT).json(&body).send().await?;
                 response.error_for_status()?.json::<WriteProbeReply>().await
             };
