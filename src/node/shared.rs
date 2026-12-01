@@ -1153,11 +1153,12 @@ impl Node {
         let health = self.writer.health_report(term, self.apply_held_at);
         let body = json!({"member": self.options.id, "checkpoints": pinned, "publish": publish,
             "coverage": crate::peer::process_id(), "writer": health});
-        let client = self.options.transport.http();
+        // The task picks the HTTP client: that can read TLS files, which must not delay Raft.
+        let transport = self.options.transport.clone();
         let identity = self.peer.clone();
         tokio::spawn(async move {
             let sent = identity
-                .headers(client.post(url))
+                .headers(transport.http().post(url))
                 .timeout(Duration::from_secs(2))
                 .json(&body)
                 .send()
@@ -1442,11 +1443,13 @@ impl Node {
             return;
         };
         let url = format!("{}{WRITE_PROBE_ROUTE}", crate::cluster::url(address));
-        let request = self.peer.headers(self.options.transport.http().post(url));
+        let transport = self.options.transport.clone();
+        let identity = self.peer.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
             let replied = async {
                 let body = WriteProbeRequest { member, nonce };
+                let request = identity.headers(transport.http().post(url));
                 let response = request.timeout(REPLY_WAIT).json(&body).send().await?;
                 response.error_for_status()?.json::<WriteProbeReply>().await
             };

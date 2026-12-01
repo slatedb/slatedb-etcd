@@ -124,9 +124,11 @@ fn peer_clients(ca: &Path, cert: &Path, key: &Path) -> Result<PeerClients> {
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots(ca)?)
         .with_client_auth_cert(certificates, key)?;
+    let mut http = config.clone();
+    http.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let http = reqwest::Client::builder()
         .https_only(true)
-        .tls_backend_preconfigured(config.clone())
+        .tls_backend_preconfigured(http)
         .build()?;
     let mut grpc = config;
     grpc.alpn_protocols = vec![b"h2".to_vec()];
@@ -226,9 +228,9 @@ impl Transport {
             // with the current configuration. Tonic connects to the `http` URI, and the requests
             // carry the `https` origin.
             let origin: Uri = url.parse()?;
-            let authority = origin.authority().context("peer URL has no host")?.clone();
-            let host = authority.host().trim_matches(['[', ']']).to_owned();
-            let endpoint = Endpoint::from_shared(format!("http://{authority}"))?
+            let host = origin.host().context("peer URL has no host")?;
+            let host = host.trim_matches(['[', ']']).to_owned();
+            let endpoint = Endpoint::from_shared(plain_uri(&origin)?)?
                 .origin(origin)
                 .timeout(Duration::from_secs(10));
             let clients = clients.clone();
@@ -244,6 +246,15 @@ impl Transport {
         }
         Ok(endpoint.connect_lazy())
     }
+}
+
+/// The `http` URI that the TLS connector dials for the `https` URI `origin`, with its port.
+fn plain_uri(origin: &Uri) -> Result<String> {
+    let host = origin.host().context("peer URL has no host")?;
+    Ok(format!(
+        "http://{host}:{}",
+        origin.port_u16().unwrap_or(443)
+    ))
 }
 
 /// Connect to `uri` and run the TLS handshake for `host` with `config`. Hyper's connector tries
@@ -384,7 +395,19 @@ pub(crate) async fn serve_until<S: ConnectionService>(
 
 #[cfg(test)]
 mod url_tests {
-    use super::validate_url;
+    use super::{plain_uri, validate_url};
+
+    #[test]
+    fn peer_tls_dials_the_https_port() {
+        for (url, plain) in [
+            ("https://peer.example", "http://peer.example:443"),
+            ("https://peer.example:2380", "http://peer.example:2380"),
+            ("https://[::1]", "http://[::1]:443"),
+            ("https://127.0.0.1:2380", "http://127.0.0.1:2380"),
+        ] {
+            assert_eq!(plain_uri(&url.parse().unwrap()).unwrap(), plain);
+        }
+    }
 
     #[test]
     fn remote_urls_require_tls_and_local_urls_use_literal_loopback() {
@@ -462,26 +485,37 @@ mod reload_tests {
         };
         let server = options.server().unwrap().unwrap();
         let transport = options.transport().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://{}/", listener.local_addr().unwrap());
+        // Two listeners with the same files: the second takes fresh connections after rotation.
         let app = Router::new().route("/", axum::routing::get(|| async { "ok" }));
-        let task = tokio::spawn(serve(listener, app, Some(server)));
-        let get = |client: reqwest::Client| {
-            let url = url.clone();
-            async move { client.get(url).send().await.map(|r| r.status()) }
+        let mut urls = vec![];
+        let mut tasks = vec![];
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("https://{}/", listener.local_addr().unwrap()));
+            tasks.push(tokio::spawn(serve(
+                listener,
+                app.clone(),
+                Some(server.clone()),
+            )));
+        }
+        let get = |client: reqwest::Client, url: String| async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .map(|r| (r.status(), r.version()))
         };
-        assert_eq!(get(transport.http()).await.unwrap(), 200);
+        let first = transport.http();
+        let ok = (reqwest::StatusCode::OK, reqwest::Version::HTTP_2);
+        assert_eq!(get(first.clone(), urls[0].clone()).await.unwrap(), ok);
 
         write_pki(&ca, &cert, &key, "second");
         tokio::time::sleep(reload::CHECK_INTERVAL + Duration::from_millis(100)).await;
-        assert_eq!(get(transport.http()).await.unwrap(), 200);
-        // A client of the first files cannot open a new connection.
-        let first = tempfile::tempdir().unwrap();
-        let [old_ca, old_cert, old_key] =
-            ["ca.pem", "cert.pem", "key.pem"].map(|name| first.path().join(name));
-        write_pki(&old_ca, &old_cert, &old_key, "first");
-        let stale = peer_clients(&old_ca, &old_cert, &old_key).unwrap().http;
-        assert!(get(stale).await.is_err());
-        task.abort();
+        assert_eq!(get(transport.http(), urls[1].clone()).await.unwrap(), ok);
+        // The client of the first files cannot open a new connection.
+        assert!(get(first, urls[1].clone()).await.is_err());
+        for task in tasks {
+            task.abort();
+        }
     }
 }
