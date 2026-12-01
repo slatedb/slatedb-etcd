@@ -363,9 +363,16 @@ fn spawn_snapshot(
     let (transport, url, identity) = (transport.clone(), url.to_owned(), identity.clone());
     let (traffic, events) = (traffic.clone(), events.clone());
     tokio::spawn(async move {
-        // The task picks the HTTP client: a TLS file check must not delay the heartbeats.
-        let client = transport.http().await;
-        let sent = post_snapshot(&client, &url, &identity, message, &traffic).await;
+        // The task picks the HTTP client: a TLS file check must not delay the heartbeats. A
+        // stalled check fails the transfer, so that Raft sends the snapshot again.
+        let client = tokio::time::timeout(Duration::from_secs(10), transport.http()).await;
+        let sent = match client {
+            Ok(client) => post_snapshot(&client, &url, &identity, message, &traffic).await,
+            Err(_) => {
+                tracing::warn!(peer, "timed out waiting for the peer TLS files");
+                false
+            }
+        };
         report(&events, peer, true, sent).await;
     });
 }

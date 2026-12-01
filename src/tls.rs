@@ -238,7 +238,21 @@ impl Transport {
             let clients = clients.clone();
             let connector = tower::service_fn(move |uri: Uri| {
                 let (clients, host) = (clients.clone(), host.clone());
-                async move { connect_tls(clients.current().await.grpc.clone(), uri, host).await }
+                // One deadline covers the file check, the TCP connection, and the handshake, so
+                // that a stalled check fails this dial and a later retry can check again.
+                let connect = async move {
+                    connect_tls(clients.current().await.grpc.clone(), uri, host).await
+                };
+                async move {
+                    tokio::time::timeout(PEER_CONNECT_TIMEOUT, connect)
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "peer TLS connection timed out",
+                            )
+                        })?
+                }
             });
             return Ok(endpoint.connect_with_connector_lazy(connector));
         }
@@ -250,6 +264,9 @@ impl Transport {
         Ok(endpoint.connect_lazy())
     }
 }
+
+/// The longest time for a peer TLS connection, from the file check to the end of the handshake.
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The `http` URI that the TLS connector dials for the `https` URI `origin`, with its port.
 fn plain_uri(origin: &Uri) -> Result<String> {
@@ -271,17 +288,13 @@ async fn connect_tls(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.set_nodelay(true);
-    http.set_connect_timeout(Some(Duration::from_secs(10)));
     let stream = tower::ServiceExt::oneshot(http, uri)
         .await
         .map_err(std::io::Error::other)?
         .into_inner();
-    let handshake = tokio_rustls::TlsConnector::from(config).connect(server_name, stream);
-    let stream = tokio::time::timeout(Duration::from_secs(10), handshake)
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
-        })??;
+    let stream = tokio_rustls::TlsConnector::from(config)
+        .connect(server_name, stream)
+        .await?;
     // gRPC needs HTTP/2, which Tonic's own TLS also requires.
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(std::io::Error::other("the peer did not negotiate HTTP/2"));
