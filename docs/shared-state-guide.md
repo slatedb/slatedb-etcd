@@ -268,7 +268,7 @@ members.
 | --- | --- |
 | The leader stops with unflushed writes | The new leader materializes them from its overlay |
 | The old leader is partitioned | Its writer is fenced. It cannot change the manifest |
-| S3 is slow or down | New proposals fail at the overlay limit. Apply pauses at 2x |
+| S3 is slow or down | New writes wait up to 5 s at the overlay limit. Apply pauses at 2x |
 | One member cannot write to S3 | Its writer retries. The lead moves once to a healthy voter |
 | No member can write to S3 | Each writer retries after at most 30 s. Reads continue |
 | The writer cannot use the data | The writer halts and retries after at most 5 minutes |

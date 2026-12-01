@@ -1176,6 +1176,23 @@ impl Node {
         self.backlog(true)
     }
 
+    /// Return true when a client write must wait: as `backlogged`, or at the client limits.
+    /// Lease expiry and compaction steps skip these limits. Neither adds a client reply, and an
+    /// expired lease must not stay visible until a base switch frees the overlay.
+    fn clients_backlogged(&mut self) -> bool {
+        let causes = [
+            // Replies wait in `pending` until apply. The open put group is counted too.
+            self.pending.len() + self.put_proposals.len() >= MAX_PENDING,
+            // Apply pauses at twice the overlay soft limit. Hold writers above the soft limit
+            // until a base switch frees the overlay.
+            self.overlay_full(),
+        ];
+        for (count, hit) in self.backlog_rejects[5..].iter_mut().zip(causes) {
+            *count += u64::from(hit);
+        }
+        self.backlogged() | causes.contains(&true)
+    }
+
     /// Return true when a membership change must fail. The change skips the holds for ordinary
     /// writes: the byte holds keep room for it, so the remaining voters can remove a failed
     /// voter while the writes wait for a quorum. The caller checks room for the entry, pending
@@ -1207,11 +1224,6 @@ impl Node {
                     self.raw.raft.raft_log.unstable_entries(),
                     self.put_proposals.bytes(),
                 ),
-            // Replies wait in `pending` until apply. The open put group is counted too.
-            writes && self.pending.len() + self.put_proposals.len() >= MAX_PENDING,
-            // Apply pauses at twice the overlay soft limit. Hold writers above the soft limit
-            // until a base switch frees the overlay.
-            writes && self.overlay_full(),
         ];
         for (count, hit) in self.backlog_rejects.iter_mut().zip(causes) {
             *count += u64::from(hit);
@@ -1226,6 +1238,14 @@ impl Node {
         let response = response.into();
         if self.raw.raft.state != StateRole::Leader {
             response.error(self.error("not leader"));
+            return Ok(());
+        }
+        // A cluster request fails at once at these limits, so a membership change's checks stay
+        // current, and a member update does not wait behind client writes.
+        if matches!(command, RaftCommand::Cluster { .. })
+            && (self.pending.len() >= MAX_PENDING || self.overlay_full())
+        {
+            response.error(self.error("too many pending requests"));
             return Ok(());
         }
         let data = command.encode()?;
@@ -1251,11 +1271,6 @@ impl Node {
             }
             return Ok(());
         };
-        // A membership change fails at once, so its checks stay current.
-        if self.pending.len() >= MAX_PENDING || self.overlay_full() {
-            response.error(self.error("too many pending requests"));
-            return Ok(());
-        }
         if self.membership_backlogged() {
             response.error(self.error("state apply backlog is full"));
             return Ok(());
