@@ -79,19 +79,23 @@ setting.
 
 | Flag | Meaning and default |
 | --- | --- |
-| `--heartbeat-interval` | Heartbeat interval in milliseconds; 100 by default. It is also the Raft tick. |
+| `--heartbeat-interval` | Heartbeat interval in milliseconds, and the Raft tick; 100 by default. |
 | `--election-timeout` | Election timeout in milliseconds; 1000 by default. |
 
 The flags follow etcd: both are positive, the election timeout is at least five heartbeat
 intervals and at most 50 s, and the election timeout counts whole ticks, rounded down. Set the
 heartbeat near the round-trip time between members and the election timeout to about ten
-heartbeats. Give every member the same values: the lease extension of a new leader must cover a
-renewal that the old leader finished late, and each member derives both from its own flags. While
-members differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
-election timeout can promise more TTL than a new leader grants. The minimum lease TTL is 1.5 election timeouts
-rounded up to whole seconds, two seconds by default. A new leader extends each inherited lease
-by twice the election timeout. A leader hands its leadership to another voter after its writer
-fails for two of those extensions. A ReadIndex request is sent again every two heartbeats.
+heartbeats.
+
+Give every member the same values. The lease extension of a new leader must cover a renewal that
+the old leader finished late, and each member derives both from its own flags. While members
+differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
+election timeout can promise more TTL than a new leader grants.
+
+The minimum lease TTL is 1.5 election timeouts rounded up to whole seconds, two seconds by
+default. A new leader extends each inherited lease by twice the election timeout. When a failed
+writer hands leadership to a voter that does not take it within two election timeouts, the leader
+tries another voter. A ReadIndex request is sent again every two heartbeats.
 
 ## Watch progress
 
