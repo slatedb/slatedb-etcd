@@ -1153,15 +1153,23 @@ impl Node {
         let health = self.writer.health_report(term, self.apply_held_at);
         let body = json!({"member": self.options.id, "checkpoints": pinned, "publish": publish,
             "coverage": crate::peer::process_id(), "writer": health});
-        let client = self.options.transport.http.clone();
+        // The task picks the HTTP client: that can read TLS files, which must not delay Raft.
+        // One deadline covers the file check and the request. A report that comes late could
+        // replace a newer one on the leader and drop a pin; the next report carries the pins.
+        let transport = self.options.transport.clone();
         let identity = self.peer.clone();
         tokio::spawn(async move {
-            let sent = identity
-                .headers(client.post(url))
-                .timeout(Duration::from_secs(2))
-                .json(&body)
-                .send()
-                .await;
+            let send = async {
+                identity
+                    .headers(transport.http().await.post(url))
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let sent = tokio::time::timeout(Duration::from_secs(2), send)
+                .await
+                .unwrap_or_else(|_| Err("timed out".to_owned()));
             if let Err(error) = sent {
                 tracing::debug!(%error, "cannot send a view report");
             }
@@ -1442,11 +1450,13 @@ impl Node {
             return;
         };
         let url = format!("{}{WRITE_PROBE_ROUTE}", crate::cluster::url(address));
-        let request = self.peer.headers(self.options.transport.http.post(url));
+        let transport = self.options.transport.clone();
+        let identity = self.peer.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
             let replied = async {
                 let body = WriteProbeRequest { member, nonce };
+                let request = identity.headers(transport.http().await.post(url));
                 let response = request.timeout(REPLY_WAIT).json(&body).send().await?;
                 response.error_for_status()?.json::<WriteProbeReply>().await
             };

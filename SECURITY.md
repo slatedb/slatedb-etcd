@@ -26,7 +26,8 @@ Enabling Auth alone does not make that shared listener safe for untrusted local 
 Use separate client and peer listeners with mutual peer TLS for identity separation.
 A peer certificate grants access to trusted forwarding and diagnostic controls.
 Keep peer and client CAs separate, and restrict peer private keys to trusted operators.
-Certificate reload remains unsupported. Automatic TLS gives encryption, not trusted peer identity.
+Certificate, key, and CA files reload on change.
+Automatic TLS gives encryption, not trusted peer identity.
 Remote operation has controlled three-guest coverage, not independent physical host validation.
 Do not expose the service through a public proxy or port forward.
 

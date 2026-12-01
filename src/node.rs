@@ -101,6 +101,8 @@ pub enum Event {
     PeerFrame(Message, usize, Response),
     Status(Response),
     Metrics(oneshot::Sender<crate::metrics::Sample>),
+    /// The member facts that the HTTP `/health` and `/readyz` checks read.
+    Health(oneshot::Sender<HealthView>),
     LogStats(Response),
     Checkpoint(Response),
     LocalValue(String, Response),
@@ -142,6 +144,18 @@ pub enum Event {
         nonce: u64,
         reply: std::result::Result<WriteProbeReply, String>,
     },
+}
+
+/// What the HTTP health endpoints read from the event loop, like etcd's `ServerHealth`.
+#[derive(Debug, Clone, Default)]
+pub struct HealthView {
+    /// The `AlarmType` of each active alarm, in the order of the alarm list.
+    pub alarms: Vec<i32>,
+    /// The Raft leader, or 0 when the member knows none.
+    pub leader: u64,
+    /// The member is a learner, or does not know its membership yet, as a joining member
+    /// before its first snapshot.
+    pub learner: bool,
 }
 
 /// A metrics scrape asks the event loop for a sample.
@@ -388,6 +402,9 @@ impl Node {
             &shared,
         )
         .await?;
+        let manual_apply = transport_override.is_some();
+        // Before recovery, which can announce checkpoints too. See `Worker::step`.
+        state.set_open_retries(!manual_apply);
         let recovered = async {
             // Apply takes the quota from the cluster claim. The flag only shows a difference.
             state.set_quota_flag(options.effective_quota());
@@ -409,7 +426,7 @@ impl Node {
             }
             if options.require_peer_tls {
                 ensure!(
-                    options.transport.tls.is_some(),
+                    options.transport.is_secure(),
                     "remote peers require a TLS transport"
                 );
                 for member in state.members.members.values() {
@@ -467,12 +484,10 @@ impl Node {
                 return Err(error);
             }
         };
-        let manual_apply = transport_override.is_some();
         let identity = crate::peer::Identity {
             cluster: options.cluster_id.clone(),
             store: Some(state.store_id().to_string()),
         };
-        state.set_open_retries(!manual_apply);
         let links = match transport_override {
             Some(senders) => links::PeerLinks::manual(senders),
             None => links::PeerLinks::dial(
@@ -1036,6 +1051,19 @@ impl Node {
                 // etcd creates a Watch at the local revision. Wait like a read so that the
                 // create covers a Put this member already answered.
                 self.early_puts.watch_barrier(self.state.applied, response);
+            }
+            Event::Health(response) => {
+                // Answer from the published applied state, so that a slow apply cannot fail it.
+                let _ = response.send(HealthView {
+                    alarms: self.state.alarms.clone(),
+                    leader: self.raw.raft.leader_id,
+                    learner: self
+                        .state
+                        .members
+                        .members
+                        .get(&self.options.id)
+                        .is_none_or(|m| m.is_learner),
+                });
             }
             Event::Metrics(response) => {
                 let id = self.options.id;
