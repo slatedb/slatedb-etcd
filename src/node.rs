@@ -861,7 +861,7 @@ impl Node {
                     M::Defragment => {
                         self.defragment_shared(credentials.unwrap_or_default(), response)?
                     }
-                    M::Alarm(_) | M::Downgrade(_) => self.propose(
+                    M::Alarm(_) | M::EtcdAlarm(_) | M::Downgrade(_) => self.propose(
                         RaftCommand::Maintenance {
                             id: uuid::Uuid::new_v4().to_string(),
                             request,

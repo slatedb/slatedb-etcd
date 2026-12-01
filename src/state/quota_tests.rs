@@ -205,10 +205,9 @@ async fn quota_matches_scan_across_state_changes() {
         .apply_maintenance(
             state.applied + 1,
             &crate::maintenance::Command::Alarm(AlarmRequest {
-                // The NOSPACE alarm of origin member 1, from the full Put above.
                 action: alarm_request::AlarmAction::Deactivate as i32,
-                member_id: 1,
-                alarm: 1,
+                member_id: 0,
+                alarm: 0,
             }),
             &credentials,
         )
@@ -216,7 +215,6 @@ async fn quota_matches_scan_across_state_changes() {
         .unwrap()
         .result
         .unwrap();
-    assert!(state.alarms.is_empty());
     check(&state).await;
     state
         .apply_etcd(
@@ -312,5 +310,52 @@ async fn append_accounting_keeps_original_absence_through_batch_rewrites() {
     state.write_batch(batch, 2).await.unwrap();
     check(&state).await;
     assert_eq!(state.logical_bytes.total(), 0);
+    state.close().await.unwrap();
+}
+
+/// A log entry of `Alarm` keeps its rules, so that a replay after an upgrade applies it as the
+/// earlier binary did: a disarm with member ID 0 clears the alarm of member 1, and the next Put
+/// applies. `EtcdAlarm` acts on the exact member and type, as etcd does.
+#[tokio::test]
+async fn logged_alarm_entries_keep_their_rules() {
+    use alarm_request::AlarmAction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = StateMachine::open_test(dir.path()).await.unwrap();
+    let credentials = Credentials::default();
+    let alarm = |action: AlarmAction, member_id, alarm| AlarmRequest {
+        action: action as i32,
+        member_id,
+        alarm,
+    };
+    for (command, alarms) in [
+        (
+            crate::maintenance::Command::EtcdAlarm(alarm(AlarmAction::Activate, 1, 1)),
+            1,
+        ),
+        // An exact Deactivate needs the member: member ID 0 is another member.
+        (
+            crate::maintenance::Command::EtcdAlarm(alarm(AlarmAction::Deactivate, 0, 1)),
+            1,
+        ),
+        // The earlier rules: member ID 0 matches member 1.
+        (
+            crate::maintenance::Command::Alarm(alarm(AlarmAction::Deactivate, 0, 1)),
+            0,
+        ),
+    ] {
+        state
+            .apply_maintenance(state.applied + 1, &command, &credentials)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(state.alarms.len(), alarms, "{command:?}");
+    }
+    assert!(state
+        .apply_etcd(state.applied + 1, &put(b"after", b"disarm", 0))
+        .await
+        .unwrap()
+        .result
+        .is_ok());
     state.close().await.unwrap();
 }

@@ -28,11 +28,12 @@ func TestAlarmRequestSemantics(t *testing.T) {
 	steps := []step{
 		{activate, 0, pb.AlarmType_NONE},
 		{get, 0, pb.AlarmType_NONE},
+		// Alone, the unknown alarm type lets the Put probe check that it does not block writes.
+		{activate, 0, unknown},
 		{activate, 0, pb.AlarmType_NOSPACE},
 		{activate, 0, pb.AlarmType_NOSPACE},
 		{activate, self, pb.AlarmType_NOSPACE},
 		{activate, other, pb.AlarmType_CORRUPT},
-		{activate, 0, unknown},
 		{get, 0, pb.AlarmType_NONE},
 		{get, self, pb.AlarmType_NOSPACE},
 		{get, 0, pb.AlarmType_CORRUPT},

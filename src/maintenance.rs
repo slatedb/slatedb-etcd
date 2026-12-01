@@ -14,6 +14,10 @@ pub enum Command {
     Alarm(AlarmRequest),
     MoveLeader(u64),
     Downgrade(DowngradeRequest),
+    /// An Alarm request with the rules of etcd v3.6.5. Log entries of `Alarm` keep the earlier
+    /// rules, so that a replay after an upgrade applies them as before. The log stores the
+    /// variant index, so new variants go last.
+    EtcdAlarm(AlarmRequest),
 }
 
 pub fn has_put(request: &RequestOp) -> bool {
