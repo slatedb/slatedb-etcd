@@ -649,6 +649,9 @@ impl Worker {
         };
         #[cfg(test)]
         if manual {
+            // `step` waits for the running opens. An open that retries until the next
+            // announcement would hold the job that makes it.
+            executor.state.set_open_retries(false);
             return Self {
                 control,
                 work,
