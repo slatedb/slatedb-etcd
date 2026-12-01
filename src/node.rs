@@ -101,6 +101,8 @@ pub enum Event {
     PeerFrame(Message, usize, Response),
     Status(Response),
     Metrics(oneshot::Sender<crate::metrics::Sample>),
+    /// The member facts that the HTTP `/health` and `/readyz` checks read.
+    Health(Response),
     LogStats(Response),
     Checkpoint(Response),
     LocalValue(String, Response),
@@ -142,6 +144,16 @@ pub enum Event {
         nonce: u64,
         reply: std::result::Result<WriteProbeReply, String>,
     },
+}
+
+/// What the HTTP health endpoints read from the event loop, like etcd's `ServerHealth`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct HealthView {
+    /// The `AlarmType` of each active alarm, in the order of the alarm list.
+    pub alarms: Vec<i32>,
+    /// The Raft leader, or 0 when the member knows none.
+    pub leader: u64,
+    pub learner: bool,
 }
 
 /// A metrics scrape asks the event loop for a sample.
@@ -1036,6 +1048,21 @@ impl Node {
                 // etcd creates a Watch at the local revision. Wait like a read so that the
                 // create covers a Put this member already answered.
                 self.early_puts.watch_barrier(self.state.applied, response);
+            }
+            Event::Health(response) => {
+                let id = self.options.id;
+                // The apply worker adds the alarms, which live in the applied state.
+                let view = HealthView {
+                    alarms: Vec::new(),
+                    leader: self.raw.raft.leader_id,
+                    learner: self
+                        .state
+                        .members
+                        .members
+                        .get(&id)
+                        .is_some_and(|m| m.is_learner),
+                };
+                self.enqueue_query(Query::Health(view, response));
             }
             Event::Metrics(response) => {
                 let id = self.options.id;

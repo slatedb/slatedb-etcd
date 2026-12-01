@@ -110,6 +110,8 @@ pub(super) enum Query {
     Read(RequestOp, Option<crate::auth::Credentials>, ClientResponse),
     Linear(RequestOp, Option<crate::auth::Credentials>, u64),
     Local(String, Response),
+    /// The facts of the HTTP health checks: the node's, completed with the active alarms.
+    Health(super::HealthView, Response),
     /// Start a native backup at the applied boundary. The image streams outside the worker.
     Snapshot(
         crate::auth::Credentials,
@@ -161,7 +163,8 @@ impl Query {
             }
             Self::Maintenance(_, _, _, response)
             | Self::AuthLookup(_, response)
-            | Self::Local(_, response) => response,
+            | Self::Local(_, response)
+            | Self::Health(_, response) => response,
         };
         let _ = response.send(Err(error));
     }
@@ -490,6 +493,14 @@ impl Executor {
                 },
                 Query::Linear(..) | Query::Read(..) => {
                     anyhow::bail!("read reached the apply worker")
+                }
+                Query::Health(mut view, response) => {
+                    view.alarms = self.state.alarms.iter().map(|a| a.alarm).collect();
+                    Output::Query {
+                        response,
+                        value: Ok(serde_json::to_value(view)?),
+                        require_leader: false,
+                    }
                 }
                 Query::Local(key, response) => {
                     // A storage error of this diagnostic read fails only its request.
