@@ -276,6 +276,54 @@ async fn a_disk_cache_that_overlaps_the_data_directory_is_refused() {
     server.shutdown().await.unwrap();
 }
 
+/// A default `sst-cache` that links elsewhere keeps working, also to a disk mounted inside the
+/// data directory, as it did before `--state-disk-cache-dir`. The link and the flag name one cache,
+/// so a member with the flag on the link target does not start beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_linked_default_cache_keeps_working_and_stays_exclusive() {
+    let (data, fast, other) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let inside = data.path().join("nvme").join("cache");
+    std::fs::create_dir_all(&inside).unwrap();
+    let link = data.path().join(crate::state::shared::DISK_CACHE);
+    std::os::unix::fs::symlink(&inside, &link).unwrap();
+    let server = start_cached(data.path(), None, 64 << 20).await.unwrap();
+    server.shutdown().await.unwrap();
+    std::fs::remove_file(&link).unwrap();
+
+    let target = fast.path().join(crate::state::shared::DISK_CACHE);
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let server = start_cached(data.path(), None, 64 << 20).await.unwrap();
+    let error = start_cached(other.path(), Some(fast.path()), 64 << 20)
+        .await
+        .err()
+        .expect("two paths to one cache both started");
+    assert!(
+        error.to_string().contains("in use by another member"),
+        "{error:#}"
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// A refused cache path creates nothing, so the member starts once the flag is corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_cache_path_leaves_the_data_directory_unchanged() {
+    let data = tempfile::tempdir().unwrap();
+    let objects = data.path().join("objects");
+    let error = start_cached(data.path(), Some(&objects), 64 << 20)
+        .await
+        .err()
+        .expect("a cache inside the data directory started");
+    assert!(error.to_string().contains("overlaps"), "{error:#}");
+    assert!(!objects.exists());
+    let server = start_cached(data.path(), None, 64 << 20).await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 /// `/debug/value` reads in the apply worker. A failed GET fails only the diagnostic request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_diagnostic_read_fails_only_its_request() {

@@ -1164,44 +1164,74 @@ const DISK_CACHE_FILES: usize = 64;
 /// The subdirectory of the SST disk cache, in the data directory or in `--state-disk-cache-dir`.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
 
-/// Create the directory of the SST disk cache and lock it for this process, for as long as the
-/// node holds the file. A second member on the same cache, by flag or by its data directory, fails
-/// here instead of evicting the files of the first. The lock file is beside `sst-cache`, so the
-/// cache never counts or evicts it.
+/// Create the SST disk cache directory, `sst-cache` in `dir` or in the data directory `data`,
+/// and lock it for as long as the node holds the returned file. The lock is on the directory
+/// itself, so a second member fails here whatever path names the same cache.
 ///
-/// The cache scans and evicts every file under `<dir>/sst-cache`, so that directory must not hold
-/// the data directory, and the only place inside the data directory is the default one.
+/// The cache scans and evicts every file under `sst-cache`, so its tree must not hold the data
+/// directory or the Raft log. A configured `dir` is checked before anything is created; inside
+/// the data directory it may only name the default place. A default `sst-cache` that is a link
+/// keeps working wherever it points, if its tree is disjoint from those files.
 pub(crate) fn lock_disk_cache(
-    dir: &std::path::Path,
+    dir: Option<&std::path::Path>,
     data: &std::path::Path,
 ) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
-    let cache = dir.join(DISK_CACHE);
+    let data = data.canonicalize()?;
+    let raft = data.join("raft").canonicalize()?;
+    let overlap = |cache: &std::path::Path| {
+        anyhow::anyhow!(
+            "the disk cache {} overlaps the data directory {}",
+            cache.display(),
+            data.display()
+        )
+    };
+    let cache = match dir {
+        Some(dir) => {
+            let cache = resolve(&dir.join(DISK_CACHE))?;
+            if data.starts_with(&cache)
+                || (cache.starts_with(&data) && cache != data.join(DISK_CACHE))
+            {
+                return Err(overlap(&cache));
+            }
+            dir.join(DISK_CACHE)
+        }
+        None => data.join(DISK_CACHE),
+    };
     std::fs::create_dir_all(&cache)
         .with_context(|| format!("create the disk cache directory {}", cache.display()))?;
-    let (cache, data) = (cache.canonicalize()?, data.canonicalize()?);
-    ensure!(
-        !data.starts_with(&cache) && (!cache.starts_with(&data) || cache == data.join(DISK_CACHE)),
-        "the disk cache {} overlaps the data directory {}",
-        cache.display(),
-        data.display()
-    );
-    let path = dir.join(format!("{DISK_CACHE}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let resolved = cache.canonicalize()?;
+    if data.starts_with(&resolved) || raft.starts_with(&resolved) || resolved.starts_with(&raft) {
+        return Err(overlap(&resolved));
+    }
+    let file = std::fs::File::open(&cache).with_context(|| format!("open {}", cache.display()))?;
     // SAFETY: the descriptor belongs to `file` for the whole call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         bail!(
-            "the disk cache directory {} is in use by another member: {error}",
-            dir.display()
+            "the disk cache {} is in use by another member: {error}",
+            resolved.display()
         );
     }
     Ok(file)
+}
+
+/// The absolute form of `path` without creating it: its nearest existing ancestor resolved, then
+/// the remaining components. A `..` in the remainder is refused, since its meaning depends on
+/// links that do not exist yet.
+fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut base = path.as_path();
+    let mut rest = vec![];
+    while !base.exists() {
+        rest.push(base.file_name().context("no existing ancestor")?);
+        base = base.parent().context("no existing ancestor")?;
+    }
+    let mut resolved = base.canonicalize()?;
+    for part in rest.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
 }
 
 impl StateMachine {

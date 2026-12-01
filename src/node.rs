@@ -384,12 +384,13 @@ impl Node {
             store_id: None,
         };
         // Two members must not share a disk cache: each evicts by its own count of the files.
-        let cache_dir = options
-            .state_disk_cache_dir
-            .as_deref()
-            .unwrap_or(&options.dir);
         let disk_cache_lock = (options.state_cache.disk_bytes > 0)
-            .then(|| crate::state::shared::lock_disk_cache(cache_dir, &options.dir))
+            .then(|| {
+                crate::state::shared::lock_disk_cache(
+                    options.state_disk_cache_dir.as_deref(),
+                    &options.dir,
+                )
+            })
             .transpose()?;
         let mut state = StateMachine::open_bound(
             &options.object_store,
