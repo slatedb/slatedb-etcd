@@ -73,7 +73,7 @@ impl Service {
                     .await
                     .map_err(|_| Status::deadline_exceeded("etcdserver: maintenance timed out"))??
             }
-            Err(error) => return Err(Status::unavailable(error.error)),
+            Err(error) => return Err(node_status(error, "")),
         };
         Ok(Response::new(response))
     }

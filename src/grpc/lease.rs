@@ -28,7 +28,7 @@ impl Service {
                 self.forward_lease(error.leader_id, command, &credentials)
                     .await?
             }
-            Err(error) => return Err(Status::unavailable(format!("etcdserver: {}", error.error))),
+            Err(error) => return Err(node_status(error, "etcdserver: ")),
         };
         if let Some(header) = response.header_mut() {
             header.member_id = self.member;
@@ -323,9 +323,7 @@ impl Stream for KeepAliveStream {
                             this.forward(id, error.leader_id);
                             continue;
                         }
-                        Ok(Err(error)) => {
-                            Err(Status::unavailable(format!("etcdserver: {}", error.error)))
-                        }
+                        Ok(Err(error)) => Err(node_status(error, "etcdserver: ")),
                     };
                     return this.finish(result);
                 }

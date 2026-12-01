@@ -146,8 +146,8 @@ struct Args {
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     #[arg(long, default_value = "5m", value_parser = humantime::parse_duration)]
     view_pin_max: std::time::Duration,
-    /// Shared mode: reject client proposals above this overlay size, in bytes. Apply waits
-    /// above twice this size.
+    /// Shared mode: hold new client writes above this overlay size, in bytes, for up to 5 s.
+    /// Apply waits above twice this size.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_MAX_BYTES)]
     overlay_max_bytes: u64,
     /// Shared mode: `fenced` deletes unpinned old view checkpoints, with a known race against a
