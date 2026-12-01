@@ -14,7 +14,7 @@ use crate::node::Event;
 use crate::proto::peer::{
     transport_client::TransportClient,
     transport_server::{Transport, TransportServer},
-    Frame, Receipt,
+    Batch, Frame, Receipt,
 };
 
 mod receive;
@@ -42,6 +42,32 @@ pub(crate) fn service(state: ApiState) -> TransportServer<Service> {
 #[tonic::async_trait]
 impl Transport for Service {
     type ExchangeStream = ReceiverStream<Result<Receipt, Status>>;
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let header = |name| request.metadata().get(name).and_then(|v| v.to_str().ok());
+        self.0
+            .admit(header(CLUSTER), header(STORE))
+            .map_err(Status::permission_denied)?;
+        let process = process_of(
+            request
+                .metadata()
+                .get(PROCESS)
+                .map(|value| value.as_bytes()),
+        );
+        let incoming = request.into_inner();
+        let events = self.0.peer_events.clone();
+        let (responses, stream) = mpsc::channel(WINDOW);
+        tokio::spawn(async move {
+            if let Err(error) = receive::run_batches(incoming, events, &responses, process).await {
+                let _ = responses.send(Err(error)).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
 
     async fn exchange(
         &self,
@@ -219,7 +245,9 @@ pub(crate) async fn transport_to(
         return;
     };
     let mut url = format!("{}/raft", crate::cluster::url(&current));
-    while let Some(first) = messages.recv().await {
+    // Use `Flow` until a peer answers that it does not have it, then `Exchange` on this link.
+    let mut flow = true;
+    while let Some(mut first) = messages.recv().await {
         if address.has_changed().unwrap_or(false) {
             let next = address.borrow_and_update().clone();
             if let Ok(next_channel) = transport.channel(&next) {
@@ -230,6 +258,28 @@ pub(crate) async fn transport_to(
         if first.get_msg_type() == MessageType::MsgSnapshot {
             spawn_snapshot(&transport, &url, &identity, first, &traffic, &events, peer);
             continue;
+        }
+        if flow {
+            let link = Link {
+                peer,
+                identity: &identity,
+                events: &events,
+                transport: &transport,
+                url: &url,
+                traffic: &traffic,
+            };
+            match run_flow(first, &channel, &mut messages, link).await {
+                FlowEnd::Closed => return,
+                FlowEnd::Failed => continue,
+                FlowEnd::Unsupported(message) => {
+                    tracing::info!(peer, "the peer has no batched transport; using the old one");
+                    flow = false;
+                    match message {
+                        Some(message) => first = message,
+                        None => continue,
+                    }
+                }
+            }
         }
         let mut client =
             TransportClient::new(channel.clone()).max_encoding_message_size(FRAME_LIMIT);
@@ -345,6 +395,222 @@ pub(crate) async fn transport_to(
                 &traffic,
             )
             .await;
+        }
+    }
+}
+
+/// The peer protocol version that this binary speaks, and the oldest one that it accepts. Each
+/// side sends both in the stream metadata; see the rolling upgrade RFC, section 5.5.
+pub(crate) const PROTOCOL: &str = "x-peer-protocol";
+const PROTOCOL_VERSION: &str = "binary=1,min=0";
+/// A batch takes queued messages up to this size, and always at least one message.
+const BATCH_BYTES: usize = 1024 * 1024;
+const BATCH_MESSAGES: usize = 256;
+/// The sender asks for a Receipt at least this often, as a probe of the peer and its RTT.
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+struct Link<'a> {
+    peer: u64,
+    identity: &'a Identity,
+    events: &'a mpsc::Sender<Event>,
+    transport: &'a crate::tls::Transport,
+    url: &'a str,
+    traffic: &'a std::sync::Arc<crate::metrics::PeerTraffic>,
+}
+
+enum FlowEnd {
+    /// The node closed the message queue.
+    Closed,
+    /// The stream failed; the sender reported it.
+    Failed,
+    /// The peer has no `Flow`. The message, if the sender still holds it, goes on the old stream.
+    Unsupported(Option<Message>),
+}
+
+/// Add the sender identity to a peer stream request.
+fn peer_request<T>(identity: &Identity, body: T) -> Option<Request<T>> {
+    let mut request = Request::new(body);
+    request
+        .metadata_mut()
+        .insert(CLUSTER, identity.cluster.parse().ok()?);
+    if let Some(store) = &identity.store {
+        request.metadata_mut().insert(STORE, store.parse().ok()?);
+    }
+    if let Ok(process) = process_id().to_string().parse() {
+        request.metadata_mut().insert(PROCESS, process);
+    }
+    request.metadata_mut().insert(
+        PROTOCOL,
+        tonic::metadata::MetadataValue::from_static(PROTOCOL_VERSION),
+    );
+    Some(request)
+}
+
+/// Send messages to one peer on a `Flow` stream: each batch carries the messages that wait in the
+/// queue. Raft needs no receipt for each message, so the sender asks for one only to probe the
+/// peer, and before a snapshot, which must follow the messages before it.
+async fn run_flow(
+    first: Message,
+    channel: &tonic::transport::Channel,
+    messages: &mut mpsc::Receiver<Message>,
+    link: Link<'_>,
+) -> FlowEnd {
+    let Link {
+        peer,
+        identity,
+        events,
+        transport,
+        url,
+        traffic,
+    } = link;
+    let mut client = TransportClient::new(channel.clone()).max_encoding_message_size(FRAME_LIMIT);
+    let (batches, stream) = mpsc::channel::<Batch>(WINDOW);
+    let Some(request) = peer_request(identity, ReceiverStream::new(stream)) else {
+        report(events, peer, false, false).await;
+        return FlowEnd::Closed;
+    };
+    let response = match tokio::time::timeout(PROGRESS_TIMEOUT, client.flow(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
+            return FlowEnd::Unsupported(Some(first));
+        }
+        other => {
+            tracing::info!(peer, result = ?other.map(|r| r.map(|_| ())), "peer stream did not open");
+            failed(events, peer, messages, false, 1, traffic).await;
+            return FlowEnd::Failed;
+        }
+    };
+    let mut receipts = response.into_inner();
+    let mut carry = Some(first);
+    let mut snapshot: Option<Message> = None;
+    let mut sequence = 0_u64;
+    // The sequence of the batch that asks for a Receipt, and when it left.
+    let mut confirm: Option<(u64, Instant)> = None;
+    let mut last_probe = Instant::now() - PROBE_INTERVAL;
+    let mut healthy = false;
+    // Messages sent since the last Receipt. A failure counts them as lost.
+    let mut unconfirmed = 0_usize;
+    // An older peer routes no `Flow`: its answer, Unimplemented, comes on the receipt stream.
+    let mut unsupported = false;
+    let result: Result<()> = async {
+        loop {
+            // Send what is ready: the carried message and the queue behind it, or a request for
+            // a Receipt before a snapshot.
+            let wants_snapshot_confirm = snapshot.is_some() && confirm.is_none();
+            if carry.is_some() || wants_snapshot_confirm {
+                let mut batch = Batch { sequence: 0, messages: Vec::new(), confirm: false };
+                let mut bytes = 0;
+                let mut count = 0;
+                let mut next = carry.take();
+                while let Some(message) = next.take() {
+                    if message.get_msg_type() == MessageType::MsgSnapshot {
+                        snapshot = Some(message);
+                        break;
+                    }
+                    let payload = message.encode_to_vec();
+                    ensure!(payload.len() + 16 <= FRAME_LIMIT, "peer frame is too large");
+                    bytes += payload.len();
+                    batch.messages.push(payload.into());
+                    count += 1;
+                    if bytes >= BATCH_BYTES || count >= BATCH_MESSAGES {
+                        break;
+                    }
+                    next = messages.try_recv().ok();
+                }
+                let now = Instant::now();
+                let probe = confirm.is_none()
+                    && (!healthy || now - last_probe >= PROBE_INTERVAL || snapshot.is_some());
+                // An empty batch only asks for the Receipt before a snapshot.
+                ensure!(!batch.messages.is_empty() || probe || snapshot.is_none() || confirm.is_some(),
+                    "a snapshot waits for no Receipt");
+                if !batch.messages.is_empty() || probe {
+                    sequence = sequence.checked_add(1).context("peer sequence exhausted")?;
+                    batch.sequence = sequence;
+                    batch.confirm = probe;
+                    if probe {
+                        confirm = Some((sequence, now));
+                        last_probe = now;
+                    }
+                    unconfirmed += count;
+                    batches
+                        .try_send(batch)
+                        .map_err(|_| anyhow::anyhow!("peer stream queue is unavailable"))?;
+                    traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let deadline = confirm.map_or_else(|| Instant::now() + PROGRESS_TIMEOUT, |(_, at)| at + PROGRESS_TIMEOUT);
+            tokio::select! {
+                receipt = receipts.message() => {
+                    let receipt = match receipt {
+                        Err(status) if status.code() == tonic::Code::Unimplemented && !healthy => {
+                            unsupported = true;
+                            anyhow::bail!("the peer has no Flow");
+                        }
+                        receipt => receipt?.context("peer stream closed")?,
+                    };
+                    let (expected, sent_at) = confirm.take().context("unexpected peer receipt")?;
+                    ensure!(receipt.sequence == expected, "peer receipt is out of order");
+                    traffic.observe_rtt(peer, Instant::now() - sent_at);
+                    unconfirmed = 0;
+                    if !healthy {
+                        report(events, peer, false, true).await;
+                        healthy = true;
+                    }
+                    // The snapshot follows every message before it: wait for a Receipt of the last
+                    // batch. Otherwise the next turn asks for one.
+                    if receipt.sequence == sequence {
+                        if let Some(message) = snapshot.take() {
+                            spawn_snapshot(transport, url, identity, message, traffic, events, peer);
+                        }
+                    }
+                }
+                message = messages.recv(), if snapshot.is_none() && batches.capacity() > 0 => {
+                    let Some(message) = message else { return Ok(()); };
+                    carry = Some(message);
+                }
+                _ = tokio::time::sleep_until(deadline), if confirm.is_some() => {
+                    anyhow::bail!("peer stream made no progress");
+                }
+                // The stream holds a full window of batches: look again when h2 took some.
+                _ = tokio::time::sleep(Duration::from_millis(5)), if snapshot.is_none() && batches.capacity() == 0 => {}
+            }
+        }
+    }
+    .await;
+    // An older peer answers at once and closes the request stream, so a send can fail before the
+    // sender reads the answer. Read it before treating the failure as a broken link.
+    if result.is_err() && !unsupported && !healthy && batches.is_closed() {
+        if let Ok(Err(status)) = tokio::time::timeout(PROGRESS_TIMEOUT, receipts.message()).await {
+            unsupported = status.code() == tonic::Code::Unimplemented;
+        }
+    }
+    match result {
+        Ok(()) => FlowEnd::Closed,
+        Err(_) if unsupported => {
+            // Raft sends the lost messages again, on the old stream.
+            failed(
+                events,
+                peer,
+                messages,
+                snapshot.is_some(),
+                unconfirmed.max(1),
+                traffic,
+            )
+            .await;
+            FlowEnd::Unsupported(None)
+        }
+        Err(error) => {
+            tracing::info!(peer, %error, "peer stream failed");
+            failed(
+                events,
+                peer,
+                messages,
+                snapshot.is_some(),
+                unconfirmed.max(1),
+                traffic,
+            )
+            .await;
+            FlowEnd::Failed
         }
     }
 }

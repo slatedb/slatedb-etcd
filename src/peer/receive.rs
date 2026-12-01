@@ -76,3 +76,96 @@ pub(super) async fn run(
         }
     }
 }
+
+struct PendingBatch {
+    sequence: u64,
+    bytes: usize,
+    confirm: bool,
+    deadline: Instant,
+    completed: oneshot::Receiver<Result<(), String>>,
+}
+
+/// Receive the batches of one `Flow` stream. The node steps each batch in one event. A batch that
+/// asks for it gets a Receipt once the node took all its messages; a refused message ends the
+/// stream with an error, so the sender reports the peer unreachable as before.
+pub(super) async fn run_batches(
+    mut incoming: tonic::Streaming<Batch>,
+    events: mpsc::Sender<Event>,
+    responses: &mpsc::Sender<Result<Receipt, Status>>,
+    process: Option<u64>,
+) -> Result<(), Status> {
+    let mut named = false;
+    let mut sequence = 0_u64;
+    let mut pending: VecDeque<PendingBatch> = VecDeque::new();
+    let mut bytes = 0;
+    let mut closed = false;
+    loop {
+        if closed && pending.is_empty() {
+            return Ok(());
+        }
+        let deadline = pending
+            .front()
+            .map_or_else(Instant::now, |first| first.deadline);
+        tokio::select! {
+            _ = responses.closed() => return Ok(()),
+            batch = incoming.message(), if !closed && pending.len() < WINDOW && bytes < BYTE_TARGET => {
+                let Some(batch) = batch? else {
+                    closed = true;
+                    continue;
+                };
+                if Some(batch.sequence) != sequence.checked_add(1) {
+                    return Err(Status::invalid_argument("peer sequence is out of order"));
+                }
+                sequence = batch.sequence;
+                let mut size = 0;
+                let mut messages = Vec::with_capacity(batch.messages.len());
+                for payload in batch.messages {
+                    size += payload.len();
+                    let message = decode_message(payload.into())
+                        .map_err(|_| Status::invalid_argument("invalid Raft message"))?;
+                    if message.get_msg_type() == MessageType::MsgSnapshot {
+                        return Err(Status::invalid_argument("snapshots require the durable endpoint"));
+                    }
+                    messages.push(message);
+                }
+                let (response, completed) = oneshot::channel();
+                match messages.first() {
+                    // An empty batch only asks for a Receipt after the batches before it.
+                    None if batch.confirm => { let _ = response.send(Ok(())); }
+                    None => return Err(Status::invalid_argument("empty peer batch")),
+                    Some(first) => {
+                        if !named {
+                            named = true;
+                            let member = first.from;
+                            events.try_send(Event::PeerProcess { member, process })
+                                .map_err(|_| Status::unavailable("peer queue is unavailable"))?;
+                        }
+                        events.try_send(Event::PeerBatch(messages, size, response))
+                            .map_err(|_| Status::unavailable("peer queue is unavailable"))?;
+                    }
+                }
+                bytes += size;
+                pending.push_back(PendingBatch {
+                    sequence,
+                    bytes: size,
+                    confirm: batch.confirm,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    completed,
+                });
+            }
+            result = async { (&mut pending.front_mut().unwrap().completed).await }, if !pending.is_empty() => {
+                result.map_err(|_| Status::unavailable("peer stopped"))?
+                    .map_err(Status::unavailable)?;
+                let first = pending.pop_front().unwrap();
+                bytes -= first.bytes;
+                if first.confirm {
+                    responses.send(Ok(Receipt { sequence: first.sequence })).await
+                        .map_err(|_| Status::cancelled("peer stream closed"))?;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline), if !pending.is_empty() => {
+                return Err(Status::deadline_exceeded("peer receipt timed out"));
+            }
+        }
+    }
+}

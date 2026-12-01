@@ -775,3 +775,31 @@ async fn a_full_client_queue_does_not_drop_peer_frames() {
         Some(Event::ViewAck { member: 2, .. })
     ));
 }
+
+/// A member of an older binary routes only `Exchange`. A `Flow` call to it must fail with
+/// Unimplemented, so that a newer sender falls back to `Exchange` on that link.
+#[tokio::test]
+async fn flow_to_a_member_without_it_is_unimplemented() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route("/kv", axum::routing::post(|| async { "" }))
+        .route_service(
+            "/slatedb.peer.Transport/Exchange",
+            axum::routing::any(|| async { "" }),
+        );
+    let task = tokio::spawn(crate::tls::serve(listener, router, None));
+    let channel = crate::tls::Transport::default()
+        .channel(&format!("http://{address}"))
+        .unwrap();
+    let mut client = TransportClient::new(channel);
+    let status = match client
+        .flow(Request::new(tokio_stream::empty::<Batch>()))
+        .await
+    {
+        Err(status) => status,
+        Ok(response) => response.into_inner().message().await.unwrap_err(),
+    };
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
+    task.abort();
+}

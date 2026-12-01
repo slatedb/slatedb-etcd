@@ -100,6 +100,10 @@ pub fn router(state: ApiState) -> Router {
             "/slatedb.peer.Transport/Exchange",
             crate::peer::service(state.clone()),
         )
+        .route_service(
+            "/slatedb.peer.Transport/Flow",
+            crate::peer::service(state.clone()),
+        )
         .route("/kv", post(propose))
         .route("/raft", post(raft_message))
         .route(crate::peer::COVERED_ROUTE, post(covered_snapshot))
