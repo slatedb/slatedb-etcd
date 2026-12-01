@@ -102,7 +102,7 @@ pub enum Event {
     Status(Response),
     Metrics(oneshot::Sender<crate::metrics::Sample>),
     /// The member facts that the HTTP `/health` and `/readyz` checks read.
-    Health(Response),
+    Health(oneshot::Sender<HealthView>),
     LogStats(Response),
     Checkpoint(Response),
     LocalValue(String, Response),
@@ -147,12 +147,14 @@ pub enum Event {
 }
 
 /// What the HTTP health endpoints read from the event loop, like etcd's `ServerHealth`.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct HealthView {
     /// The `AlarmType` of each active alarm, in the order of the alarm list.
     pub alarms: Vec<i32>,
     /// The Raft leader, or 0 when the member knows none.
     pub leader: u64,
+    /// The member is a learner, or does not know its membership yet, as a joining member
+    /// before its first snapshot.
     pub learner: bool,
 }
 
@@ -1050,19 +1052,17 @@ impl Node {
                 self.early_puts.watch_barrier(self.state.applied, response);
             }
             Event::Health(response) => {
-                let id = self.options.id;
-                // The apply worker adds the alarms, which live in the applied state.
-                let view = HealthView {
-                    alarms: Vec::new(),
+                // Answer from the published applied state, so that a slow apply cannot fail it.
+                let _ = response.send(HealthView {
+                    alarms: self.state.alarms.clone(),
                     leader: self.raw.raft.leader_id,
                     learner: self
                         .state
                         .members
                         .members
-                        .get(&id)
-                        .is_some_and(|m| m.is_learner),
-                };
-                self.enqueue_query(Query::Health(view, response));
+                        .get(&self.options.id)
+                        .is_none_or(|m| m.is_learner),
+                });
             }
             Event::Metrics(response) => {
                 let id = self.options.id;

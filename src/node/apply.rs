@@ -37,6 +37,8 @@ pub(super) struct AppliedState {
     pub quota_bytes: i64,
     /// The flag of this member differs from `quota_bytes`.
     pub quota_mismatch: bool,
+    /// The `AlarmType` of each active alarm, in the order of the alarm list.
+    pub alarms: Vec<i32>,
     /// The stored membership row, if any. See `state::cluster`.
     pub members_row: Option<crate::state::cluster::MembersRow>,
     /// The leader whose row differed from this row at the last check.
@@ -69,6 +71,7 @@ impl AppliedState {
             base_checkpoint: state.base_checkpoint(),
             quota_bytes: state.quota_bytes(),
             quota_mismatch: state.quota_mismatch(),
+            alarms: state.alarms.iter().map(|a| a.alarm).collect(),
             members_row: state.members_row.clone(),
             members_mismatch: state.members_mismatch,
             members_checked: state.members_checked,
@@ -110,8 +113,6 @@ pub(super) enum Query {
     Read(RequestOp, Option<crate::auth::Credentials>, ClientResponse),
     Linear(RequestOp, Option<crate::auth::Credentials>, u64),
     Local(String, Response),
-    /// The facts of the HTTP health checks: the node's, completed with the active alarms.
-    Health(super::HealthView, Response),
     /// Start a native backup at the applied boundary. The image streams outside the worker.
     Snapshot(
         crate::auth::Credentials,
@@ -163,8 +164,7 @@ impl Query {
             }
             Self::Maintenance(_, _, _, response)
             | Self::AuthLookup(_, response)
-            | Self::Local(_, response)
-            | Self::Health(_, response) => response,
+            | Self::Local(_, response) => response,
         };
         let _ = response.send(Err(error));
     }
@@ -493,14 +493,6 @@ impl Executor {
                 },
                 Query::Linear(..) | Query::Read(..) => {
                     anyhow::bail!("read reached the apply worker")
-                }
-                Query::Health(mut view, response) => {
-                    view.alarms = self.state.alarms.iter().map(|a| a.alarm).collect();
-                    Output::Query {
-                        response,
-                        value: Ok(serde_json::to_value(view)?),
-                        require_leader: false,
-                    }
                 }
                 Query::Local(key, response) => {
                     // A storage error of this diagnostic read fails only its request.

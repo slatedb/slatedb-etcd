@@ -2625,3 +2625,37 @@ async fn an_equal_index_snapshot_clears_the_request_and_keeps_the_log() {
     assert_eq!(node.raw.raft.raft_log.last_index(), 21);
     assert_eq!(node.state.applied, 21);
 }
+
+/// The HTTP health checks read the node's published state at once, also while apply is busy.
+/// A member without its own membership row, as a joining member before its first snapshot,
+/// reports itself as a learner.
+#[tokio::test]
+async fn health_view_answers_from_published_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let view = health(&mut node).await;
+    assert_eq!(view.leader, node.options.id);
+    assert!(!view.learner);
+    assert!(view.alarms.is_empty());
+
+    node.state.alarms = vec![1];
+    assert_eq!(health(&mut node).await.alarms, vec![1]);
+
+    let mut members = (*node.state.members).clone();
+    members
+        .members
+        .get_mut(&node.options.id)
+        .unwrap()
+        .is_learner = true;
+    node.state.members = std::sync::Arc::new(members.clone());
+    assert!(health(&mut node).await.learner);
+    members.members.remove(&node.options.id);
+    node.state.members = std::sync::Arc::new(members);
+    assert!(health(&mut node).await.learner);
+}
+
+async fn health(node: &mut Node) -> HealthView {
+    let (tx, mut rx) = oneshot::channel();
+    node.handle(Event::Health(tx), &mut vec![]).await.unwrap();
+    rx.try_recv().expect("answered without the apply worker")
+}

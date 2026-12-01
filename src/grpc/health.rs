@@ -180,11 +180,9 @@ mod http {
         events
             .try_send(Event::Health(tx))
             .map_err(|_| "etcdserver: too many requests".to_owned())?;
-        let value = wait_reply(rx, CHECK_TIMEOUT, "etcdserver: request timed out")
+        wait_reply(rx, CHECK_TIMEOUT, "etcdserver: request timed out")
             .await
-            .map_err(|e| e.message().to_owned())?
-            .map_err(|e| e.error)?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+            .map_err(|e| e.message().to_owned())
     }
 
     fn alarm_name(alarm: i32) -> &'static str {

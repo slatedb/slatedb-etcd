@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"os/exec"
 	"path/filepath"
@@ -164,10 +165,10 @@ func TestHTTPHealthEndpoints(t *testing.T) {
 	healthy := []string{"/health", "/health?serializable=true", "/health?exclude=NOSPACE", "/livez",
 		"/livez?verbose", "/livez/serializable_read", "/readyz", "/readyz?verbose",
 		"/readyz?verbose&exclude=linearizable_read&exclude=missing", "/readyz/linearizable_read?verbose",
-		"/readyz/non_learner", "/readyz/data_corruption", "/version"}
+		"/readyz/non_learner", "/readyz/data_corruption"}
 	requireSameHTTP(t, targets, http.MethodGet, healthy...)
 	require.Equal(t, `{"health":"true","reason":""}`, getHTTP(t, http.MethodGet, refs[0], "/health").Body)
-	requireSameHTTP(t, targets, http.MethodPost, "/health", "/livez", "/readyz", "/version")
+	requireSameHTTP(t, targets, http.MethodPost, "/health", "/livez", "/readyz")
 	requireSameHTTP(t, targets, http.MethodGet, "/health/", "/readyz/missing")
 
 	for _, target := range targets {
@@ -208,4 +209,61 @@ func TestHTTPHealthMetricsListener(t *testing.T) {
 	requireSameHTTP(t, targets, http.MethodGet, "/health", "/livez", "/readyz?verbose", "/version")
 	require.Equal(t, http.StatusNotFound, getHTTP(t, http.MethodGet, refMetrics, "/version").Code)
 	require.Equal(t, http.StatusOK, getHTTP(t, http.MethodGet, refs[0], "/version").Code)
+}
+
+// TestVersionEndpoint compares /version of the client listener with etcd.
+func TestVersionEndpoint(t *testing.T) {
+	refs, _ := referenceProcesses(t, 1)
+	c := newClusterSize(t, 1)
+	targets := []healthTarget{{name: "etcd", endpoint: refs[0]}, {name: "slatedb-etcd", endpoint: c.addresses[0]}}
+	requireSameHTTP(t, targets, http.MethodGet, "/version")
+	requireSameHTTP(t, targets, http.MethodPost, "/version")
+	require.Equal(t, `{"etcdserver":"3.6.5","etcdcluster":"3.6.0","storage":"3.6.0"}`,
+		getHTTP(t, http.MethodGet, refs[0], "/version").Body)
+}
+
+// TestHTTPReadyzLearner checks that a learner fails /readyz/non_learner from its start, also
+// before it knows its membership, and passes once promoted.
+func TestHTTPReadyzLearner(t *testing.T) {
+	c := newClusterSize(t, 1, "--max-learners", "1")
+	api := client(t, c.addresses)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	endpoint := address(t)
+	added, err := api.MemberAddAsLearner(ctx, []string{"http://" + endpoint})
+	require.NoError(t, err)
+	startLearner(t, c, "learner", endpoint, added)
+	// From its first answer until it serves reads, the learner is never ready.
+	learner := client(t, []string{endpoint})
+	for deadline := time.Now().Add(20 * time.Second); ; {
+		require.True(t, time.Now().Before(deadline), "the learner did not catch up")
+		if !isListening(endpoint) {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		reply := getHTTP(t, http.MethodGet, endpoint, "/readyz/non_learner")
+		require.Equal(t, http.StatusServiceUnavailable, reply.Code)
+		require.Contains(t, reply.Body, "[-]non_learner failed: not supported for learner")
+		attempt, cancelRead := context.WithTimeout(ctx, time.Second)
+		_, err := learner.Get(attempt, "k")
+		cancelRead()
+		if err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		_, err := api.MemberPromote(ctx, added.Member.ID)
+		return err == nil
+	}, 20*time.Second, 200*time.Millisecond)
+	waitHTTP(t, []healthTarget{{name: "promoted", endpoint: endpoint}}, "/readyz/non_learner", "ok")
+	require.Equal(t, http.StatusOK, getHTTP(t, http.MethodGet, endpoint, "/readyz").Code)
+}
+
+func isListening(endpoint string) bool {
+	conn, err := net.DialTimeout("tcp", endpoint, 100*time.Millisecond)
+	if err == nil {
+		conn.Close()
+	}
+	return err == nil
 }
