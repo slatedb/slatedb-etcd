@@ -292,6 +292,16 @@ async fn a_linked_default_cache_keeps_working_and_stays_exclusive() {
     std::os::unix::fs::symlink(&inside, &link).unwrap();
     let server = start_cached(data.path(), None, 64 << 20).await.unwrap();
     server.shutdown().await.unwrap();
+    // Naming the data directory is the default place, through the same link.
+    let server = start_cached(data.path(), Some(data.path()), 64 << 20)
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+    // A link whose target is gone, as after an ephemeral volume resets, gets an empty cache.
+    std::fs::remove_dir_all(&inside).unwrap();
+    let server = start_cached(data.path(), None, 64 << 20).await.unwrap();
+    assert!(inside.is_dir());
+    server.shutdown().await.unwrap();
     std::fs::remove_file(&link).unwrap();
 
     let target = fast.path().join(crate::state::shared::DISK_CACHE);
@@ -307,6 +317,22 @@ async fn a_linked_default_cache_keeps_working_and_stays_exclusive() {
         "{error:#}"
     );
     server.shutdown().await.unwrap();
+}
+
+/// The overlap check compares directories by device and inode, so another path to the same
+/// directory, such as a second mount of one volume, still counts. A link stands in for the mount.
+#[test]
+fn another_path_to_the_data_directory_counts_as_overlap() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(data.join("raft")).unwrap();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    use crate::state::shared::contains;
+    assert!(contains(&alias, &data.join("raft")));
+    assert!(contains(&alias.join("raft"), &data.join("raft")));
+    assert!(!contains(&data.join("raft"), &data));
+    assert!(!contains(&root.path().join("missing"), &data));
 }
 
 /// A refused cache path creates nothing, so the member starts once the flag is corrected.

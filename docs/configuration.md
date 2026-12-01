@@ -123,9 +123,10 @@ etcd recommends a dedicated disk for its WAL. `--state-disk-cache-dir` puts the 
 disk or filesystem. Give each member its own directory. While its cache is enabled, a member
 locks the `sst-cache` directory and refuses to start when another member holds it, whatever path
 or link names it. The cache evicts any file under `sst-cache`, so a member refuses a cache that
-holds its data directory or its Raft log, and a `--state-disk-cache-dir` inside the data
-directory other than the data directory itself; the check runs before anything is created. A
-default `sst-cache` that is a link to another disk keeps working. The cache is only a copy of the
+holds its data directory or its Raft log, by any path or mount, and a `--state-disk-cache-dir`
+inside the data directory other than the data directory itself; the check runs before anything is
+created. A default `sst-cache` that is a link to another disk keeps working; if the link target is
+gone, the member creates it again as an empty cache. The cache is only a copy of the
 object store, so the directory can be empty or lost at a restart. Moving the cache does not delete
 the files in the old location.
 
