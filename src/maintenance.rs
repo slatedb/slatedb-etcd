@@ -15,8 +15,8 @@ pub enum Command {
     MoveLeader(u64),
     Downgrade(DowngradeRequest),
     /// An Alarm request with the rules of etcd v3.6.5. Log entries of `Alarm` keep the earlier
-    /// rules, so that a replay after an upgrade applies them as before. The log stores the
-    /// variant index, so new variants go last.
+    /// rules, so that a replay after an upgrade applies them as before. The Raft log stores a
+    /// maintenance command as JSON with its variant name, so keep the name `Alarm`.
     EtcdAlarm(AlarmRequest),
 }
 
