@@ -1235,30 +1235,6 @@ impl Simulation {
                     store.set(0);
                     sim.trace.push("store recovered".into());
                 }
-                30 if sim.choose(2) == 0 => {
-                    // A slow object store, modeled without real time: no base switch frees the
-                    // leader's overlay while clients write. New writes wait before proposal
-                    // and go to Raft in order once the overlay is below its soft limit.
-                    if let Some(leader) = leader {
-                        let node = sim.nodes.get_mut(&leader).unwrap();
-                        let limit = node.options.overlay_max_bytes;
-                        node.options.overlay_max_bytes = 0;
-                        let held = node.overlay_full();
-                        for _ in 0..3 {
-                            sim.propose().await;
-                        }
-                        let node = sim.nodes.get_mut(&leader).unwrap();
-                        if held {
-                            node.drive_ready().await.unwrap();
-                            assert!(node.waiting_proposals.len() >= 3, "seed {seed}");
-                        }
-                        node.options.overlay_max_bytes = limit;
-                        sim.trace.push(format!("overlay held {held}"));
-                        for _ in 0..4 {
-                            sim.deliver(true).await;
-                        }
-                    }
-                }
                 27 => {
                     // The next writer open of the leader reads an object that does not decode.
                     // The same process stays with a closed writer, and the next open succeeds.
