@@ -493,6 +493,11 @@ struct Learner {
 
 impl Learner {
     async fn start(mode: u8) -> Self {
+        Self::start_as(mode, false).await
+    }
+
+    /// Start the learner, as a read replica (`--replica`) when `replica`.
+    async fn start_as(mode: u8, replica: bool) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = tempfile::tempdir().unwrap();
         let mut peers = BTreeMap::from([(1, crate::server::test_port())]);
@@ -529,6 +534,7 @@ impl Learner {
         config.peers = peers.clone();
         config.client_peers = peers;
         config.join = true;
+        config.replica = replica;
         let learner = Server::start(config).await.unwrap();
         Self {
             voter,
@@ -645,5 +651,26 @@ async fn a_learner_that_cannot_delete_stays_a_learner_with_one_scratch_object() 
     let failures = proofs["members"][0]["failures"].as_u64().unwrap();
     assert!(failures >= 2, "{proofs}");
     assert_eq!(scratch(cluster.store.as_ref()).await.len(), 1);
+    cluster.shutdown().await;
+}
+
+/// A read replica (`--replica`) stays a learner although its store is writable: it answers
+/// the write probe with a refusal and writes no scratch object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_replica_is_never_promoted() {
+    let cluster = Learner::start_as(0, true).await;
+    let refusal = cluster.refused_for(4 * SECOND).await;
+    assert!(
+        refusal.message().contains("runs as a read replica"),
+        "{refusal:?}"
+    );
+    assert!(cluster.is_learner().await);
+    let written = cluster.faults.written.lock().unwrap().clone();
+    assert!(
+        !written
+            .iter()
+            .any(|path| path.contains("/shared/state/.probe/")),
+        "{written:?}"
+    );
     cluster.shutdown().await;
 }

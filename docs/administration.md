@@ -72,6 +72,34 @@ leader. It reads the checkpoint from S3 to rebuild its key index, which can fill
    then fails with a retryable error and starts the check. Call it again after some seconds.
 5. Use `move-leader ID` when the new voter should become leader.
 
+### Read replicas
+
+A read replica is a learner started with `--replica`. It serves reads and Watch like any learner
+and is never promoted: it answers the leader's write probe with a refusal, so `member promote`
+fails with `FailedPrecondition` whatever its S3 credentials allow. It needs only read access to
+the shared state. Add replicas as learners (raise `--max-learners` on the voters), start each
+with `--join --replica`, and remove one with `member remove` when it is no longer needed. A
+replica copies no data when it joins.
+
+What a client sees on a replica:
+
+- Linearizable reads use ReadIndex through the leader and wait for the replica to apply that
+  index, so they are as fresh as on the leader.
+- Serializable reads and Watch use the replica's applied state, which can trail the leader. Its
+  lag is `etcd_server_proposals_committed_total - etcd_server_proposals_applied_total`.
+  Serializable reads that move between replicas are not monotonic.
+- Writes are forwarded to the leader. The reply waits until the replica has applied the write,
+  so a later read on the same replica sees it.
+
+Clients reach replicas through explicit endpoints: clientv3 auto-sync drops learners. One way is
+a TCP load balancer or a Kubernetes Service per zone over that zone's replicas, with
+`/readyz?exclude=non_learner` as the health check (plain `/readyz` fails on a learner, as in
+etcd), and the clients of the zone (for example kube-apiserver
+`--etcd-servers`) pointed at it.
+
+Each replica adds leader work: its copy of the log and the messages of linearizable reads.
+Measure leader CPU when adding many replicas.
+
 MemberUpdate changes where members dial that peer. As in etcd, a working connection stays open.
 Raft and forwarded requests use the new URL after that connection fails.
 

@@ -20,6 +20,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |
 | `--max-learners` | Most learners in the membership; 1 by default, as in etcd. |
+| `--replica` | Run this learner as a read replica: it refuses the write probe, so it is never promoted. See [read replicas](administration.md#read-replicas). |
 | `--enable-fault-controls` | Serve the `/debug` fault controls. Off by default; tests only. |
 
 Without a separate peer listener, the plaintext port also serves trusted diagnostic controls.

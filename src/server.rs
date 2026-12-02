@@ -65,6 +65,9 @@ pub struct ServerConfig {
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
+    /// A read replica: this member refuses the write probe before a promotion, so it stays a
+    /// learner. See `--replica`.
+    pub replica: bool,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
@@ -139,6 +142,7 @@ impl ServerConfig {
             auth_token: "simple".into(),
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+            replica: false,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -384,6 +388,7 @@ impl Server {
             )),
             shared: node.shared_source(),
             prober: node.write_prober(),
+            replica: config.replica,
             fault_controls: config.fault_controls,
         });
         // Peer gRPC has no RPC metrics; diagnostics paths never collide with gRPC services.
