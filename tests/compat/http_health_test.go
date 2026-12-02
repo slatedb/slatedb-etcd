@@ -219,8 +219,16 @@ func TestVersionEndpoint(t *testing.T) {
 	// etcd reports storage 3.5.0 until it raises the storage version shortly after it starts.
 	// Compare the settled reply.
 	settled := `{"etcdserver":"3.6.5","etcdcluster":"3.6.0","storage":"3.6.0"}`
+	// Eventually polls in another goroutine, so the poll reports a transport error as not yet
+	// settled instead of failing the test there.
 	require.Eventually(t, func() bool {
-		return getHTTP(t, http.MethodGet, refs[0], "/version").Body == settled
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + refs[0] + "/version")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		return err == nil && string(body) == settled
 	}, 30*time.Second, 50*time.Millisecond)
 	requireSameHTTP(t, targets, http.MethodGet, "/version")
 	requireSameHTTP(t, targets, http.MethodPost, "/version")
