@@ -934,11 +934,31 @@ async fn flow_refused_batch_fails_the_stream_and_reconnects() {
     let (address, mut received, server) = server().await;
     let (messages, queue) = mpsc::channel(256);
     let (events, mut completed) = mpsc::channel(16);
-    let sender = flow_sender(address, queue, events);
+    // Two heartbeats and a snapshot wait before the stream opens. The snapshot waits for the
+    // Receipt of their batch, which the node refuses.
     messages.send(message(false)).await.unwrap();
-    let (_, reply) = batch(&mut received).await;
+    messages.send(message(false)).await.unwrap();
+    messages.send(message(true)).await.unwrap();
+    let traffic = std::sync::Arc::new(crate::metrics::PeerTraffic::default());
+    let sender = tokio::spawn(transport_flow(
+        2,
+        address,
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        traffic.clone(),
+    ));
+    let (batch1, reply) = batch(&mut received).await;
+    assert_eq!(batch1.len(), 2);
     reply.send(Err("peer message rejected".into())).unwrap();
-    assert_eq!(network_result(&mut completed).await, (false, false));
+    let mut results = vec![
+        network_result(&mut completed).await,
+        network_result(&mut completed).await,
+    ];
+    results.sort();
+    assert_eq!(results, [(false, false), (true, false)]);
+    assert_eq!(traffic.failures(), 3);
     messages.send(message(false)).await.unwrap();
     let (_, reply) = batch(&mut received).await;
     reply.send(Ok(())).unwrap();
@@ -1171,8 +1191,12 @@ async fn flow_fails_a_stream_that_stops_taking_batches() {
     let _ = server.await;
 }
 
-/// A peer that reads one frame every 100 ms and answers each requested Receipt at once.
-struct PacedPeer(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+/// A peer that reads one frame every 100 ms and answers each requested Receipt at once. It counts
+/// the messages and the Receipts.
+struct PacedPeer(
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
 
 #[tonic::async_trait]
 impl Transport for PacedPeer {
@@ -1192,11 +1216,13 @@ impl Transport for PacedPeer {
     ) -> Result<Response<Self::FlowStream>, Status> {
         let mut incoming = request.into_inner();
         let messages = self.0.clone();
+        let confirmed = self.1.clone();
         let (responses, stream) = mpsc::channel(64);
         tokio::spawn(async move {
             while let Ok(Some(batch)) = incoming.message().await {
                 messages.fetch_add(batch.messages.len(), std::sync::atomic::Ordering::SeqCst);
                 if batch.confirm {
+                    confirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = responses
                         .send(Ok(Receipt {
                             sequence: batch.sequence,
@@ -1210,15 +1236,17 @@ impl Transport for PacedPeer {
     }
 }
 
-/// A probe that waits behind batches on a slow but progressing link does not fail the stream.
+/// A probe that waits behind batches on a slow but progressing link does not fail the stream,
+/// also while heartbeats keep coming and refill the stream's free room.
 #[tokio::test]
 async fn flow_keeps_a_slow_link_that_makes_progress() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let confirmed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let router = axum::Router::new().route_service(
         "/slatedb.peer.Transport/Flow",
-        TransportServer::new(PacedPeer(delivered.clone())),
+        TransportServer::new(PacedPeer(delivered.clone(), confirmed.clone())),
     );
     let server = tokio::spawn(crate::tls::serve(listener, router, None));
     let (messages, queue) = mpsc::channel(256);
@@ -1229,19 +1257,25 @@ async fn flow_keeps_a_slow_link_that_makes_progress() {
     for _ in 0..40 {
         messages.send(append(768 * 1024)).await.unwrap();
     }
-    // The next probe is due and waits behind the appends.
-    tokio::time::sleep(Duration::from_millis(1050)).await;
-    messages.send(message(false)).await.unwrap();
-    let all = tokio::time::timeout(Duration::from_secs(15), async {
-        while delivered.load(std::sync::atomic::Ordering::SeqCst) < 42 {
+    // A heartbeat every 50 ms: the next probe falls due and waits behind the appends, and the
+    // heartbeats refill the room that the stream frees.
+    let mut sent = 41;
+    let all = tokio::time::timeout(Duration::from_secs(20), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < 41
+            || confirmed.load(std::sync::atomic::Ordering::SeqCst) < 2
+        {
+            if messages.try_send(message(false)).is_ok() {
+                sent += 1;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await;
     assert!(
         all.is_ok(),
-        "the slow link delivered {}",
-        delivered.load(std::sync::atomic::Ordering::SeqCst)
+        "the slow link took {} of {sent} messages and sent {} Receipts",
+        delivered.load(std::sync::atomic::Ordering::SeqCst),
+        confirmed.load(std::sync::atomic::Ordering::SeqCst)
     );
     assert!(
         completed.try_recv().is_err(),

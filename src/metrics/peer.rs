@@ -23,6 +23,11 @@ impl PeerTraffic {
         self.failures.fetch_add(messages as u64, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
     pub fn observe_rtt(&self, peer: u64, elapsed: Duration) {
         let meter = self.rtt.get_or_init(|| {
             let options = HistogramOpts::new(RTT_NAME, RTT_HELP)

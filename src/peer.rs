@@ -442,8 +442,9 @@ async fn send_to(link: LinkParts, use_flow: bool) {
     }
 }
 
-/// The peer protocol version that this binary speaks, and the oldest one that it accepts. Each
-/// side sends both in the stream metadata; see the rolling upgrade RFC, section 5.5.
+/// The request metadata that names the sender's peer protocol version and the oldest one that it
+/// accepts (rolling upgrade RFC, section 5.5). The receiver sends no version: an older receiver
+/// answers `Flow` with Unimplemented, and the sender then uses `Exchange`.
 pub(crate) const PROTOCOL: &str = "x-peer-protocol";
 const PROTOCOL_VERSION: &str = "binary=1,min=0";
 /// A batch takes queued messages up to this size, and always at least one message.
@@ -468,6 +469,49 @@ enum FlowEnd {
     Failed,
     /// The peer has no `Flow`. The message, if the sender still holds it, goes on the old stream.
     Unsupported(Option<Box<Message>>),
+}
+
+/// The batches that a `Flow` request stream took from the sender.
+#[derive(Default)]
+struct Taken {
+    /// The sequence and the time of the last batch taken, and of the last probe taken.
+    state: std::sync::Mutex<Option<TakenState>>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Clone, Copy)]
+struct TakenState {
+    last: Instant,
+    probe: Option<(u64, Instant)>,
+}
+
+impl Taken {
+    fn record(&self, batch: &Batch) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = if batch.confirm {
+            Some((batch.sequence, now))
+        } else {
+            state.and_then(|s| s.probe)
+        };
+        *state = Some(TakenState { last: now, probe });
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    /// The time from which the Receipt of probe `sequence`, built at `sent`, is due: when the
+    /// stream took the probe, or else the later of `sent` and the last batch taken before it.
+    fn since(&self, sequence: u64, sent: Instant) -> Instant {
+        let state = *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state {
+            Some(TakenState {
+                probe: Some((taken, at)),
+                ..
+            }) if taken == sequence => at,
+            Some(TakenState { last, .. }) => last.max(sent),
+            None => sent,
+        }
+    }
 }
 
 /// Add the sender identity to a peer stream request.
@@ -508,7 +552,17 @@ async fn run_flow(
     } = link;
     let mut client = TransportClient::new(channel.clone()).max_encoding_message_size(FRAME_LIMIT);
     let (batches, stream) = mpsc::channel::<Batch>(WINDOW);
-    let Some(request) = peer_request(identity, ReceiverStream::new(stream)) else {
+    // The request stream records each batch that it takes, so the sender sees the progress of a
+    // probe behind other batches even while new batches refill the channel.
+    let taken = std::sync::Arc::new(Taken::default());
+    let stream = tokio_stream::StreamExt::map(ReceiverStream::new(stream), {
+        let taken = taken.clone();
+        move |batch| {
+            taken.record(&batch);
+            batch
+        }
+    });
+    let Some(request) = peer_request(identity, stream) else {
         report(events, peer, false, false).await;
         return FlowEnd::Closed;
     };
@@ -537,10 +591,6 @@ async fn run_flow(
     // A batch that waits for room in the stream. The sender takes no message meanwhile, so the
     // queue of the link fills, as when the old stream's window is full.
     let mut held: Option<(Batch, Instant, usize)> = None;
-    // When the stream last took a batch from the sender. A probe waits behind the batches before
-    // it, so its Receipt timer counts from this progress too.
-    let mut taken_at = Instant::now();
-    let mut room = batches.capacity();
     // An older peer routes no `Flow`: its answer, Unimplemented, comes on the receipt stream.
     let mut unsupported = false;
     let result: Result<()> = async {
@@ -602,21 +652,16 @@ async fn run_flow(
                     continue;
                 }
             }
-            // The stream took a batch since the last turn.
-            if batches.capacity() > room {
-                taken_at = Instant::now();
-            }
-            room = batches.capacity();
-            // A Receipt that does not come while the stream takes nothing, or a full stream that
-            // takes no batch, fails the stream after the progress timeout.
-            let since = match (confirm, &held) {
-                (Some((_, sent, _)), Some((_, at, _))) => Some(sent.max(taken_at).min(*at)),
-                (Some((_, sent, _)), None) => Some(sent.max(taken_at)),
+            // A Receipt is due from the time the stream took its probe. While the probe waits behind
+            // other batches, each batch that the stream takes is progress. A full stream that takes
+            // no batch fails too.
+            let receipt_since = confirm.map(|(probe, sent, _)| taken.since(probe, sent));
+            let since = match (receipt_since, &held) {
+                (Some(receipt), Some((_, at, _))) => Some(receipt.min(*at)),
+                (Some(receipt), None) => Some(receipt),
                 (None, Some((_, at, _))) => Some(*at),
                 (None, None) => None,
             };
-            // Look at the stream's progress while batches wait in it for a Receipt.
-            let draining = confirm.is_some() && batches.capacity() < batches.max_capacity();
             let deadline = since.map_or_else(Instant::now, |at| at + PROGRESS_TIMEOUT);
             tokio::select! {
                 receipt = receipts.message() => {
@@ -654,7 +699,8 @@ async fn run_flow(
                     let Some(message) = message else { return Ok(()); };
                     carry = Some(message);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(100)), if draining => {}
+                // The stream took a batch: look at the deadline again.
+                _ = taken.notify.notified(), if confirm.is_some() => {}
                 _ = tokio::time::sleep_until(deadline), if since.is_some() => {
                     anyhow::bail!("peer stream made no progress");
                 }
