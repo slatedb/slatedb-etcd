@@ -1,4 +1,5 @@
-# A local three-member cluster on one RustFS object store. Start it with `docker compose up -d`.
+# A local three-member cluster on one RustFS object store. Start it with
+# `docker compose up -d --wait`.
 # This demo has no TLS or authentication. Do not use it for data that you need to keep.
 #
 # All containers share the network namespace of the `rustfs` container. Without TLS, members
@@ -25,6 +26,12 @@ x-member: &member
     - /bin/sh
     - -c
     - exec slatedb-etcd --id "$$0" --listen "127.0.0.1:$$1" $$MEMBER_FLAGS
+
+x-healthcheck: &healthcheck
+  interval: 2s
+  timeout: 2s
+  retries: 30
+  start_period: 5s
 
 services:
   rustfs:
@@ -61,16 +68,25 @@ services:
   member-1:
     <<: *member
     command: ["1", "2379"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "ETCDCTL_ENDPOINTS=127.0.0.1:2379 etcdctl endpoint health"]
     volumes: [member-1:/data]
 
   member-2:
     <<: *member
     command: ["2", "2381"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "ETCDCTL_ENDPOINTS=127.0.0.1:2381 etcdctl endpoint health"]
     volumes: [member-2:/data]
 
   member-3:
     <<: *member
     command: ["3", "2383"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "ETCDCTL_ENDPOINTS=127.0.0.1:2383 etcdctl endpoint health"]
     volumes: [member-3:/data]
 
   # Optional: run Kubernetes (k3s) with this cluster as its datastore.
