@@ -2217,6 +2217,28 @@ mod tests {
         f.close().await;
     }
 
+    /// Waiting creates are also bounded by their bytes: the create past 4 MiB ends the stream.
+    #[tokio::test]
+    async fn waiting_creates_are_bounded_by_bytes() {
+        let mut f = Fixture::new().await;
+        // A progress reply waits, so every create queues.
+        f.stream.progress = Some(f.stream.position);
+        // Four creates fit in 4 MiB with their framing; a fifth does not.
+        let key = "k".repeat((1 << 20) - 1024);
+        for id in 1..=4 {
+            assert!(f
+                .stream
+                .hold_create(request(id, &key, 0))
+                .unwrap()
+                .is_none());
+        }
+        let Err(status) = f.stream.hold_create(request(5, &key, 0)) else {
+            panic!("the create past the byte bound was queued");
+        };
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        f.close().await;
+    }
+
     /// A client that pipelines thousands of creates gets them all. The stream reads them as
     /// they arrive, so they do not wait in the HTTP/2 buffers, and a few barriers serve them.
     #[tokio::test]
