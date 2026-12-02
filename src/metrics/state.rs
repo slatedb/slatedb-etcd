@@ -13,6 +13,7 @@ pub(crate) struct StateMeters {
     pub deletes: IntCounter,
     pub put_bytes: IntGauge,
     pub grants: IntCounter,
+    pub renewed: IntCounter,
     pub revokes: IntCounter,
     pub ttl: Histogram,
     pub snapshot: Histogram,
@@ -79,6 +80,11 @@ impl StateMeters {
                 &registry,
                 "etcd_debugging_lease_granted_total",
                 "Granted leases.",
+            )?,
+            renewed: counter(
+                &registry,
+                "etcd_debugging_lease_renewed_total",
+                "Successful lease renewals.",
             )?,
             revokes: counter(
                 &registry,

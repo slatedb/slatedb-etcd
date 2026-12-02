@@ -23,8 +23,8 @@ Other platforms and operations can expose additional families.
 
 | Inventory class | Families | Behavior |
 | --- | ---: | --- |
-| Exported | 54 | The service measures the corresponding operations or state. |
-| Pending | 29 | The service omits these families. |
+| Exported | 55 | The service measures the corresponding operations or state. |
+| Pending | 28 | The service omits these families. |
 | Go runtime and Go version | 30 | The service runs as a native Rust process. |
 | V2 store or gRPC proxy | 10 | The service implements the v3 member API. |
 | bbolt internals | 3 | SlateDB uses a different storage engine. |
@@ -42,7 +42,7 @@ Use the inventory to check dashboards before deployment. An absent series repres
 | Backend | Logical bytes, size, quota, explicit state flushes, backups, hashes, and defrag |
 | MVCC | Current and compacted revisions, applied puts, deleted ranges, and Put bytes |
 | Watch | Open streams, active watchers, and events sent |
-| Lease | Grants, revocations, and granted TTL |
+| Lease | Grants, successful renewals, revocations, and granted TTL |
 | gRPC | Calls, messages, status, payload bytes, client version, and optional handling time |
 | Peers | Peer state, disconnects, failed sends, payload bytes, and sampled round trips |
 

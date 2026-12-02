@@ -82,7 +82,7 @@
   "etcd_debugging_lease_renewed_total": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_debugging_lease_revoked_total": {
     "type": "counter",

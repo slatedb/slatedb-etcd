@@ -100,6 +100,8 @@ func exerciseMetrics(t *testing.T, cli *clientv3.Client) {
 	require.NoError(t, err)
 	lease, err := cli.Grant(ctx, 12)
 	require.NoError(t, err)
+	_, err = cli.KeepAliveOnce(ctx, lease.ID)
+	require.NoError(t, err)
 	_, err = cli.Revoke(ctx, lease.ID)
 	require.NoError(t, err)
 	_, err = cli.Compact(ctx, p.Header.Revision)
@@ -107,7 +109,7 @@ func exerciseMetrics(t *testing.T, cli *clientv3.Client) {
 	_, err = cli.Defragment(ctx, cli.Endpoints()[0])
 	require.NoError(t, err)
 	after := scrapeMetrics(t, cli.Endpoints()[0])
-	for _, name := range []string{"etcd_debugging_lease_granted_total", "etcd_debugging_lease_revoked_total", "etcd_debugging_mvcc_events_total", "etcd_network_client_grpc_received_bytes_total", "etcd_network_client_grpc_sent_bytes_total"} {
+	for _, name := range []string{"etcd_debugging_lease_granted_total", "etcd_debugging_lease_renewed_total", "etcd_debugging_lease_revoked_total", "etcd_debugging_mvcc_events_total", "etcd_network_client_grpc_received_bytes_total", "etcd_network_client_grpc_sent_bytes_total"} {
 		require.Greater(t, after[name].Metric[0].GetCounter().GetValue(), before[name].Metric[0].GetCounter().GetValue(), name)
 	}
 	for _, name := range []string{"etcd_debugging_mvcc_watch_stream_total", "etcd_debugging_mvcc_watcher_total"} {
@@ -119,6 +121,40 @@ func exerciseMetrics(t *testing.T, cli *clientv3.Client) {
 		require.Greater(t, after[name].Metric[0].GetHistogram().GetSampleCount(), before[name].Metric[0].GetHistogram().GetSampleCount(), name)
 	}
 	require.Equal(t, float64(p.Header.Revision), after["etcd_debugging_mvcc_current_revision"].Metric[0].GetGauge().GetValue())
+}
+
+func TestMetricsCountAuthenticatedLeaseRenewals(t *testing.T) {
+	c := newClusterSize(t, 1)
+	api := client(t, c.addresses)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := api.Auth.UserAdd(ctx, "root", "root")
+	require.NoError(t, err)
+	_, err = api.Auth.UserGrantRole(ctx, "root", "root")
+	require.NoError(t, err)
+	_, err = api.Auth.AuthEnable(ctx)
+	require.NoError(t, err)
+
+	authClient, err := clientv3.New(clientv3.Config{
+		Endpoints: c.addresses,
+		Username:  "root",
+		Password:  "root",
+	})
+	require.NoError(t, err)
+	defer authClient.Close()
+
+	lease, err := authClient.Grant(ctx, 12)
+	require.NoError(t, err)
+	before := scrapeMetrics(t, c.addresses[0])
+	_, err = authClient.KeepAliveOnce(ctx, lease.ID)
+	require.NoError(t, err)
+	after := scrapeMetrics(t, c.addresses[0])
+	require.Greater(
+		t,
+		after["etcd_debugging_lease_renewed_total"].Metric[0].GetCounter().GetValue(),
+		before["etcd_debugging_lease_renewed_total"].Metric[0].GetCounter().GetValue(),
+	)
 }
 
 func TestMetricsMatchEtcd(t *testing.T) {

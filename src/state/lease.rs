@@ -86,6 +86,11 @@ impl StateMachine {
             self.metrics.deletes.inc_by(deletes);
         }
         if let Some((id, record)) = change {
+            // Authenticated KeepAlive requests go through Raft apply; the unauthenticated fast
+            // path increments the same counter in Node::renew_lease.
+            if matches!(command, L::KeepAlive { .. }) && record.is_some() {
+                self.metrics.renewed.inc();
+            }
             if let (L::Grant { .. }, Some(lease)) = (command, &record) {
                 self.metrics.grants.inc();
                 self.metrics.ttl.observe(lease.ttl as f64);
