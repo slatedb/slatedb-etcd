@@ -85,6 +85,8 @@ struct Stream {
     barrier: Vec<Create>,
     /// The IDs of the accepted creates that wait in `waiting` or `barrier`.
     held_ids: HashSet<i64>,
+    /// The creates in `waiting`, also the rejected ones that still need their reply.
+    waiting_creates: usize,
     /// Runs once after the next journal scan, before the responses take a new view.
     #[cfg(test)]
     after_scan: Option<Box<dyn FnOnce() + Send>>,
@@ -146,6 +148,7 @@ impl Stream {
             waiting: VecDeque::new(),
             barrier: vec![],
             held_ids: HashSet::new(),
+            waiting_creates: 0,
             #[cfg(test)]
             after_scan: None,
         }
@@ -697,18 +700,13 @@ impl Stream {
         if !self.held() {
             return Ok(Some(create));
         }
-        let creates = self
-            .waiting
-            .iter()
-            .filter(|waiting| matches!(waiting, Waiting::Create(_)))
-            .count()
-            + self.barrier.len();
-        if creates >= MAX_WAITING_CREATES {
+        if self.waiting_creates + self.barrier.len() >= MAX_WAITING_CREATES {
             return Err(Status::unavailable(
                 "etcdserver: too many watch creates wait; retry",
             ));
         }
         self.waiting.push_back(Waiting::Create(create));
+        self.waiting_creates += 1;
         Ok(None)
     }
 
@@ -732,6 +730,7 @@ impl Stream {
             return false;
         };
         if let Waiting::Create(create) = waiting {
+            self.waiting_creates -= 1;
             self.held_ids.remove(&create.request.watch_id);
         }
         let progress = |waiting: Option<&Waiting>| matches!(waiting, Some(Waiting::Progress));
@@ -743,10 +742,14 @@ impl Stream {
 
     /// The next waiting request, once no progress reply waits.
     fn next_waiting(&mut self) -> Option<Waiting> {
-        match self.progress {
-            Some(_) => None,
-            None => self.waiting.pop_front(),
+        if self.progress.is_some() {
+            return None;
         }
+        let next = self.waiting.pop_front();
+        if let Some(Waiting::Create(_)) = next {
+            self.waiting_creates -= 1;
+        }
+        next
     }
 
     /// Move the creates at the front of the queue behind `first` into `barrier`, once no
@@ -758,6 +761,7 @@ impl Stream {
             let Some(Waiting::Create(create)) = self.waiting.pop_front() else {
                 unreachable!();
             };
+            self.waiting_creates -= 1;
             self.barrier.push(create);
         }
     }
@@ -869,6 +873,14 @@ impl Stream {
         // reply goes out at once. A client matches a cancel reply by its ID. The live watcher
         // with the ID goes first. Otherwise a waiting create that took the ID ends.
         let held = |create: &Create| create.reason.is_empty() && create.request.watch_id == id;
+        if !self.watchers.contains_key(&id) && self.held_ids.contains(&id) {
+            // A create is acknowledged only for valid credentials, and so is its Cancel.
+            self.current(false)?
+                .view
+                .auth
+                .authenticated(&self.credentials())
+                .map_err(|e| e.status())?;
+        }
         let canceled = match self.watchers.contains_key(&id) {
             true => self.remove(id).is_some(),
             false => match self.barrier.iter().position(held) {
@@ -1096,9 +1108,8 @@ impl Service {
         type Barrier<'a> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Status>> + Send + 'a>>;
         let mut pending: Option<Barrier<'_>> = None;
-        // After the client closes its side, the accepted creates still get their replies, as
-        // when the stream read no request while a create waited. A progress reply that waits on
-        // storage does not hold the end.
+        // After the client closes its side, the stream still answers every request that it read,
+        // in order, and then ends. A client that leaves ends it at once.
         let mut closed = false;
         loop {
             while pending.is_none() {
@@ -1119,9 +1130,7 @@ impl Service {
                     None => break,
                 }
             }
-            if closed
-                && pending.is_none()
-                && (stream.waiting.is_empty() || stream.progress.is_some())
+            if closed && pending.is_none() && stream.waiting.is_empty() && stream.progress.is_none()
             {
                 return Ok(());
             }
@@ -2109,8 +2118,8 @@ mod tests {
         f.close().await;
     }
 
-    /// A client that closes its side while a create waits for the barrier still gets the
-    /// Created reply. Then the stream ends.
+    /// A client that closes its side while a create waits for the barrier still gets the replies
+    /// of the requests that it sent, in order. Then the stream ends.
     #[tokio::test]
     async fn a_half_close_keeps_the_waiting_creates() {
         let f = Fixture::new().await;
@@ -2118,12 +2127,15 @@ mod tests {
         let (requests, mut output) = member.open().await;
         requests.send(create(request(1, "a", 0))).await.unwrap();
         let barrier = member.barrier().await;
+        requests.send(progress_request()).await.unwrap();
         requests.send(create(request(2, "b", 0))).await.unwrap();
         drop(requests);
         // Give the stream time to read the end of the requests.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         barrier.send(()).unwrap();
         assert_eq!(next(&mut output).await.watch_id, 1);
+        let progress = next(&mut output).await;
+        assert_eq!(progress.watch_id, -1, "{progress:?}");
         member.barrier().await.send(()).unwrap();
         let created = next(&mut output).await;
         assert!(created.created && !created.canceled);
@@ -2154,6 +2166,44 @@ mod tests {
         let progress = next(&mut output).await;
         assert_eq!(progress.watch_id, -1, "{progress:?}");
         assert!(!progress.created && !progress.canceled);
+        f.close().await;
+    }
+
+    /// A Cancel of a create that waits for its barrier checks the stream credentials, as the
+    /// Created reply would.
+    #[tokio::test]
+    async fn a_cancel_of_a_waiting_create_checks_the_credentials() {
+        use crate::proto::etcdserverpb::{
+            AuthEnableRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
+        };
+        let mut f = Fixture::new().await;
+        let create = f.stream.decide(request(1, "k", 0));
+        f.stream.batch_creates(create);
+        let commands = [
+            crate::auth::Command::UserAdd(AuthUserAddRequest {
+                name: "root".into(),
+                options: Some(crate::proto::authpb::UserAddOptions { no_password: true }),
+                ..Default::default()
+            }),
+            crate::auth::Command::UserGrantRole(AuthUserGrantRoleRequest {
+                user: "root".into(),
+                role: "root".into(),
+            }),
+            crate::auth::Command::Enable(AuthEnableRequest {}),
+        ];
+        for command in commands {
+            let index = f.state.applied + 1;
+            f.state
+                .apply_auth(index, &Default::default(), &command)
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        }
+        f.feed.send_replace(feed_state(&f.state));
+        // The stream has no token.
+        assert!(f.stream.cancel(1).await.is_err());
+        assert!(f.responses().is_empty());
         f.close().await;
     }
 
