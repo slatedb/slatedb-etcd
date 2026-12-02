@@ -258,26 +258,7 @@ async fn skewed_takeover(ahead_ms: i64) {
     // A follower read holds at its first SST read until both transfers and GCs end.
     let read = held_read(&cluster, healthy, &setup).await;
 
-    // An expiring checkpoint at the correct time, as a compaction or a reader writes. Its
-    // lifetime is half the skew, so it is live in real time but expired at the fast clock. It is
-    // made just before the takeover, so a slow host does not age it out first.
-    let lifetime = Duration::from_millis(ahead_ms as u64 / 2);
-    let options = slatedb::config::CheckpointOptions {
-        lifetime: Some(lifetime),
-        ..Default::default()
-    };
-    let pinned = admin(&cluster, None)
-        .create_detached_checkpoint(&options)
-        .await
-        .unwrap()
-        .id;
-
-    // The fast member leads and writes while the compaction runs. The checkpoint is live at the
-    // correct clock.
-    assert!(
-        listed(&cluster, pinned).await,
-        "the checkpoint was gone before the transfer"
-    );
+    // The fast member leads and writes while the compaction runs.
     assert_eq!(
         job_status(&cluster, &job).await,
         Some(slatedb::compactor::CompactionStatus::Running),
@@ -292,10 +273,29 @@ async fn skewed_takeover(ahead_ms: i64) {
     publishes(&cluster, fast).await;
     let ahead = writer_clock(&cluster).await.0;
 
+    // An expiring checkpoint at the correct time, as a compaction or a reader writes. Its
+    // lifetime is half the skew, so it is live in real time but expired at the fast clock.
+    let lifetime = Duration::from_millis(ahead_ms as u64 / 2);
+    let options = slatedb::config::CheckpointOptions {
+        lifetime: Some(lifetime),
+        ..Default::default()
+    };
+    let created = Instant::now();
+    let pinned = admin(&cluster, None)
+        .create_detached_checkpoint(&options)
+        .await
+        .unwrap()
+        .id;
+
     // GC at the fast writer clock removes the checkpoint that is expired for that clock: the
-    // GC of the fast writer itself, or the explicit run here. Both read the writer clock.
+    // GC of the fast writer itself, or the explicit run here. Both read the writer clock. The
+    // checkpoint is still live in real time, so only the fast clock explains the removal.
     collect(&cluster).await;
     assert!(!listed(&cluster, pinned).await, "GC kept the checkpoint");
+    assert!(
+        created.elapsed() < lifetime,
+        "the checkpoint expired in real time before GC ran"
+    );
     assert!(!read.is_finished(), "the follower read ended before the GC");
     eprintln!(
         "skew {ahead_ms} ms: stored time {} ms ahead; job {taken:?} after the takeover; GC \
