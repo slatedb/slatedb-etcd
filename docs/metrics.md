@@ -178,7 +178,8 @@ Extensive mode times each RPC until its terminal status, including errors and ca
 The gRPC latency alert requires extensive mode on both this service and etcd.
 
 Each active peer stream samples the time from a Raft data frame to its receipt.
-It takes an initial sample and samples subsequent traffic at most once per five seconds.
+It takes an initial sample and samples subsequent traffic at most once per five seconds. A `Flow`
+stream samples its probe batches, about once a second, and counts sent bytes when a batch leaves.
 Etcd probes peer URLs separately and observes a smoothed RTT. Compare the trends across systems.
 A send failure increments the destination counter. Losing an active connection counts once.
 The failure series appears after a failure. Removing the member removes its peer series.

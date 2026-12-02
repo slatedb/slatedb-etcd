@@ -582,6 +582,34 @@ impl Simulation {
                 return;
             };
             message = accepted;
+        } else if self.ack_limit.is_none() && self.choose(4) == 0 {
+            // Deliver later messages of the same link with this one, as one batch of the `Flow`
+            // transport, through the node's event.
+            let mut batch = vec![message];
+            let mut index = 0;
+            while index < self.messages.len() && batch.len() < 8 {
+                let next = &self.messages[index];
+                if next.from == batch[0].from
+                    && next.to == batch[0].to
+                    && next.get_msg_type() != MessageType::MsgSnapshot
+                {
+                    batch.push(self.messages.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            self.trace.push(format!("batch {}", batch.len()));
+            let process = self.process(batch[0].from);
+            if let Some(node) = self.nodes.get_mut(&batch[0].to) {
+                node.raw.store().note_process(batch[0].from, process);
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                node.handle(Event::PeerBatch(batch, 0, tx), &mut Vec::new())
+                    .await
+                    .unwrap();
+                node.drive_ready().await.unwrap();
+            }
+            self.drive().await;
+            return;
         }
         let process = self.process(message.from);
         let mut saved = None;

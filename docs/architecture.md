@@ -387,8 +387,17 @@ The oldest pending receipt has a five-second server deadline.
 A two-second progress timeout closes stalled streams. Raft retries after connection failure.
 The sender discards the old queue and reports any pending snapshot failure before reconnecting.
 
+The `Flow` stream replaces this exchange between members of this version. A frame carries the
+messages that wait in the link queue, up to 1 MiB or 256 messages, and the receiver steps them in
+one owner event. Raft needs no receipt for each message, so the sender asks for one only on the
+first batch, about once a second as a probe, and before a snapshot. A refused message ends the
+stream, so the sender reports the peer unreachable as before. Each side names its protocol
+version in the stream metadata. A peer of an older version answers `Flow` with Unimplemented;
+the sender then uses the exchange above on that link.
+
 Snapshots retain the separate durable HTTP endpoint.
-The sender waits for earlier stream receipts before sending a snapshot.
+The sender waits for earlier stream receipts before sending a snapshot. On `Flow`, it waits for
+the receipt of the last batch before the snapshot.
 Later messages wait for the snapshot result. A stream receipt cannot confirm snapshot persistence.
 Socket tests cover ordering, both admission limits, cancellation, failure, and reconnection.
 DST controls Raft messages directly; it does not model HTTP/2 framing.

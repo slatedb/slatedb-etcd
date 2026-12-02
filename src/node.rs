@@ -99,6 +99,9 @@ pub enum Event {
     },
     Step(Message, Response),
     PeerFrame(Message, usize, Response),
+    /// The Raft messages of one peer batch, in order, with their encoded bytes. The reply says
+    /// whether Raft took all of them; a rejected message ends the batch.
+    PeerBatch(Vec<Message>, usize, oneshot::Sender<Result<(), String>>),
     Status(Response),
     Metrics(oneshot::Sender<crate::metrics::Sample>),
     /// The member facts that the HTTP `/health` and `/readyz` checks read.
@@ -754,7 +757,10 @@ impl Node {
                     let Some(event) = event else { return Ok(()); };
                     let peer = matches!(
                         event,
-                        Event::PeerFrame(..) | Event::Step(..) | Event::NetworkResult { .. }
+                        Event::PeerFrame(..)
+                            | Event::PeerBatch(..)
+                            | Event::Step(..)
+                            | Event::NetworkResult { .. }
                     );
                     self.handle(event, &mut step_responses).await?;
                     // Let ready tasks add proposals before starting the next durable log write.
@@ -801,6 +807,40 @@ impl Node {
             }
             self.finish_checkpoint_waiters()?;
         }
+    }
+
+    /// A member that joins has no log until its first snapshot. It rejects each append before
+    /// then, so that the leader sends a snapshot. Return true if it did.
+    fn rejects_before_join(&mut self, message: &Message) -> bool {
+        if !(self.options.join
+            && self.state.applied == 0
+            && self.raw.store().snapshot_index() == 0
+            && message.get_msg_type() == MessageType::MsgAppend)
+        {
+            return false;
+        }
+        self.send(vec![Message {
+            msg_type: MessageType::MsgAppendResponse as i32,
+            to: message.from,
+            from: self.options.id,
+            term: message.term,
+            index: message.index,
+            reject: true,
+            reject_hint: 0,
+            ..Default::default()
+        }]);
+        true
+    }
+
+    /// Whether this member refuses a peer message: not for it, from an unknown or blocked peer,
+    /// or over the log quotas.
+    fn rejects_peer(&self, message: &Message, waiting: usize) -> bool {
+        message.to != self.options.id
+            || message.from == self.options.id
+            || !self.options.peers.contains_key(&message.from)
+            || self.blocked.contains(&message.from)
+            || !self.admits_peer(message)
+            || self.log.peer_waiters() + waiting >= 256
     }
 
     fn admits_peer(&self, message: &Message) -> bool {
@@ -1005,30 +1045,34 @@ impl Node {
                     response,
                 )?;
             }
+            Event::PeerBatch(messages, bytes, response) => {
+                if let Some(first) = messages.first() {
+                    self.links.received(first.from, bytes);
+                }
+                let mut result = Ok(());
+                for message in messages {
+                    if message.get_msg_type() == MessageType::MsgSnapshot {
+                        result = Err("snapshots require the durable endpoint".to_owned());
+                        break;
+                    }
+                    if self.rejects_before_join(&message) {
+                        continue;
+                    }
+                    if self.rejects_peer(&message, step_responses.len()) {
+                        result = Err("peer message rejected".to_owned());
+                        break;
+                    }
+                    if let Err(error) = self.step_peer(message) {
+                        result = Err(error.to_string());
+                        break;
+                    }
+                }
+                let _ = response.send(result);
+            }
             Event::Step(message, response) => {
-                if self.options.join
-                    && self.state.applied == 0
-                    && self.raw.store().snapshot_index() == 0
-                    && message.get_msg_type() == MessageType::MsgAppend
-                {
-                    self.send(vec![Message {
-                        msg_type: MessageType::MsgAppendResponse as i32,
-                        to: message.from,
-                        from: self.options.id,
-                        term: message.term,
-                        index: message.index,
-                        reject: true,
-                        reject_hint: 0,
-                        ..Default::default()
-                    }]);
+                if self.rejects_before_join(&message) {
                     let _ = response.send(Ok(json!({"accepted": false})));
-                } else if message.to != self.options.id
-                    || message.from == self.options.id
-                    || !self.options.peers.contains_key(&message.from)
-                    || self.blocked.contains(&message.from)
-                    || !self.admits_peer(&message)
-                    || self.log.peer_waiters() + step_responses.len() >= 256
-                {
+                } else if self.rejects_peer(&message, step_responses.len()) {
                     let _ = response.send(Err(self.error("peer message rejected")));
                 } else {
                     let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
