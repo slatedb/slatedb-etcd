@@ -81,6 +81,9 @@ pub struct ServerConfig {
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
+    /// Tests: the shared writer compacts only the jobs that a test submits.
+    #[cfg(test)]
+    pub(crate) manual_compaction: bool,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -143,6 +146,8 @@ impl ServerConfig {
             fault_controls: false,
             #[cfg(test)]
             now_ms: None,
+            #[cfg(test)]
+            manual_compaction: false,
         }
     }
 }
@@ -361,6 +366,7 @@ impl Server {
             if let Some(now_ms) = &config.now_ms {
                 node.set_clock(now_ms.clone());
             }
+            node.set_manual_compaction(config.manual_compaction);
             node
         };
         #[cfg(test)]

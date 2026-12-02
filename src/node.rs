@@ -671,6 +671,16 @@ impl Node {
         self.writer.set_clock(now_ms);
     }
 
+    /// Tests: whether each writer of this member compacts only submitted jobs. See
+    /// `Source::manual_compaction`.
+    #[cfg(test)]
+    pub(crate) fn set_manual_compaction(&self, manual: bool) {
+        self.writer
+            .source()
+            .manual_compaction
+            .store(manual, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Tests: the switch that holds apply. While it is true, the apply worker starts no job
     /// that changes the state or prepares puts. Raft still commits entries.
     #[cfg(test)]
