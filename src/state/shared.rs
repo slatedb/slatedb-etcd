@@ -1150,6 +1150,7 @@ async fn disk_cache(
             // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
             // part files open by default.
             .with_max_open_file_handles(DISK_CACHE_FILES)
+            .with_part_size_bytes(DISK_CACHE_PART_BYTES)
             // A periodic scan task keeps the cache and its open files alive after the store
             // closes. The scan at open still runs, and the member evicts by the bytes it caches.
             .with_scan_interval(None)
@@ -1160,6 +1161,13 @@ async fn disk_cache(
 
 /// Open part files of the SST disk cache.
 const DISK_CACHE_FILES: usize = 64;
+
+/// Bytes of one cached SST part. A read that misses fetches its whole aligned part. A point read
+/// needs one 4 KiB block and, when the meta cache misses, the SST index. SlateDB's 4 MiB default
+/// made a cold Get read about 1.7 MB from the store at 10M keys. Scans read 1 MiB ahead, so a
+/// part of 256 KiB still serves them in a few requests. Part file names hold the part size, so
+/// parts of an older size are never read as this size; the cache evicts them by age.
+const DISK_CACHE_PART_BYTES: usize = 256 * 1024;
 
 /// The directory of the SST disk cache in the data directory.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
