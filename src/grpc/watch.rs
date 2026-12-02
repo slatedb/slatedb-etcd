@@ -9,9 +9,13 @@ use watch_server::Watch;
 
 /// Longest interval between token expiry checks. Events do not use it.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// Creates that wait behind a progress reply. One more ends the stream with a retryable error,
-/// and the client resumes each watch on a new stream.
-const MAX_WAITING_CREATES: usize = 64;
+/// Creates that wait behind a progress reply or an apply barrier. One more ends the stream with
+/// a retryable error, and the client resumes each watch on a new stream. The stream reads every
+/// request as it arrives, so a client that pipelines creates needs room for its pipeline.
+#[cfg(not(test))]
+const MAX_WAITING_CREATES: usize = 16_384;
+#[cfg(test)]
+pub(crate) const MAX_WAITING_CREATES: usize = 1024;
 
 struct Watcher {
     _active: Option<crate::metrics::Active>,
@@ -76,6 +80,9 @@ struct Stream {
     /// Creates and progress requests that arrived while a progress reply waited, in request
     /// order. See `Stream::hold_create`.
     waiting: VecDeque<Waiting>,
+    /// Creates that wait for the apply barrier of the stream loop, in request order. One
+    /// barrier serves every create that the stream read before it started.
+    barrier: Vec<Create>,
     /// Runs once after the next journal scan, before the responses take a new view.
     #[cfg(test)]
     after_scan: Option<Box<dyn FnOnce() + Send>>,
@@ -135,6 +142,7 @@ impl Stream {
             retry_at: tokio::time::Instant::now(),
             progress: None,
             waiting: VecDeque::new(),
+            barrier: vec![],
             #[cfg(test)]
             after_scan: None,
         }
@@ -650,11 +658,12 @@ impl Stream {
             .waiting
             .iter()
             .filter_map(|waiting| match waiting {
-                Waiting::Create(create) if create.reason.is_empty() => {
-                    Some(create.request.watch_id)
-                }
-                _ => None,
+                Waiting::Create(create) => Some(create),
+                Waiting::Progress => None,
             })
+            .chain(&self.barrier)
+            .filter(|create| create.reason.is_empty())
+            .map(|create| create.request.watch_id)
             .collect();
         let taken = |id: i64| self.watchers.contains_key(&id) || queued.contains(&id);
         let reason = if !request.range_end.is_empty()
@@ -677,35 +686,42 @@ impl Stream {
         Create { request, reason }
     }
 
+    /// Return true while a request must wait: a progress reply or an apply barrier waits, or
+    /// earlier requests wait.
+    fn held(&self) -> bool {
+        self.progress.is_some() || !self.waiting.is_empty() || !self.barrier.is_empty()
+    }
+
     /// Decide a create, and return it when it can run now. Otherwise queue it behind a waiting
-    /// progress reply. The client applies a stream-wide progress reply to each watch that it
-    /// knows. So no watch can be acknowledged before an earlier progress reply, which may be
-    /// older than its start. A full queue ends the stream with a retryable error.
+    /// progress reply or apply barrier. The client applies a stream-wide progress reply to each
+    /// watch that it knows. So no watch can be acknowledged before an earlier progress reply,
+    /// which may be older than its start. A full queue ends the stream with a retryable error.
     #[allow(clippy::result_large_err)]
     fn hold_create(&mut self, request: WatchCreateRequest) -> Result<Option<Create>, Status> {
         let create = self.decide(request);
-        if self.progress.is_none() && self.waiting.is_empty() {
+        if !self.held() {
             return Ok(Some(create));
         }
         let creates = self
             .waiting
             .iter()
             .filter(|waiting| matches!(waiting, Waiting::Create(_)))
-            .count();
+            .count()
+            + self.barrier.len();
         if creates >= MAX_WAITING_CREATES {
             return Err(Status::unavailable(
-                "etcdserver: too many watch creates wait for a progress reply; retry",
+                "etcdserver: too many watch creates wait; retry",
             ));
         }
         self.waiting.push_back(Waiting::Create(create));
         Ok(None)
     }
 
-    /// Queue a progress request behind a waiting progress reply, and return true. Return false
-    /// when it can run now. A request right behind another waiting request folds into it: its
-    /// goal is the revision when it runs.
+    /// Queue a progress request behind a waiting progress reply or apply barrier, and return
+    /// true. Return false when it can run now. A request right behind another waiting request
+    /// folds into it: its goal is the revision when it runs.
     fn hold_progress(&mut self) -> bool {
-        if self.progress.is_none() && self.waiting.is_empty() {
+        if !self.held() {
             return false;
         }
         if !matches!(self.waiting.back(), Some(Waiting::Progress)) {
@@ -732,6 +748,19 @@ impl Stream {
         match self.progress {
             Some(_) => None,
             None => self.waiting.pop_front(),
+        }
+    }
+
+    /// Move the creates at the front of the queue behind `first` into `barrier`, once no
+    /// progress reply waits. A progress request ends the batch: its reply follows them.
+    fn batch_creates(&mut self, first: Create) {
+        debug_assert!(self.barrier.is_empty() && self.progress.is_none());
+        self.barrier.push(first);
+        while let Some(Waiting::Create(_)) = self.waiting.front() {
+            let Some(Waiting::Create(create)) = self.waiting.pop_front() else {
+                unreachable!();
+            };
+            self.barrier.push(create);
         }
     }
 
@@ -838,15 +867,21 @@ impl Stream {
         // A Cancel takes effect when it arrives, also while a progress reply waits, and its
         // reply goes out at once. A client matches a cancel reply by its ID. The live watcher
         // with the ID goes first. Otherwise a waiting create that took the ID ends.
+        let held = |create: &Create| create.reason.is_empty() && create.request.watch_id == id;
         let canceled = match self.watchers.contains_key(&id) {
             true => self.remove(id).is_some(),
-            false => {
-                let queued = self.waiting.iter().position(|waiting| {
-                    matches!(waiting, Waiting::Create(create)
-                        if create.reason.is_empty() && create.request.watch_id == id)
-                });
-                queued.is_some_and(|at| self.unqueue(at))
-            }
+            false => match self.barrier.iter().position(held) {
+                Some(at) => {
+                    self.barrier.remove(at);
+                    true
+                }
+                None => {
+                    let queued = self.waiting.iter().position(
+                        |waiting| matches!(waiting, Waiting::Create(create) if held(create)),
+                    );
+                    queued.is_some_and(|at| self.unqueue(at))
+                }
+            },
         };
         if canceled {
             let header = self.current(false)?.header(self.position);
@@ -1049,24 +1084,27 @@ impl Service {
         // Automatic progress uses the configured interval. Token expiry needs at least 1 s.
         let mut checks = tokio::time::interval(self.watch_progress_interval.min(CHECK_INTERVAL));
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // A create waits here for the apply barrier, including a slot in the node queue. The
-        // stream keeps serving its watchers, leader loss and checks, and reads the next request
-        // only after the create. Creates and progress requests behind a progress reply wait in
-        // `Stream::waiting`, and run in request order after the reply. The stream still reads
-        // every request then, so a Cancel takes effect at once.
+        // Creates wait here for the apply barrier, including a slot in the node queue. The
+        // stream keeps serving its watchers, leader loss and checks, and keeps reading requests,
+        // so a client's pipeline does not wait in the HTTP/2 buffers. Creates and progress
+        // requests that arrive while a barrier or a progress reply waits queue in
+        // `Stream::waiting`, and run in request order after it. A Cancel takes effect at once.
+        // The creates at the front of the queue share the next barrier: each of them arrived
+        // before it started.
         type Barrier<'a> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Status>> + Send + 'a>>;
-        let mut pending: Option<(Create, Barrier<'_>)> = None;
+        let mut pending: Option<Barrier<'_>> = None;
         loop {
             while pending.is_none() {
                 match stream.next_waiting() {
                     Some(Waiting::Create(create)) => {
+                        stream.batch_creates(create);
                         #[cfg(test)]
                         WAITING_CREATES
                             .lock()
                             .unwrap()
-                            .push(create.request.key.clone());
-                        pending = Some((create, Box::pin(self.apply_barrier())));
+                            .extend(stream.barrier.iter().map(|c| c.request.key.clone()));
+                        pending = Some(Box::pin(self.apply_barrier()));
                     }
                     Some(Waiting::Progress) => {
                         stream.drain(&mut events).await?;
@@ -1098,26 +1136,30 @@ impl Service {
                 _ = tokio::time::sleep_until(stream.retry_at), if unsynced && !progress => {
                     stream.catch_up(None).await?;
                 }
-                applied = async { pending.as_mut().expect("waiting").1.as_mut().await }, if waiting => {
+                applied = async { pending.as_mut().expect("waiting").as_mut().await }, if waiting => {
                     applied?;
-                    let (create, _) = pending.take().expect("waiting");
-                    // The create observes every batch through the replied Puts. No progress
-                    // request waits, because the stream reads no request until the create.
+                    pending = None;
+                    // The creates observe every batch through the Puts replied before they
+                    // arrived. No progress request runs, because one that arrived after them
+                    // waits in the queue.
                     stream.drain(&mut events).await?;
-                    stream.acknowledge(create).await?;
+                    for create in std::mem::take(&mut stream.barrier) {
+                        stream.acknowledge(create).await?;
+                    }
                 }
-                message = input.message(), if !waiting => {
+                message = input.message() => {
                     let Some(message) = message? else { return Ok(()); };
                     // Requests observe all batches that the node published before them.
                     match message.request_union {
                         Some(RequestUnion::CreateRequest(request)) => {
                             if let Some(create) = stream.hold_create(request)? {
+                                stream.batch_creates(create);
                                 #[cfg(test)]
                                 WAITING_CREATES
                                     .lock()
                                     .unwrap()
-                                    .push(create.request.key.clone());
-                                pending = Some((create, Box::pin(self.apply_barrier())));
+                                    .extend(stream.barrier.iter().map(|c| c.request.key.clone()));
+                                pending = Some(Box::pin(self.apply_barrier()));
                             }
                         }
                         Some(RequestUnion::CancelRequest(request)) => {
@@ -1983,6 +2025,105 @@ mod tests {
             event.events[0].kv.as_ref().unwrap().mod_revision,
             before + 1
         );
+        f.close().await;
+    }
+
+    fn cancel(id: i64) -> WatchRequest {
+        WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: id,
+            })),
+        }
+    }
+
+    fn progress_request() -> WatchRequest {
+        WatchRequest {
+            request_union: Some(RequestUnion::ProgressRequest(Default::default())),
+        }
+    }
+
+    /// The stream reads requests while a create waits for the apply barrier. A Cancel takes
+    /// effect at once, and the creates that arrived share the next barrier. A progress request
+    /// ends the batch, and the creates behind it wait for its reply.
+    #[tokio::test]
+    async fn creates_that_arrive_during_a_barrier_share_the_next_one() {
+        let f = Fixture::new().await;
+        let mut member = EarlyReply::start(&f).await;
+        let (requests, mut output) = member.open().await;
+        requests.send(create(request(1, "a", 0))).await.unwrap();
+        let first = member.barrier().await;
+        for request in [
+            create(request(2, "b", 0)),
+            create(request(3, "c", 0)),
+            cancel(3),
+            create(request(4, "d", 0)),
+            progress_request(),
+            create(request(5, "e", 0)),
+        ] {
+            requests.send(request).await.unwrap();
+        }
+        // The Cancel of the waiting create 3 goes out while the first barrier still waits.
+        let canceled = next(&mut output).await;
+        assert!(canceled.canceled && !canceled.created);
+        assert_eq!(canceled.watch_id, 3);
+        first.send(()).unwrap();
+        let created = next(&mut output).await;
+        assert!(created.created);
+        assert_eq!(created.watch_id, 1);
+        // One barrier serves creates 2 and 4.
+        member.barrier().await.send(()).unwrap();
+        for id in [2, 4] {
+            let created = next(&mut output).await;
+            assert!(created.created && !created.canceled);
+            assert_eq!(created.watch_id, id);
+        }
+        let progress = next(&mut output).await;
+        assert_eq!(progress.watch_id, -1);
+        assert!(!progress.created && progress.events.is_empty());
+        member.barrier().await.send(()).unwrap();
+        let created = next(&mut output).await;
+        assert!(created.created);
+        assert_eq!(created.watch_id, 5);
+        assert!(member.barriers.try_recv().is_err(), "an extra barrier");
+        f.close().await;
+    }
+
+    /// A client that pipelines thousands of creates gets them all. The stream reads them as
+    /// they arrive, so they do not wait in the HTTP/2 buffers, and a few barriers serve them.
+    #[tokio::test]
+    async fn a_pipeline_of_creates_shares_barriers() {
+        const CREATES: i64 = 1000;
+        let f = Fixture::new().await;
+        let mut member = EarlyReply::start(&f).await;
+        let (requests, mut output) = member.open().await;
+        tokio::spawn(async move {
+            for id in 1..=CREATES {
+                let key = format!("k{id}");
+                if requests.send(create(request(id, &key, 0))).await.is_err() {
+                    return;
+                }
+            }
+            // Keep the stream open until the test ends.
+            requests.closed().await;
+        });
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut barriers = member.barriers;
+        let counted = count.clone();
+        tokio::spawn(async move {
+            while let Some(barrier) = barriers.recv().await {
+                // Let the client's pipeline arrive while each barrier waits.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                let _ = barrier.send(());
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        for id in 1..=CREATES {
+            let created = next(&mut output).await;
+            assert!(created.created && !created.canceled, "{created:?}");
+            assert_eq!(created.watch_id, id);
+        }
+        let count = count.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(count < 100, "{count} barriers for {CREATES} creates");
         f.close().await;
     }
 
