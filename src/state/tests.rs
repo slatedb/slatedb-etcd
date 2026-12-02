@@ -658,6 +658,24 @@ fn slatedb_settings_bound_compaction_buffers() {
         worker.max_subcompactions >= 2,
         "a subcompaction overlaps one merge with its I/O"
     );
+    let gc = settings.garbage_collector_options.as_ref().unwrap();
+    let compacted = gc.compacted_options.unwrap();
+    assert_eq!(compacted.interval, Some(GC_INTERVAL));
+    assert_eq!(compacted.min_age, GC_MIN_AGE);
+    assert!(!compacted.dry_run);
+    // Only compacted SSTs change. Manifests and compaction records keep SlateDB's age limits.
+    let default_gc = defaults.garbage_collector_options.unwrap();
+    assert_eq!(
+        format!("{:?}", gc.manifest_options),
+        format!("{:?}", default_gc.manifest_options)
+    );
+    assert_eq!(
+        format!("{:?}", gc.compactions_options),
+        format!("{:?}", default_gc.compactions_options)
+    );
+    // Replaced SSTs stay for the writer's scans until the compactor checkpoint expires.
+    let compactor = settings.compactor_options.as_ref().unwrap();
+    assert!(compactor.checkpoint_lifetime >= GC_MIN_AGE);
 }
 
 /// Return the stored `(index, term)` apply position, or `None` when the row is missing.
