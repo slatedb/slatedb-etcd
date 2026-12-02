@@ -9,7 +9,6 @@ use watch_server::Watch;
 
 /// Longest interval between token expiry checks. Events do not use it.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_WATCHERS: usize = 1024;
 /// Creates that wait behind a progress reply. One more ends the stream with a retryable error,
 /// and the client resumes each watch on a new stream.
 const MAX_WAITING_CREATES: usize = 64;
@@ -361,7 +360,8 @@ impl Stream {
                 for (&id, watcher) in &mut self.watchers {
                     let start = watcher.start.unwrap_or(next);
                     if start > batch.previous && start <= revision {
-                        let resume = if sent.contains(&id) {
+                        // `sent` is in ID order.
+                        let resume = if sent.binary_search(&id).is_ok() {
                             revision + 1
                         } else {
                             revision
@@ -575,7 +575,8 @@ impl Stream {
             for (id, _) in &pending {
                 let watcher = self.watchers.get_mut(id).expect("pending watcher");
                 let start = watcher.start.as_mut().expect("pending start");
-                let resume = if sent.contains(id) {
+                // `sent` is in ID order.
+                let resume = if sent.binary_search(id).is_ok() {
                     revision + 1
                 } else {
                     revision
@@ -638,8 +639,9 @@ impl Stream {
     }
 
     /// Decide a create request against the stream as the request finds it: its range, a
-    /// duplicate ID, the watcher limit, and an ID for a request without one. A create that
-    /// waits keeps this decision, also when a later Cancel ends the watcher with its ID.
+    /// duplicate ID, and an ID for a request without one. As in etcd, a stream has no watcher
+    /// limit. A create that waits keeps this decision, also when a later Cancel ends the watcher
+    /// with its ID.
     fn decide(&mut self, mut request: WatchCreateRequest) -> Create {
         if request.key.is_empty() {
             request.key = vec![0];
@@ -662,8 +664,6 @@ impl Stream {
             "mvcc: watcher range is empty"
         } else if request.watch_id != 0 && taken(request.watch_id) {
             "mvcc: duplicate watch ID provided on the WatchStream"
-        } else if self.watchers.len() + queued.len() >= MAX_WATCHERS {
-            "watch limit exceeded"
         } else {
             ""
         };
@@ -1356,6 +1356,20 @@ mod tests {
         let revisions: Vec<_> = f.events().into_iter().map(|(_, r, _)| r).collect();
         assert_eq!(revisions, [2, 3, 4, 5, 6]);
         assert!(!f.stream.unsynced());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stream_has_no_watcher_limit() {
+        let mut f = Fixture::new().await;
+        // More than the former limit of 1024 watchers per stream.
+        for id in 1..=1500 {
+            f.watch(request(id, &format!("k{id}"), 0)).await;
+        }
+        assert_eq!(f.stream.watchers.len(), 1500);
+        let batch = f.put("k1500", "v").await;
+        f.stream.batch(&batch).await.unwrap();
+        assert_eq!(f.events(), [(1500, 2, 0)]);
         f.close().await;
     }
 

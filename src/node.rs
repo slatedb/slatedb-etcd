@@ -30,6 +30,7 @@ pub(crate) const MAX_APPLY_BARRIERS: usize = apply::MAX_QUERIES;
 pub(crate) const WIDE_READ_LIMIT: Duration = Duration::from_secs(60);
 mod cache;
 pub use cache::LogMemory;
+pub use timing::{RaftTiming, DEFAULT_ELECTION_MS, DEFAULT_HEARTBEAT_MS};
 mod cluster;
 mod compaction;
 mod forwarding;
@@ -52,6 +53,7 @@ mod response;
 mod schedule;
 mod shared;
 mod step;
+mod timing;
 mod watch;
 use apply::{AppliedState, Completion, Header, Job, Output, Query, Reply, Worker};
 use response::ClientResponse;
@@ -206,6 +208,8 @@ pub struct NodeOptions {
     pub view_retention: crate::state::ViewRetention,
     /// Shared mode: the rows of a native snapshot that seed a new cluster.
     pub restore: Option<crate::state::shared::Restore>,
+    /// etcd's `--heartbeat-interval` and `--election-timeout`.
+    pub raft_timing: RaftTiming,
 }
 
 impl NodeOptions {
@@ -249,7 +253,9 @@ struct Pending {
     term: u64,
 }
 
-/// Raft tick interval. Election timeouts count these ticks.
+/// Interval of the periodic member work: ReadIndex retries, lease expiry, shared-mode reports
+/// and polls, and automatic compaction. The Raft tick is the heartbeat interval; see
+/// `RaftTiming`.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
 /// A client write fails if it waits longer than this before proposal, or after it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -456,7 +462,7 @@ impl Node {
             cache.initial_conf = Some(state.members.conf());
             let config = Config {
                 id: options.id,
-                election_tick: 10,
+                election_tick: options.raft_timing.election_ticks(),
                 heartbeat_tick: 1,
                 applied: raft_applied,
                 check_quorum: true,
@@ -618,10 +624,9 @@ impl Node {
         self.propose_members()
     }
 
-    /// One logical tick. A leader that this tick elects proposes its term-start entries before
-    /// the `Publish` of this member.
+    /// The periodic member work. The ReadIndex retry stays on this timer, so a slow heartbeat
+    /// cannot delay a lost proof past the request deadline.
     fn tick(&mut self) -> Result<()> {
-        self.tick_raft()?;
         self.retry_reads();
         self.tick_apply_pause();
         self.expire_leases()?;
@@ -669,6 +674,16 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn set_clock(&mut self, now_ms: Millis) {
         self.writer.set_clock(now_ms);
+    }
+
+    /// Tests: whether each writer of this member compacts only submitted jobs. See
+    /// `Source::manual_compaction`.
+    #[cfg(test)]
+    pub(crate) fn set_manual_compaction(&self, manual: bool) {
+        self.writer
+            .source()
+            .manual_compaction
+            .store(manual, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Tests: the switch that holds apply. While it is true, the apply worker starts no job
@@ -722,6 +737,8 @@ impl Node {
         self.drive_ready().await?;
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut raft_ticks = tokio::time::interval(self.options.raft_timing.tick());
+        raft_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut old_role = (
             self.raw.raft.state,
             self.raw.raft.term,
@@ -734,6 +751,7 @@ impl Node {
                 _ = tokio::time::sleep_until(
                     self.compact_ready_at.unwrap_or_else(Instant::now).into()
                 ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
+                _ = raft_ticks.tick() => self.tick_raft()?,
                 _ = ticks.tick() => self.tick()?,
                 persisted = self.log_worker.next() => { self.complete_log(persisted?)?; }
                 _ = self.compact_plan.changed() => {}
@@ -989,11 +1007,13 @@ impl Node {
             }
             Event::Lease(mut lease, response) => {
                 self.expire_leases()?;
-                if let LeaseCommand::Grant { id, .. } = &mut lease {
+                if let LeaseCommand::Grant { id, ttl } = &mut lease {
                     if *id == 0 {
                         *id = ((uuid::Uuid::new_v4().as_u128() as u64) & i64::MAX as u64).max(1)
                             as i64;
                     }
+                    // The proposer raises a short TTL, so apply stays the same on every member.
+                    *ttl = (*ttl).max(self.options.raft_timing.min_lease_ttl());
                 }
                 self.propose(
                     RaftCommand::Lease {

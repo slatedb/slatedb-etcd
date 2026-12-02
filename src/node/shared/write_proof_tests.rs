@@ -325,7 +325,7 @@ async fn shared_leader(dir: &std::path::Path) -> Node {
         .await
         .unwrap();
     while node.raw.raft.state != StateRole::Leader {
-        node.tick().unwrap();
+        node.tick_raft().unwrap();
     }
     settle(&mut node).await;
     node

@@ -48,7 +48,7 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use slatedb_etcd::node::LogMemory;
+use slatedb_etcd::node::{LogMemory, RaftTiming};
 use slatedb_etcd::server::{Server, ServerConfig};
 
 static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -160,6 +160,12 @@ struct Args {
     /// Size of one Raft log file. Truncation frees disk space one whole file at a time.
     #[arg(long, default_value_t = slatedb_etcd::storage::DEFAULT_LOG_FILE_BYTES)]
     log_file_bytes: u64,
+    /// Time (in milliseconds) of a heartbeat interval. It is also the Raft tick.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_HEARTBEAT_MS)]
+    heartbeat_interval: u64,
+    /// Time (in milliseconds) for an election to timeout. At least five heartbeat intervals.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_ELECTION_MS)]
+    election_timeout: u64,
     /// Log entry cache budget in bytes.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     log_cache_bytes: usize,
@@ -305,6 +311,7 @@ async fn run(args: Args) -> Result<()> {
         overlay_max_bytes: args.overlay_max_bytes,
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
+        raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
     };
     let mut server = Server::start(config).await?;
     tracing::info!(node = args.id, listen = %server.client_addr(), "Node started");

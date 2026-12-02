@@ -67,8 +67,9 @@ impl LeaseClock {
     }
 
     /// Make the deadlines follow the lease set. The first build of a term adds `extend` to each
-    /// lease, like etcd's Promote.
-    pub(in crate::node) fn rebuild(&mut self, leases: &Leases, extend: Duration) {
+    /// lease, like etcd's Promote. A lease shorter than `min_ttl` seconds, such as one granted
+    /// under a shorter election timeout, gets `min_ttl`, as etcd's lessor raises it on recovery.
+    pub(in crate::node) fn rebuild(&mut self, leases: &Leases, extend: Duration, min_ttl: i64) {
         self.deadlines.retain(|id, _| leases.contains_key(id));
         let now = Instant::now();
         let extend = if self.promoted {
@@ -82,7 +83,7 @@ impl LeaseClock {
             if entry.0 != lease.generation {
                 *entry = (
                     lease.generation,
-                    now + Duration::from_secs(lease.ttl as u64) + extend,
+                    now + Duration::from_secs(lease.ttl.max(min_ttl) as u64) + extend,
                 );
             }
         }

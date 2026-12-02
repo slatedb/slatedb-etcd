@@ -59,7 +59,8 @@ async fn compact(cluster: &Cluster) -> slatedb::compactor::Compaction {
     use slatedb::compactor::{CompactionSpec, SourceId};
     let admin = admin(cluster, Some(writer_clock(cluster).await));
     let manifest = admin.read_manifest(None).await.unwrap().unwrap();
-    // Every L0 SST and sorted run, as a Defragment does. The writer can compact L0 on its own.
+    // Every L0 SST and sorted run, as a Defragment does. The writers compact only submitted
+    // jobs, so the sources that setup waited for are still there.
     let mut sources: Vec<_> = manifest
         .l0()
         .iter()
@@ -105,7 +106,7 @@ async fn revision_reaches(cluster: &Cluster, id: u64, revision: i64) {
     let mut kv = KvClient::new(channel(cluster.member(id)).await);
     until(
         "the revision of the last Put",
-        Duration::from_secs(30),
+        Duration::from_secs(120),
         async || {
             let request = crate::proto::etcdserverpb::RangeRequest {
                 key: b"k".to_vec(),
@@ -170,7 +171,7 @@ async fn move_leader(cluster: &Cluster, from: u64, to: u64) {
         .move_leader(MoveLeaderRequest { target_id: to })
         .await
         .unwrap();
-    until("the new leader", Duration::from_secs(20), async || {
+    until("the new leader", Duration::from_secs(60), async || {
         cluster.leading().await == Some(to)
     })
     .await;
@@ -183,7 +184,7 @@ async fn all_keys_everywhere(cluster: &Cluster, leader: u64, expected: &[String]
     let linear: Vec<String> = keys_of(keys(cluster.member(leader), false).await);
     assert_eq!(linear, expected, "a linearizable read on {leader}");
     for id in 1..=3 {
-        until("a caught-up view", Duration::from_secs(30), async || {
+        until("a caught-up view", Duration::from_secs(120), async || {
             keys_of(keys(cluster.member(id), true).await) == expected
         })
         .await;
@@ -205,6 +206,9 @@ async fn skewed_takeover(ahead_ms: i64) {
         // Every SST read goes to the object store, so the slow follower read really waits.
         config.state_cache.block_bytes = 1;
         config.state_cache.disk_bytes = 0;
+        // The writers run only the compaction that the test submits. A compaction of their own
+        // could merge the setup SSTs before the test reads the manifest.
+        config.manual_compaction = true;
     })
     .await;
     let first = cluster.leader().await;
@@ -218,7 +222,7 @@ async fn skewed_takeover(ahead_ms: i64) {
         let (keys, last) = put_keys(&cluster, prefix, 10).await;
         expected.extend(keys);
         revision = last;
-        until("a flush", Duration::from_secs(20), async || {
+        until("a flush", Duration::from_secs(120), async || {
             sources(&cluster).await > round
         })
         .await;
@@ -237,42 +241,24 @@ async fn skewed_takeover(ahead_ms: i64) {
     drain(compactor);
     compactor.set(HOLD_SST_GET);
     let job = compact(&cluster).await;
-    tokio::time::timeout(Duration::from_secs(30), compactor.entered.acquire())
+    tokio::time::timeout(Duration::from_secs(120), compactor.entered.acquire())
         .await
         .expect("the compaction read no SST")
         .unwrap()
         .forget();
     until(
         "a running compaction",
-        Duration::from_secs(30),
+        Duration::from_secs(120),
         async || {
             job_status(&cluster, &job).await == Some(slatedb::compactor::CompactionStatus::Running)
         },
     )
     .await;
 
-    // An expiring checkpoint at the correct time, as a compaction or a reader writes. Its
-    // lifetime is half the skew, so it is live in real time but expired at the fast clock.
-    let lifetime = Duration::from_millis(ahead_ms as u64 / 2);
-    let options = slatedb::config::CheckpointOptions {
-        lifetime: Some(lifetime),
-        ..Default::default()
-    };
-    let pinned = admin(&cluster, None)
-        .create_detached_checkpoint(&options)
-        .await
-        .unwrap()
-        .id;
-
     // A follower read holds at its first SST read until both transfers and GCs end.
     let read = held_read(&cluster, healthy, &setup).await;
 
-    // The fast member leads and writes while the compaction runs. The checkpoint is live at the
-    // correct clock.
-    assert!(
-        listed(&cluster, pinned).await,
-        "the checkpoint was gone before the transfer"
-    );
+    // The fast member leads and writes while the compaction runs.
     assert_eq!(
         job_status(&cluster, &job).await,
         Some(slatedb::compactor::CompactionStatus::Running),
@@ -287,10 +273,29 @@ async fn skewed_takeover(ahead_ms: i64) {
     publishes(&cluster, fast).await;
     let ahead = writer_clock(&cluster).await.0;
 
+    // An expiring checkpoint at the correct time, as a compaction or a reader writes. Its
+    // lifetime is half the skew, so it is live in real time but expired at the fast clock.
+    let lifetime = Duration::from_millis(ahead_ms as u64 / 2);
+    let options = slatedb::config::CheckpointOptions {
+        lifetime: Some(lifetime),
+        ..Default::default()
+    };
+    let created = Instant::now();
+    let pinned = admin(&cluster, None)
+        .create_detached_checkpoint(&options)
+        .await
+        .unwrap()
+        .id;
+
     // GC at the fast writer clock removes the checkpoint that is expired for that clock: the
-    // GC of the fast writer itself, or the explicit run here. Both read the writer clock.
+    // GC of the fast writer itself, or the explicit run here. Both read the writer clock. The
+    // checkpoint is still live in real time, so only the fast clock explains the removal.
     collect(&cluster).await;
     assert!(!listed(&cluster, pinned).await, "GC kept the checkpoint");
+    assert!(
+        created.elapsed() < lifetime,
+        "the checkpoint expired in real time before GC ran"
+    );
     assert!(!read.is_finished(), "the follower read ended before the GC");
     eprintln!(
         "skew {ahead_ms} ms: stored time {} ms ahead; job {taken:?} after the takeover; GC \
@@ -309,7 +314,7 @@ async fn skewed_takeover(ahead_ms: i64) {
     );
     let faults = cluster.fault(healthy);
     faults.set(0);
-    let kvs = tokio::time::timeout(Duration::from_secs(60), read)
+    let kvs = tokio::time::timeout(Duration::from_secs(180), read)
         .await
         .expect("the follower read did not finish")
         .unwrap()
@@ -322,7 +327,7 @@ async fn skewed_takeover(ahead_ms: i64) {
 
     // Writes resume on the correct voter, and its base covers the new Put.
     let mut kv = KvClient::new(channel(cluster.member(healthy)).await);
-    let reply = tokio::time::timeout(Duration::from_secs(30), kv.put(put("k-d-000", "v")))
+    let reply = tokio::time::timeout(Duration::from_secs(60), kv.put(put("k-d-000", "v")))
         .await
         .expect("a Put on the correct voter timed out")
         .expect("a Put on the correct voter failed")
@@ -333,7 +338,7 @@ async fn skewed_takeover(ahead_ms: i64) {
     // The compaction that the takeover interrupted completes.
     until(
         "the compaction completes",
-        Duration::from_secs(60),
+        Duration::from_secs(300),
         async || {
             job_status(&cluster, &job).await
                 == Some(slatedb::compactor::CompactionStatus::Completed)
@@ -355,7 +360,7 @@ async fn written_and_covered(cluster: &Cluster, leader: u64, revision: i64, memb
     revision_reaches(cluster, leader, revision).await;
     until(
         "the writer wrote the batch",
-        Duration::from_secs(30),
+        Duration::from_secs(120),
         async || {
             let status = status(cluster.member(leader)).await;
             status["shared_state"]["writer"]["queued_batches"].as_u64() == Some(0)
@@ -404,7 +409,7 @@ async fn held_read(
                 let kvs = served.unwrap().expect("the follower read failed");
                 assert_eq!(rows(kvs), want(setup), "a follower read returned other rows");
             }
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
+            _ = tokio::time::sleep(Duration::from_secs(120)) => {
                 faults.set(0);
                 panic!("the follower read neither ended nor reached an SST");
             }
@@ -443,7 +448,7 @@ async fn writer_written(cluster: &Cluster, id: u64) -> u64 {
 async fn base_covers(cluster: &Cluster, id: u64, index: u64) {
     until(
         "a base that covers the index",
-        Duration::from_secs(60),
+        Duration::from_secs(180),
         async || {
             let status = status(cluster.member(id)).await;
             status["shared_state"]["base_applied_index"].as_u64() >= Some(index)

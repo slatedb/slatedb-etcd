@@ -1517,6 +1517,48 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     server.shutdown().await.unwrap();
 }
 
+/// The run loop ticks Raft at the configured heartbeat. With a 300 ms heartbeat and a 3 s
+/// election timeout, a member campaigns after at least 10 ticks; the first tick comes at once, so
+/// that takes 2.7 s. Ticked by the 100 ms member timer, every randomized timeout of 10 to 19
+/// ticks would end within 1.9 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_election_waits_for_the_configured_timeout() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let peers: std::collections::BTreeMap<u64, String> =
+        (1..=3).map(|id| (id, crate::server::test_port())).collect();
+    let started = Instant::now();
+    let mut servers = vec![];
+    for id in 1..=3 {
+        let store = Arc::new(FaultStore::new(store.clone()));
+        let mut config = shared_config(&dir.path().join(id.to_string()), &store);
+        config.id = id;
+        config.listen = peers[&id].parse().unwrap();
+        config.peers = peers.clone();
+        config.client_peers = peers.clone();
+        config.raft_timing = crate::node::RaftTiming::new(300, 3000).unwrap();
+        servers.push(Server::start(config).await.unwrap());
+    }
+    let elected = loop {
+        let mut leading = false;
+        for server in &servers {
+            leading |= status(server).await["role"] == "Leader";
+        }
+        if leading {
+            break started.elapsed();
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "no leader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        elected >= Duration::from_millis(2500),
+        "elected after {elected:?}"
+    );
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
 /// Three shared voters, each behind its own fault store over one object store. Each member's
 /// wall clock is the real clock plus its offset in `clocks`.
 pub(super) struct Cluster {

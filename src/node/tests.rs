@@ -11,6 +11,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         overlay_max_bytes: 1 << 30,
         view_retention: Default::default(),
         restore: None,
+        raft_timing: RaftTiming::default(),
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
@@ -1665,7 +1666,11 @@ async fn recovery_replays_a_backlog_larger_than_the_pending_quota() {
 async fn read_index_retries_after_the_first_commit_in_a_new_term() {
     let dir = tempfile::tempdir().unwrap();
     let (events, _) = mpsc::channel(256);
-    let mut node = Node::open_with_transport(options(dir.path()), events, Some(BTreeMap::new()))
+    // A 3 s heartbeat: the retry runs on the 100 ms member tick, so it comes long before the
+    // 5 s read deadline.
+    let mut config = options(dir.path());
+    config.raft_timing = RaftTiming::new(3000, 15_000).unwrap();
+    let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
         .await
         .unwrap();
     node.raw.raft.become_candidate();
@@ -1694,8 +1699,8 @@ async fn read_index_retries_after_the_first_commit_in_a_new_term() {
     node.drain_apply().await.unwrap();
     assert!(node.raw.raft.commit_to_current_term());
     let syncs = node.raw.store().durable.sync_writes;
-    node.retry_reads();
-    node.retry_reads();
+    node.tick().unwrap();
+    node.tick().unwrap();
     confirm_read(&mut node, &id).await;
     node.drain_apply().await.unwrap();
     assert!(reply.await.unwrap().is_ok());
@@ -2239,6 +2244,97 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
         .deadline(8)
         .saturating_duration_since(Instant::now());
     assert!(remaining <= Duration::from_secs(60), "{remaining:?}");
+}
+
+/// With a 500 ms heartbeat and a 5 s election timeout, a grant gets etcd's minimum TTL of
+/// 1.5 election timeouts, a shorter stored lease renews for that minimum, and a new leader
+/// extends inherited deadlines by the longest randomized election timeout of that timing.
+#[tokio::test]
+async fn lease_timing_follows_a_slow_raft_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    let timing = RaftTiming::new(500, 5000).unwrap();
+    let mut node = leader_node_with(dir.path(), |options| options.raft_timing = timing).await;
+    assert_eq!(node.raw.raft.election_timeout(), 10);
+    assert_eq!(node.promote_extend(), Duration::from_secs(10));
+
+    for (id, ttl, granted) in [(7, 1, 8), (8, -5, 8), (9, 8, 8), (10, 60, 60)] {
+        let (tx, reply) = oneshot::channel();
+        node.handle(
+            Event::Lease(LeaseCommand::Grant { id, ttl }, tx),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+        commit_with_peer(&mut node).await;
+        let value = reply.await.unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<LeaseReply> = serde_json::from_value(value).unwrap();
+        match outcome.result.unwrap() {
+            LeaseReply::Grant(response) => assert_eq!(response.ttl, granted, "lease {id}"),
+            _ => panic!("expected a Grant reply"),
+        }
+        assert_eq!(node.state.leases[&id].ttl, granted);
+    }
+    // A lease stored with two seconds, as a member with the default timing grants it, renews
+    // for the minimum of this timing.
+    grant_lease(&mut node, 11, 2).await;
+    assert_eq!(node.state.leases[&11].ttl, 2);
+    assert_eq!(keep_alive(&mut node, 11).await.unwrap(), 8);
+    let remaining = node
+        .lease_clock
+        .deadline(11)
+        .saturating_duration_since(Instant::now());
+    assert!(remaining > Duration::from_secs(7), "{remaining:?}");
+    // With Auth, KeepAlive goes through the log; its reply and TimeToLive report the minimum.
+    let logged = |lease| RaftCommand::Lease {
+        origin: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        lease,
+    };
+    for lease in [
+        LeaseCommand::KeepAlive { id: 11 },
+        LeaseCommand::TimeToLive {
+            id: 11,
+            keys: false,
+        },
+    ] {
+        let (tx, reply) = oneshot::channel();
+        node.propose(logged(lease), tx).unwrap();
+        commit_with_peer(&mut node).await;
+        let value = reply.await.unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<LeaseReply> = serde_json::from_value(value).unwrap();
+        match outcome.result.unwrap() {
+            LeaseReply::KeepAlive(response) => assert_eq!(response.ttl, 8),
+            LeaseReply::TimeToLive(response) => {
+                assert_eq!(response.granted_ttl, 8);
+                assert!((7..=8).contains(&response.ttl), "{}", response.ttl);
+            }
+            _ => panic!("unexpected reply"),
+        }
+    }
+    assert_eq!(node.state.leases[&11].ttl, 2, "the stored record stays");
+
+    // A new leader of this timing grants the full TTL plus 10 s, and at least the minimum.
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term + 1, 2);
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.sync_lease_deadlines();
+    let remaining = node
+        .lease_clock
+        .deadline(7)
+        .saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        "{remaining:?}"
+    );
+    let remaining = node
+        .lease_clock
+        .deadline(11)
+        .saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        "{remaining:?}"
+    );
 }
 
 #[tokio::test]
