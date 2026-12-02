@@ -1341,7 +1341,9 @@ impl Node {
     /// leader and its writer keeps retrying. See `Handoff::step`.
     pub(super) fn tick_writer_health(&mut self) {
         let leader = self.raw.raft.state == StateRole::Leader;
-        let wait = TICK * HANDOFF_TIMEOUTS * self.raw.raft.election_timeout() as u32;
+        let wait = self.options.raft_timing.tick()
+            * HANDOFF_TIMEOUTS
+            * self.raw.raft.election_timeout() as u32;
         let paused = self.worker.control.paused();
         let held = self.apply_held_at.is_some() || paused.is_some();
         let (term, transferee) = (self.raw.raft.term, self.raw.raft.lead_transferee);

@@ -104,6 +104,8 @@ struct Simulation {
     members: u64,
     /// The `--overlay-max-bytes` value of members 1 and 2. Member 3 has a quarter of it.
     overlay_max_bytes: u64,
+    /// The Raft timing of every member.
+    timing: RaftTiming,
     /// The process ID of each started member, new at each start.
     processes: BTreeMap<u64, u64>,
     /// View snapshots above their row that the receiver refused before Raft saw them.
@@ -155,19 +157,27 @@ impl Simulation {
     }
 
     /// Start three members with the overlay limit of the shared schedules.
-    async fn shared(seed: u64) -> Self {
-        Self::build(seed, BTreeMap::new(), true, 3, SHARED_OVERLAY_LIMIT).await
+    async fn shared(seed: u64, timing: RaftTiming) -> Self {
+        Self::build(seed, BTreeMap::new(), true, 3, SHARED_OVERLAY_LIMIT, timing).await
     }
 
     /// Start three members. `reference` checks each member state against a reference state
     /// after every step.
     async fn with_options(seed: u64, quotas: BTreeMap<u64, i64>, reference: bool) -> Self {
-        Self::build(seed, quotas, reference, 3, 1 << 30).await
+        Self::build(seed, quotas, reference, 3, 1 << 30, RaftTiming::default()).await
     }
 
     /// Start a simulation with `members` voters and a reference state.
     async fn with_size(seed: u64, members: u64) -> Self {
-        Self::build(seed, BTreeMap::new(), true, members, 1 << 30).await
+        Self::build(
+            seed,
+            BTreeMap::new(),
+            true,
+            members,
+            1 << 30,
+            RaftTiming::default(),
+        )
+        .await
     }
 
     async fn build(
@@ -176,6 +186,7 @@ impl Simulation {
         reference: bool,
         members: u64,
         overlay_max_bytes: u64,
+        timing: RaftTiming,
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let reference = if reference {
@@ -227,6 +238,7 @@ impl Simulation {
             refused_snapshots: 0,
             delivered_views: vec![],
             extended: 0,
+            timing,
         };
         for id in 1..=sim.members {
             sim.start(id).await;
@@ -270,6 +282,7 @@ impl Simulation {
                 },
                 view_retention: Default::default(),
                 restore: None,
+                raft_timing: self.timing,
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
                 max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
@@ -624,9 +637,10 @@ impl Simulation {
             // Fix the timeout before every logical tick, including after a Raft role change.
             // Five members need timeouts below twice the election tick.
             let step = if self.members > 3 { 1 } else { 2 };
+            let election = node.raw.raft.election_timeout();
             node.raw
                 .raft
-                .set_randomized_election_timeout(10 + id as usize * step);
+                .set_randomized_election_timeout(election + id as usize * step);
             node.tick_raft().unwrap();
             // The shared leader serves a demand for a base at each tick, as `tick_shared` does.
             node.certify_base().unwrap();
@@ -1085,8 +1099,8 @@ impl Simulation {
     /// A shared-mode schedule: one store, writer steps at random points, leader changes,
     /// crashes between writer steps, late opens of deposed writers, partitions, object store
     /// failures, retention with GC, small overlay limits, and reads on old views.
-    async fn run_shared(seed: u64) -> Vec<String> {
-        let mut sim = Self::shared(seed).await;
+    async fn run_shared(seed: u64, timing: RaftTiming) -> Vec<String> {
+        let mut sim = Self::shared(seed, timing).await;
         let mut writers = BTreeMap::new();
         for _ in 0..100 {
             sim.deliver(false).await;
@@ -1370,8 +1384,8 @@ async fn shared_store_schedules_replay_identically() {
     let mut extended = 0;
     for seed in seeds.split(',').map(|s| s.parse::<u64>().unwrap()) {
         eprintln!("shared DST seed {seed}: starting");
-        let first = Simulation::run_shared(seed).await;
-        let second = Simulation::run_shared(seed).await;
+        let first = Simulation::run_shared(seed, RaftTiming::default()).await;
+        let second = Simulation::run_shared(seed, RaftTiming::default()).await;
         let trace_dir =
             std::env::var("SLATEDB_DST_TRACE_DIR").unwrap_or_else(|_| "target/dst".into());
         std::fs::create_dir_all(&trace_dir).unwrap();
@@ -1399,6 +1413,20 @@ async fn shared_store_schedules_replay_identically() {
         extended > 0,
         "no member opened or installed a base above its row"
     );
+}
+
+/// The shared schedules with a non-default Raft timing: 25 election ticks of 200 ms. The
+/// simulation checks the member invariants after every step. Replay equality is left to
+/// `shared_store_schedules_replay_identically`: a checkpoint poll depends on apply progress, so
+/// a replay under CPU contention can differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_store_schedules_with_slow_raft_timing() {
+    let timing = RaftTiming::new(200, 5000).unwrap();
+    let seeds = std::env::var("SLATEDB_DST_TIMING_SEEDS").unwrap_or_else(|_| "1,2".into());
+    for seed in seeds.split(',').map(|s| s.parse::<u64>().unwrap()) {
+        let trace = Simulation::run_shared(seed, timing).await;
+        eprintln!("timing DST seed {seed}: {} events", trace.len());
+    }
 }
 
 impl Simulation {

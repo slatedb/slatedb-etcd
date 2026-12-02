@@ -60,7 +60,8 @@ MemberAdd, MemberAddAsLearner, MemberUpdate, MemberRemove, and MemberPromote use
 Use a learner when replacing or adding a server. `--max-learners` sets how many learners the
 membership can hold, one by default as in etcd. The leader's value applies to each add.
 Unlike an etcd learner, a learner here serves linearizable reads and Watch, so extra learners
-can serve reads. A learner copies no state when it joins.
+can serve reads. A joining learner gets a checkpoint name, not the database, from the
+leader. It reads the checkpoint from S3 to rebuild its key index, which can fill its SST disk cache.
 
 1. Add its peer URL with `etcdctl member add NAME --learner --peer-urls=URL`.
 2. Start the new process with the returned member ID, `--join`, and the same cluster ID.

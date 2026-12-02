@@ -988,7 +988,9 @@ snapshot above the held entry. See [Read faults](#read-faults).
   memtable, plus any upload backlog.
 - **Leader memory:** the leader holds the overlay and the `Db` memtable. `Bytes` sharing removes
   most of the value copy. This must be measured before release.
-- **Snapshot install:** no data copy. It reads the live rows to rebuild the key index.
+- **Snapshot install:** the snapshot names a checkpoint, not the database. The member reads every
+  live row from S3 to rebuild the key index. With the default 8 GiB SST disk cache, those reads
+  can fill the cache with most of the state.
 - **Follower S3 reads:** each member reads the indexes, filters, and current-row blocks of each
   new L0 SST once, at its base switch. This adds few GET requests but about the current-row
   bytes of all writes.

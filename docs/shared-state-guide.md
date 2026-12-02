@@ -9,9 +9,9 @@ of newer applied batches. The design is in `docs/shared-state.md`. The flags are
 
 | Property | Shared state |
 | --- | --- |
-| Copies of each SST | One for the cluster |
+| Copies of each SST in object storage | One for the cluster; members also cache SSTs locally |
 | S3 writes, flushes, and compactions | The leader only |
-| Raft snapshot for a new member | A checkpoint name, no data copy |
+| Raft snapshot for a new member | A checkpoint name; the member reads S3 |
 | Fault domain | A lost object affects all members |
 | Write access | Every voter can write the shared prefix |
 | Leader change | The writer clock must stay near the voter clocks |

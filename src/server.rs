@@ -78,9 +78,14 @@ pub struct ServerConfig {
     pub view_retention: crate::state::ViewRetention,
     /// Serve the `/debug` fault controls (partition, delays, log faults). Off by default.
     pub fault_controls: bool,
+    /// etcd's `--heartbeat-interval` and `--election-timeout`. 100 ms and 1 s by default.
+    pub raft_timing: crate::node::RaftTiming,
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
+    /// Tests: the shared writer compacts only the jobs that a test submits.
+    #[cfg(test)]
+    pub(crate) manual_compaction: bool,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -141,8 +146,11 @@ impl ServerConfig {
             overlay_max_bytes: DEFAULT_OVERLAY_MAX_BYTES,
             view_retention: crate::state::ViewRetention::Fenced,
             fault_controls: false,
+            raft_timing: crate::node::RaftTiming::default(),
             #[cfg(test)]
             now_ms: None,
+            #[cfg(test)]
+            manual_compaction: false,
         }
     }
 }
@@ -351,6 +359,7 @@ impl Server {
                 view_retention: config.view_retention,
                 restore,
                 transport,
+                raft_timing: config.raft_timing,
             },
             events.clone(),
         )
@@ -361,6 +370,7 @@ impl Server {
             if let Some(now_ms) = &config.now_ms {
                 node.set_clock(now_ms.clone());
             }
+            node.set_manual_compaction(config.manual_compaction);
             node
         };
         #[cfg(test)]
