@@ -390,13 +390,13 @@ The sender discards the old queue and reports any pending snapshot failure befor
 The `Flow` stream replaces this exchange between members of this version. A frame carries the
 messages that wait in the link queue, at most 256. Several messages stay within 1 MiB; a single
 larger message travels alone, up to the frame limit. The receiver steps a frame in one owner event.
-The sender holds at most 64 frames for the stream; the receiver admits at most 64 frames and 16 MiB
-before the owner takes them. Raft needs no receipt for each message, so the sender asks for one only
-on the first batch, about once a second as a probe, and before a snapshot. A refused message ends
-the stream, so the sender reports the peer unreachable as before. A `Flow` request names the
-sender's protocol version in its `x-peer-protocol` metadata. A peer of an older version has no
-`Flow` and answers Unimplemented; the sender then uses the exchange above for that stream, and tries
-`Flow` again on its next dial.
+The sender queues at most 64 frames for the stream and holds one more. The receiver admits at most
+64 frames before the owner takes them, and targets 16 MiB, which one frame can cross. Raft needs no
+receipt for each message, so the sender asks for one only on the first batch, about once a second as
+a probe, and before a snapshot. A refused message ends the stream, so the sender reports the peer
+unreachable as before. A `Flow` request names the sender's protocol version in its `x-peer-protocol`
+metadata. A peer of an older version has no `Flow` and answers Unimplemented; the sender then uses
+the exchange above for that stream, and tries `Flow` again on its next dial.
 
 Snapshots retain the separate durable HTTP endpoint.
 The sender waits for earlier stream receipts before sending a snapshot. On `Flow`, it waits for

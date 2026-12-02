@@ -537,6 +537,10 @@ async fn run_flow(
     // A batch that waits for room in the stream. The sender takes no message meanwhile, so the
     // queue of the link fills, as when the old stream's window is full.
     let mut held: Option<(Batch, Instant, usize)> = None;
+    // When the stream last took a batch from the sender. A probe waits behind the batches before
+    // it, so its Receipt timer counts from this progress too.
+    let mut taken_at = Instant::now();
+    let mut room = batches.capacity();
     // An older peer routes no `Flow`: its answer, Unimplemented, comes on the receipt stream.
     let mut unsupported = false;
     let result: Result<()> = async {
@@ -554,14 +558,15 @@ async fn run_flow(
                         snapshot = Some(message);
                         break;
                     }
-                    let payload = message.encode_to_vec();
-                    ensure!(payload.len() + 16 <= FRAME_LIMIT, "peer frame is too large");
+                    let size = message.encoded_len();
+                    ensure!(size + 16 <= FRAME_LIMIT, "peer frame is too large");
                     // Each message fits a frame alone, but two large ones together may not. The
                     // next batch takes a message that would pass the target.
-                    if count > 0 && bytes + payload.len() > BATCH_BYTES {
+                    if count > 0 && bytes + size > BATCH_BYTES {
                         carry = Some(message);
                         break;
                     }
+                    let payload = message.encode_to_vec();
                     bytes += payload.len();
                     batch.messages.push(payload);
                     count += 1;
@@ -597,14 +602,21 @@ async fn run_flow(
                     continue;
                 }
             }
-            // A Receipt that does not come, or a full stream that takes no batch, fails the
-            // stream after the progress timeout.
+            // The stream took a batch since the last turn.
+            if batches.capacity() > room {
+                taken_at = Instant::now();
+            }
+            room = batches.capacity();
+            // A Receipt that does not come while the stream takes nothing, or a full stream that
+            // takes no batch, fails the stream after the progress timeout.
             let since = match (confirm, &held) {
-                (Some((_, sent, _)), Some((_, at, _))) => Some(sent.min(*at)),
-                (Some((_, sent, _)), None) => Some(sent),
+                (Some((_, sent, _)), Some((_, at, _))) => Some(sent.max(taken_at).min(*at)),
+                (Some((_, sent, _)), None) => Some(sent.max(taken_at)),
                 (None, Some((_, at, _))) => Some(*at),
                 (None, None) => None,
             };
+            // Look at the stream's progress while batches wait in it for a Receipt.
+            let draining = confirm.is_some() && batches.capacity() < batches.max_capacity();
             let deadline = since.map_or_else(Instant::now, |at| at + PROGRESS_TIMEOUT);
             tokio::select! {
                 receipt = receipts.message() => {
@@ -642,6 +654,7 @@ async fn run_flow(
                     let Some(message) = message else { return Ok(()); };
                     carry = Some(message);
                 }
+                _ = tokio::time::sleep(Duration::from_millis(100)), if draining => {}
                 _ = tokio::time::sleep_until(deadline), if since.is_some() => {
                     anyhow::bail!("peer stream made no progress");
                 }
@@ -665,7 +678,8 @@ async fn run_flow(
                 peer,
                 messages,
                 snapshot.is_some(),
-                unconfirmed.max(1),
+                (unconfirmed + usize::from(carry.is_some()) + usize::from(snapshot.is_some()))
+                    .max(1),
                 traffic,
             )
             .await;
@@ -678,7 +692,8 @@ async fn run_flow(
                 peer,
                 messages,
                 snapshot.is_some(),
-                unconfirmed.max(1),
+                (unconfirmed + usize::from(carry.is_some()) + usize::from(snapshot.is_some()))
+                    .max(1),
                 traffic,
             )
             .await;

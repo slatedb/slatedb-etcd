@@ -1171,6 +1171,88 @@ async fn flow_fails_a_stream_that_stops_taking_batches() {
     let _ = server.await;
 }
 
+/// A peer that reads one frame every 100 ms and answers each requested Receipt at once.
+struct PacedPeer(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[tonic::async_trait]
+impl Transport for PacedPeer {
+    type ExchangeStream = ReceiverStream<Result<Receipt, Status>>;
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn exchange(
+        &self,
+        _: Request<tonic::Streaming<Frame>>,
+    ) -> Result<Response<Self::ExchangeStream>, Status> {
+        Err(Status::unimplemented("paced peer"))
+    }
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let mut incoming = request.into_inner();
+        let messages = self.0.clone();
+        let (responses, stream) = mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Ok(Some(batch)) = incoming.message().await {
+                messages.fetch_add(batch.messages.len(), std::sync::atomic::Ordering::SeqCst);
+                if batch.confirm {
+                    let _ = responses
+                        .send(Ok(Receipt {
+                            sequence: batch.sequence,
+                        }))
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+}
+
+/// A probe that waits behind batches on a slow but progressing link does not fail the stream.
+#[tokio::test]
+async fn flow_keeps_a_slow_link_that_makes_progress() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = axum::Router::new().route_service(
+        "/slatedb.peer.Transport/Flow",
+        TransportServer::new(PacedPeer(delivered.clone())),
+    );
+    let server = tokio::spawn(crate::tls::serve(listener, router, None));
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    let sender = flow_sender(address, queue, events);
+    messages.send(message(false)).await.unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    for _ in 0..40 {
+        messages.send(append(768 * 1024)).await.unwrap();
+    }
+    // The next probe is due and waits behind the appends.
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    messages.send(message(false)).await.unwrap();
+    let all = tokio::time::timeout(Duration::from_secs(15), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < 42 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        all.is_ok(),
+        "the slow link delivered {}",
+        delivered.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(
+        completed.try_recv().is_err(),
+        "the sender reported a failure"
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
 /// A message that does not fit a batch leaves in the next one, also when more messages follow
 /// and the first Receipt is late, and also on a quiet link after the first probe.
 #[tokio::test]
