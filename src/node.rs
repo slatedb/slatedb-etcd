@@ -1371,7 +1371,12 @@ impl Node {
     }
 
     fn send(&mut self, messages: Vec<Message>) {
+        let leads = self.raw.raft.state == StateRole::Leader;
         for mut message in messages {
+            let learners = self.raw.raft.prs().conf().learners();
+            if leads && read_round_heartbeat_to_learner(&message, |id| learners.contains(&id)) {
+                continue;
+            }
             // A view snapshot above its row names the receiver process that can install it, or
             // zero, which no process has. The transport sends it on its own route. See
             // `peer::post_snapshot`.
@@ -1604,4 +1609,16 @@ impl Node {
         });
         Ok(status)
     }
+}
+
+/// A heartbeat of a ReadIndex round (it carries the round's context) to a learner. raft-rs sends
+/// each round to every peer, but counts only voter acknowledgements toward its quorum
+/// (`ProgressTracker::has_quorum`), so such a heartbeat cannot help confirm a read. The leader
+/// drops it: with many learners these were most of a read round's messages. A learner still gets
+/// the periodic heartbeat without context on every tick, and entries and the commit index through
+/// `MsgAppend`, and its own forwarded reads are answered with `MsgReadIndexResp`.
+fn read_round_heartbeat_to_learner(message: &Message, is_learner: impl Fn(u64) -> bool) -> bool {
+    message.get_msg_type() == MessageType::MsgHeartbeat
+        && !message.context.is_empty()
+        && is_learner(message.to)
 }
