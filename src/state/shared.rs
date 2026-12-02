@@ -24,6 +24,8 @@ use crate::object::cluster_claim;
 
 mod adopt;
 mod restore;
+mod writer_db;
+pub(crate) use writer_db::WriterDb;
 #[cfg(test)]
 pub(crate) mod tests;
 pub use restore::Restore;
@@ -330,11 +332,12 @@ impl Source {
 
     /// Open the writer of a leader with `clock` as its SlateDB clock. See
     /// `node::shared::clock::Gate`.
-    pub async fn open_writer_on(
+    pub(crate) async fn open_writer_on(
         &self,
         clock: Arc<dyn slatedb_common::clock::SystemClock>,
-    ) -> Result<Db> {
-        self.build_writer(slatedb_settings(), Some(clock)).await
+    ) -> Result<WriterDb> {
+        let db = self.build_writer(slatedb_settings(), Some(clock)).await?;
+        Ok(WriterDb::new(db))
     }
 
     async fn build_writer(

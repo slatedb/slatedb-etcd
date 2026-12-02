@@ -82,7 +82,7 @@ async fn the_materializer_writes_whole_batches_with_their_sequences() {
     replay.push(4, batch(4, &[("b", "2"), ("c", "3"), ("d", "4")]));
     let progress = Arc::new(Progress::new(db.manifest().last_l0_seq()));
     let task = tokio::spawn(materialize(
-        db.clone(),
+        crate::state::shared::WriterDb::shared(db.clone()),
         replay.queue(),
         progress.clone(),
         clock::Gate::unchecked(),

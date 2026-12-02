@@ -720,7 +720,7 @@ without a publication, the next refusal is a clock fault.
 
 **Cost.** Nothing stops a leader with a fast clock from moving the stored time ahead. It stays
 ahead until real time passes it. Until then, SlateDB's age limits are short by that amount: the
-5-minute grace of old manifests and compaction records, the 15-minute lifetime of compactor
+5-minute grace of old manifests and compaction records, the 2-minute lifetime of compactor
 checkpoints that protect input SSTs, and the 10-minute lifetime of reader checkpoints. `view-`
 checkpoints have no lifetime, so follower reads keep their data. A manifest read retries when GC
 deletes the listed object. The test `node::shared::fault::clock_skew_tests` makes a member one

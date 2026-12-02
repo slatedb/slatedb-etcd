@@ -711,7 +711,7 @@ async fn at_most_one_hung_close_stays_and_a_shutdown_does_not_wait_for_it() {
     let mut writers = vec![];
     for n in 0..3 {
         let writer = hung_writer(&faults, &format!("hung-{n}")).await;
-        task.abandon(writer.clone());
+        task.abandon(crate::state::shared::WriterDb::shared(writer.clone()));
         writers.push(writer);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -724,7 +724,7 @@ async fn at_most_one_hung_close_stays_and_a_shutdown_does_not_wait_for_it() {
     let (ending, closing) = (task.clone(), late.clone());
     leader.writer().tasks().spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        ending.abandon(closing);
+        ending.abandon(crate::state::shared::WriterDb::shared(closing));
         (2, Ok(()))
     });
     // The test and the hung flush hold each writer. Only the newest close holds one more.

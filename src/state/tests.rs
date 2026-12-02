@@ -673,9 +673,10 @@ fn slatedb_settings_bound_compaction_buffers() {
         format!("{:?}", gc.compactions_options),
         format!("{:?}", default_gc.compactions_options)
     );
-    // Replaced SSTs stay for the writer's scans until the compactor checkpoint expires.
+    // Replaced SSTs stay for reads of the writer `Db` until the compactor checkpoint expires.
     let compactor = settings.compactor_options.as_ref().unwrap();
-    assert!(compactor.checkpoint_lifetime >= GC_MIN_AGE);
+    assert_eq!(compactor.checkpoint_lifetime, COMPACTOR_CHECKPOINT_LIFETIME);
+    assert!(compactor.checkpoint_lifetime > GC_MIN_AGE);
 }
 
 /// Return the stored `(index, term)` apply position, or `None` when the row is missing.

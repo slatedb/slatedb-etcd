@@ -184,6 +184,10 @@ const SUBCOMPACTIONS: usize = 2;
 const GC_INTERVAL: Duration = Duration::from_secs(60);
 /// The garbage collector keeps SSTs younger than this even when nothing references them.
 const GC_MIN_AGE: Duration = Duration::from_secs(60);
+/// How long each compaction keeps its input SSTs for reads of the writer `Db` that started before
+/// it. SlateDB's default is 15 minutes. Only restore reads the writer `Db`: two rows at its open.
+/// `shared::WriterDb` exposes no read to the leader, and members read `view-` checkpoints.
+pub(crate) const COMPACTOR_CHECKPOINT_LIFETIME: Duration = Duration::from_secs(120);
 
 /// The SST entries that a memtable flush caches: indexes, filters, and current-row data blocks.
 ///
@@ -227,10 +231,11 @@ pub(crate) fn slatedb_settings() -> Settings {
             worker.max_fetch_tasks = COMPACTION_FETCH_TASKS;
             worker.bytes_to_fetch = COMPACTION_FETCH_BYTES;
         }
+        compactor.checkpoint_lifetime = COMPACTOR_CHECKPOINT_LIFETIME;
     }
     // Delete replaced SSTs about a minute after their last reference ends, not up to 10 minutes
     // later. No read depends on the minimum age: a member reads a `view-` checkpoint, and each
-    // compaction keeps its inputs in a compactor checkpoint for the writer's own scans. The age
+    // compaction keeps its inputs in a compactor checkpoint for reads of the writer `Db`. The age
     // applies to the SST ID time, so it only guards SSTs that no manifest references yet, as
     // the newest-L0 and compaction-job guards of SlateDB GC also do.
     if let Some(gc) = settings.garbage_collector_options.as_mut() {

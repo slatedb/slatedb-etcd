@@ -68,10 +68,11 @@ Physical Compact also waits for the deletion batch to flush.
 Defragment rewrites active SSTs and waits for manifest publication.
 Neither operation guarantees immediate disk shrinkage. Checkpoints can retain old objects.
 SlateDB's garbage collector removes objects after their retention rules permit it.
-A SlateDB compaction keeps the SSTs that it replaces for 15 minutes, for reads that started
-before it. Garbage collection runs every minute, so these SSTs leave the store 15-16 minutes
-after the compaction when nothing else references them. GC also keeps SSTs younger than one
-minute. Reads do not depend on that age: each read keeps its SSTs through a checkpoint.
+A SlateDB compaction keeps the SSTs that it replaces for 2 minutes, for reads of the writer `Db`
+that started before it. Only a restore reads the writer `Db`, two rows at its open. Garbage
+collection runs every minute, so these SSTs leave the store 2-3 minutes after the compaction when
+nothing else references them. GC also keeps SSTs younger than one minute. Member reads do not
+depend on these ages: each read keeps its SSTs through a `view-` checkpoint.
 A `view-` checkpoint keeps them until retention or a manual cleanup deletes it.
 GC also keeps SSTs newer than the newest L0 SST. After a bulk load on an idle cluster, some
 replaced SSTs can stay until a later flush. A bulk load can hold 2-3 times the live data in the
