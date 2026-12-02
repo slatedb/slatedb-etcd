@@ -122,7 +122,7 @@ impl Gauges {
             )?,
             overlay_warning: gauge(
                 "slatedb_etcd_shared_overlay_warning",
-                "1 while the overlay is at or above its warning threshold.",
+                "1 from a tick at the overlay warning threshold until a tick below 95 % of it.",
             )?,
             paused: gauge(
                 "slatedb_etcd_shared_apply_paused",
@@ -494,7 +494,7 @@ impl Writer {
         if let Some(gauges) = &self.gauges {
             gauges
                 .overlay_warning_bytes
-                .set(threshold.unwrap_or(0) as i64);
+                .set(threshold.unwrap_or(0).min(i64::MAX as u64) as i64);
             gauges.overlay_warning.set(warned.into());
         }
     }

@@ -1209,7 +1209,8 @@ impl Node {
                     base,
                     applied = self.state.applied,
                     "The overlay reached its warning threshold: checkpoints are slow. Check \
-                     the object store and the leader's writer before writes are rejected"
+                     the object store and the leader's writer; the leader rejects writes above \
+                     --overlay-max-bytes"
                 );
             }
             Some(threshold)

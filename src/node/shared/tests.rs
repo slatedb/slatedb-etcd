@@ -1593,11 +1593,13 @@ async fn the_overlay_warning_follows_the_threshold() {
         (500, true),
         // Hysteresis: the warning stays down to 95 % of the threshold.
         (480, true),
+        (475, true),
         (474, false),
         (900, true),
     ] {
         node.state.view = (1, 1, bytes);
-        node.check_overlay_warning();
+        // The member tick samples the overlay.
+        node.tick_shared().unwrap();
         assert_eq!(node.overlay_warned, warned, "{bytes} bytes");
         assert_eq!(
             gauges(&node),
@@ -1606,7 +1608,22 @@ async fn the_overlay_warning_follows_the_threshold() {
         );
     }
     node.options.overlay_warning_fraction = 0.0;
-    node.check_overlay_warning();
+    node.tick_shared().unwrap();
     assert!(!node.overlay_warned);
     assert_eq!(gauges(&node), (0.0, 0.0));
+
+    // A direct Node open checks the range as the server does.
+    let other = tempfile::tempdir().unwrap();
+    let mut config = super::super::tests::options(other.path());
+    config.object_store = crate::object::Config::Test(Arc::new(InMemory::new()), "root".into());
+    config.overlay_warning_fraction = 1.5;
+    let (events, _) = mpsc::channel(256);
+    let error = Node::open_with_transport(config, events, Some(BTreeMap::new()))
+        .await
+        .err()
+        .expect("a fraction above 1 opened");
+    assert!(
+        error.to_string().contains("overlay warning fraction"),
+        "{error:#}"
+    );
 }

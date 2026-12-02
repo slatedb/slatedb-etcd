@@ -366,6 +366,10 @@ impl Node {
             options.overlay_max_bytes > 0,
             "the overlay limit must be positive"
         );
+        ensure!(
+            (0.0..=1.0).contains(&options.overlay_warning_fraction),
+            "the overlay warning fraction must be from 0 to 1"
+        );
         std::fs::create_dir_all(&options.dir)?;
         // Open Raft first. Its exclusive file lock also protects this node's SlateDB directory.
         let mut storage = RaftStorage::open_with_file_bytes(
