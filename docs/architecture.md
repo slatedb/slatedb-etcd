@@ -377,7 +377,7 @@ Each direction checks message order with a connection-local sequence number.
 The receiver checks the cluster identity before accepting messages.
 TLS and separate listener rules also apply to this private route.
 
-Each sender and receiver admits at most 64 unacknowledged messages.
+On the `Exchange` stream, each sender and receiver admits at most 64 unacknowledged messages.
 Each direction targets 16 MiB of encoded payload. Admission can cross that target by one frame.
 Each encoded frame must fit 8 MiB plus 1 KiB.
 These limits cover stream payloads, not all transport buffers or the existing Raft message queue.
@@ -388,13 +388,15 @@ A two-second progress timeout closes stalled streams. Raft retries after connect
 The sender discards the old queue and reports any pending snapshot failure before reconnecting.
 
 The `Flow` stream replaces this exchange between members of this version. A frame carries the
-messages that wait in the link queue, up to 1 MiB or 256 messages, and the receiver steps them in
-one owner event. Raft needs no receipt for each message, so the sender asks for one only on the
-first batch, about once a second as a probe, and before a snapshot. A refused message ends the
-stream, so the sender reports the peer unreachable as before. A `Flow` request names the sender's
-protocol version in its `x-peer-protocol` metadata. A peer of an older version has no `Flow` and
-answers Unimplemented; the sender then uses the exchange above for that stream, and tries `Flow`
-again on its next dial.
+messages that wait in the link queue, at most 256. Several messages stay within 1 MiB; a single
+larger message travels alone, up to the frame limit. The receiver steps a frame in one owner event.
+The sender holds at most 64 frames for the stream; the receiver admits at most 64 frames and 16 MiB
+before the owner takes them. Raft needs no receipt for each message, so the sender asks for one only
+on the first batch, about once a second as a probe, and before a snapshot. A refused message ends
+the stream, so the sender reports the peer unreachable as before. A `Flow` request names the
+sender's protocol version in its `x-peer-protocol` metadata. A peer of an older version has no
+`Flow` and answers Unimplemented; the sender then uses the exchange above for that stream, and tries
+`Flow` again on its next dial.
 
 Snapshots retain the separate durable HTTP endpoint.
 The sender waits for earlier stream receipts before sending a snapshot. On `Flow`, it waits for

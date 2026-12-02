@@ -536,7 +536,7 @@ async fn run_flow(
     let mut unconfirmed = 0_usize;
     // A batch that waits for room in the stream. The sender takes no message meanwhile, so the
     // queue of the link fills, as when the old stream's window is full.
-    let mut held: Option<(Batch, Instant)> = None;
+    let mut held: Option<(Batch, Instant, usize)> = None;
     // An older peer routes no `Flow`: its answer, Unimplemented, comes on the receipt stream.
     let mut unsupported = false;
     let result: Result<()> = async {
@@ -583,20 +583,26 @@ async fn run_flow(
                         confirm = Some((sequence, now, unconfirmed));
                         last_probe = now;
                     }
-                    traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                     match batches.try_send(batch) {
-                        Ok(()) => (),
-                        Err(mpsc::error::TrySendError::Full(batch)) => held = Some((batch, now)),
+                        Ok(()) => traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed),
+                        Err(mpsc::error::TrySendError::Full(batch)) => {
+                            held = Some((batch, now, bytes));
+                            0
+                        }
                         Err(mpsc::error::TrySendError::Closed(_)) => anyhow::bail!("peer stream closed"),
-                    }
+                    };
+                }
+                // A message that did not fit this batch goes in the next one at once.
+                if carry.is_some() && held.is_none() {
+                    continue;
                 }
             }
             // A Receipt that does not come, or a full stream that takes no batch, fails the
             // stream after the progress timeout.
             let since = match (confirm, &held) {
-                (Some((_, sent, _)), Some((_, at))) => Some(sent.min(*at)),
+                (Some((_, sent, _)), Some((_, at, _))) => Some(sent.min(*at)),
                 (Some((_, sent, _)), None) => Some(sent),
-                (None, Some((_, at))) => Some(*at),
+                (None, Some((_, at, _))) => Some(*at),
                 (None, None) => None,
             };
             let deadline = since.map_or_else(Instant::now, |at| at + PROGRESS_TIMEOUT);
@@ -627,9 +633,12 @@ async fn run_flow(
                     }
                 }
                 permit = batches.reserve(), if held.is_some() => {
-                    permit.context("peer stream closed")?.send(held.take().unwrap().0);
+                    let (batch, _, bytes) = held.take().unwrap();
+                    permit.context("peer stream closed")?.send(batch);
+                    traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                 }
-                message = messages.recv(), if held.is_none() && snapshot.is_none() => {
+                // A carried message waits for room in the stream; take no other one meanwhile.
+                message = messages.recv(), if held.is_none() && carry.is_none() && snapshot.is_none() => {
                     let Some(message) = message else { return Ok(()); };
                     carry = Some(message);
                 }

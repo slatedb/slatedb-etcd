@@ -1090,37 +1090,130 @@ async fn flow_keeps_large_messages_in_separate_batches() {
     let _ = server.await;
 }
 
-/// A peer that stops reading right after a confirmed batch fills the stream. The held batch
-/// fails the stream after the progress timeout, although no Receipt is due.
+/// A peer that confirms the first batch and then stops reading, without closing the stream.
+struct StalledPeer;
+
+#[tonic::async_trait]
+impl Transport for StalledPeer {
+    type ExchangeStream = ReceiverStream<Result<Receipt, Status>>;
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn exchange(
+        &self,
+        _: Request<tonic::Streaming<Frame>>,
+    ) -> Result<Response<Self::ExchangeStream>, Status> {
+        Err(Status::unimplemented("stalled peer"))
+    }
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let mut incoming = request.into_inner();
+        let (responses, stream) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if let Ok(Some(batch)) = incoming.message().await {
+                let _ = responses
+                    .send(Ok(Receipt {
+                        sequence: batch.sequence,
+                    }))
+                    .await;
+            }
+            // Keep the stream open and read nothing more.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(incoming);
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+}
+
+/// A full stream that takes no batch fails after the progress timeout, although no Receipt is
+/// due, well before any receiver deadline.
 #[tokio::test]
 async fn flow_fails_a_stream_that_stops_taking_batches() {
-    let (address, mut received, server) = server().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let router = axum::Router::new().route_service(
+        "/slatedb.peer.Transport/Flow",
+        TransportServer::new(StalledPeer),
+    );
+    let server = tokio::spawn(crate::tls::serve(listener, router, None));
     let (messages, queue) = mpsc::channel(256);
     let (events, mut completed) = mpsc::channel(16);
     let sender = flow_sender(address, queue, events);
     messages.send(message(false)).await.unwrap();
-    let (_, reply) = batch(&mut received).await;
-    reply.send(Ok(())).unwrap();
     assert_eq!(network_result(&mut completed).await, (false, true));
-    // The node answers no further batch, so the receiver stops reading at its byte target.
-    let mut unanswered = Vec::new();
-    let mut sent = 0;
+    // Fill the stream before the next probe is due.
+    let started = Instant::now();
     let failure = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             tokio::select! {
                 result = completed.recv() => return result,
-                event = received.recv() => unanswered.push(event),
-                _ = messages.send(append(128 * 1024)) => sent += 1,
+                _ = messages.send(append(128 * 1024)) => (),
             }
         }
     })
     .await
     .expect("the sender kept a stalled stream");
-    assert!(sent > 0 && !unanswered.is_empty());
     assert!(matches!(
         failure,
         Some(Event::NetworkResult { success: false, .. })
     ));
+    // The capacity timeout, not a peer deadline, ended the stream.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// A message that does not fit a batch leaves in the next one, also when more messages follow
+/// and the first Receipt is late, and also on a quiet link after the first probe.
+#[tokio::test]
+async fn flow_sends_a_message_that_starts_the_next_batch() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    messages.send(append(768 * 1024)).await.unwrap();
+    messages
+        .send(append(7 * 1024 * 1024 + 512 * 1024))
+        .await
+        .unwrap();
+    messages.send(message(false)).await.unwrap();
+    let sender = flow_sender(address, queue, events);
+    let mut sizes = Vec::new();
+    let mut replies = Vec::new();
+    while sizes.len() < 3 {
+        let (batch, reply) = batch(&mut received).await;
+        sizes.extend(
+            batch
+                .iter()
+                .map(|m| m.entries.first().map_or(0, |e| e.data.len())),
+        );
+        replies.push(reply);
+    }
+    assert_eq!(sizes, [768 * 1024, 7 * 1024 * 1024 + 512 * 1024, 0]);
+    for reply in replies {
+        reply.send(Ok(())).unwrap();
+    }
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    // After the first probe, a split with no traffic behind it.
+    messages.send(append(768 * 1024)).await.unwrap();
+    messages
+        .send(append(7 * 1024 * 1024 + 512 * 1024))
+        .await
+        .unwrap();
+    let mut sizes = Vec::new();
+    while sizes.len() < 2 {
+        let (batch, reply) = batch(&mut received).await;
+        sizes.extend(batch.iter().map(|m| m.entries[0].data.len()));
+        reply.send(Ok(())).unwrap();
+    }
+    assert_eq!(sizes, [768 * 1024, 7 * 1024 * 1024 + 512 * 1024]);
     drop(messages);
     let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
     server.abort();
