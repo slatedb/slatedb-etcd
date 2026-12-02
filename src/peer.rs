@@ -278,7 +278,8 @@ type LinkParts = (
 
 /// Send Raft messages to one peer, on `Flow` when `flow` is set and the peer has it, else on
 /// `Exchange`.
-async fn send_to(link: LinkParts, mut flow: bool) {
+async fn send_to(link: LinkParts, use_flow: bool) {
+    let mut flow = use_flow;
     let (peer, mut address, identity, mut messages, events, transport, traffic) = link;
     let current = address.borrow_and_update().clone();
     let Ok(mut channel) = transport.channel(&current) else {
@@ -421,6 +422,8 @@ async fn send_to(link: LinkParts, mut flow: bool) {
                 }
             }
         }.await;
+        // The peer may have upgraded meanwhile: the next dial tries `Flow` again.
+        flow = use_flow;
         if closed {
             return;
         }
@@ -445,7 +448,7 @@ pub(crate) const PROTOCOL: &str = "x-peer-protocol";
 const PROTOCOL_VERSION: &str = "binary=1,min=0";
 /// A batch takes queued messages up to this size, and always at least one message.
 const BATCH_BYTES: usize = 1024 * 1024;
-const BATCH_MESSAGES: usize = 256;
+pub(super) const BATCH_MESSAGES: usize = 256;
 /// The sender asks for a Receipt at least this often, as a probe of the peer and its RTT.
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -524,15 +527,16 @@ async fn run_flow(
     let mut carry = Some(first);
     let mut snapshot: Option<Message> = None;
     let mut sequence = 0_u64;
-    // The sequence of the batch that asks for a Receipt, and when it left.
-    let mut confirm: Option<(u64, Instant)> = None;
+    // The sequence of the batch that asks for a Receipt, when it left, and the unconfirmed
+    // messages up to it.
+    let mut confirm: Option<(u64, Instant, usize)> = None;
     let mut last_probe = Instant::now() - PROBE_INTERVAL;
     let mut healthy = false;
     // Messages sent since the last Receipt. A failure counts them as lost.
     let mut unconfirmed = 0_usize;
     // A batch that waits for room in the stream. The sender takes no message meanwhile, so the
     // queue of the link fills, as when the old stream's window is full.
-    let mut held: Option<Batch> = None;
+    let mut held: Option<(Batch, Instant)> = None;
     // An older peer routes no `Flow`: its answer, Unimplemented, comes on the receipt stream.
     let mut unsupported = false;
     let result: Result<()> = async {
@@ -552,6 +556,12 @@ async fn run_flow(
                     }
                     let payload = message.encode_to_vec();
                     ensure!(payload.len() + 16 <= FRAME_LIMIT, "peer frame is too large");
+                    // Each message fits a frame alone, but two large ones together may not. The
+                    // next batch takes a message that would pass the target.
+                    if count > 0 && bytes + payload.len() > BATCH_BYTES {
+                        carry = Some(message);
+                        break;
+                    }
                     bytes += payload.len();
                     batch.messages.push(payload);
                     count += 1;
@@ -568,20 +578,28 @@ async fn run_flow(
                     sequence = sequence.checked_add(1).context("peer sequence exhausted")?;
                     batch.sequence = sequence;
                     batch.confirm = probe;
+                    unconfirmed += count;
                     if probe {
-                        confirm = Some((sequence, now));
+                        confirm = Some((sequence, now, unconfirmed));
                         last_probe = now;
                     }
-                    unconfirmed += count;
                     traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                     match batches.try_send(batch) {
                         Ok(()) => (),
-                        Err(mpsc::error::TrySendError::Full(batch)) => held = Some(batch),
+                        Err(mpsc::error::TrySendError::Full(batch)) => held = Some((batch, now)),
                         Err(mpsc::error::TrySendError::Closed(_)) => anyhow::bail!("peer stream closed"),
                     }
                 }
             }
-            let deadline = confirm.map_or_else(|| Instant::now() + PROGRESS_TIMEOUT, |(_, at)| at + PROGRESS_TIMEOUT);
+            // A Receipt that does not come, or a full stream that takes no batch, fails the
+            // stream after the progress timeout.
+            let since = match (confirm, &held) {
+                (Some((_, sent, _)), Some((_, at))) => Some(sent.min(*at)),
+                (Some((_, sent, _)), None) => Some(sent),
+                (None, Some((_, at))) => Some(*at),
+                (None, None) => None,
+            };
+            let deadline = since.map_or_else(Instant::now, |at| at + PROGRESS_TIMEOUT);
             tokio::select! {
                 receipt = receipts.message() => {
                     let receipt = match receipt {
@@ -591,10 +609,11 @@ async fn run_flow(
                         }
                         receipt => receipt?.context("peer stream closed")?,
                     };
-                    let (expected, sent_at) = confirm.take().context("unexpected peer receipt")?;
+                    let (expected, sent_at, covered) = confirm.take().context("unexpected peer receipt")?;
                     ensure!(receipt.sequence == expected, "peer receipt is out of order");
                     traffic.observe_rtt(peer, Instant::now() - sent_at);
-                    unconfirmed = 0;
+                    // Batches after the probe stay unconfirmed.
+                    unconfirmed -= covered;
                     if !healthy {
                         report(events, peer, false, true).await;
                         healthy = true;
@@ -608,13 +627,13 @@ async fn run_flow(
                     }
                 }
                 permit = batches.reserve(), if held.is_some() => {
-                    permit.context("peer stream closed")?.send(held.take().unwrap());
+                    permit.context("peer stream closed")?.send(held.take().unwrap().0);
                 }
                 message = messages.recv(), if held.is_none() && snapshot.is_none() => {
                     let Some(message) = message else { return Ok(()); };
                     carry = Some(message);
                 }
-                _ = tokio::time::sleep_until(deadline), if confirm.is_some() => {
+                _ = tokio::time::sleep_until(deadline), if since.is_some() => {
                     anyhow::bail!("peer stream made no progress");
                 }
             }

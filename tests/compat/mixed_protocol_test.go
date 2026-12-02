@@ -50,10 +50,31 @@ func TestMixedPeerProtocols(t *testing.T) {
 		}
 	}
 	check(0)
-	// Stop the leader: a new leader of either build must reach the others.
+	// Stop the leader. A survivor of the other build, or of this one, leads and commits a write;
+	// the old leader takes it after its restart.
 	leader := c.leader()
 	c.stop(leader)
+	survivor := 0
+	require.Eventually(t, func() bool {
+		for id := range c.processes {
+			if s, err := c.http(id, "/status", nil); err == nil && s["role"] == "Leader" {
+				survivor = id
+				return true
+			}
+		}
+		return false
+	}, 20*time.Second, 50*time.Millisecond, "no survivor became leader")
+	require.NotEqual(t, leader, survivor)
+	_, err := client(t, []string{c.addresses[survivor-1]}).Put(ctx, "mixed-failover", "v")
+	require.NoError(t, err)
 	c.start(leader)
+	restarted := client(t, []string{c.addresses[leader-1]})
+	require.Eventually(t, func() bool {
+		attempt, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		got, err := restarted.Get(attempt, "mixed-failover", clientv3.WithSerializable())
+		return err == nil && len(got.Kvs) == 1
+	}, 30*time.Second, 100*time.Millisecond, "the restarted leader did not apply the write")
 	c.waitReady()
 	check(1)
 }

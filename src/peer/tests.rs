@@ -1044,6 +1044,117 @@ async fn flow_receiver_checks_sequences_and_empty_batches() {
     let _ = server.await;
 }
 
+fn append(bytes: usize) -> Message {
+    Message {
+        from: 1,
+        to: 2,
+        msg_type: MessageType::MsgAppend as i32,
+        entries: vec![raft::eraftpb::Entry {
+            data: vec![b'x'; bytes],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Two messages that each fit a frame, but not together, leave in two batches of one stream.
+#[tokio::test]
+async fn flow_keeps_large_messages_in_separate_batches() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    messages.send(append(768 * 1024)).await.unwrap();
+    messages
+        .send(append(7 * 1024 * 1024 + 512 * 1024))
+        .await
+        .unwrap();
+    let sender = flow_sender(address, queue, events);
+    let (first, reply) = batch(&mut received).await;
+    assert_eq!(first.len(), 1);
+    reply.send(Ok(())).unwrap();
+    let (second, reply) = batch(&mut received).await;
+    assert_eq!(second.len(), 1);
+    assert!(second[0].entries[0].data.len() > 7 * 1024 * 1024);
+    reply.send(Ok(())).unwrap();
+    // One success report and no failure: both went on the first stream.
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), completed.recv())
+            .await
+            .is_err(),
+        "the stream failed"
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// A peer that stops reading right after a confirmed batch fills the stream. The held batch
+/// fails the stream after the progress timeout, although no Receipt is due.
+#[tokio::test]
+async fn flow_fails_a_stream_that_stops_taking_batches() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    let sender = flow_sender(address, queue, events);
+    messages.send(message(false)).await.unwrap();
+    let (_, reply) = batch(&mut received).await;
+    reply.send(Ok(())).unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    // The node answers no further batch, so the receiver stops reading at its byte target.
+    let mut unanswered = Vec::new();
+    let mut sent = 0;
+    let failure = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                result = completed.recv() => return result,
+                event = received.recv() => unanswered.push(event),
+                _ = messages.send(append(128 * 1024)) => sent += 1,
+            }
+        }
+    })
+    .await
+    .expect("the sender kept a stalled stream");
+    assert!(sent > 0 && !unanswered.is_empty());
+    assert!(matches!(
+        failure,
+        Some(Event::NetworkResult { success: false, .. })
+    ));
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// The receiver refuses a batch above the sender's message limit before it decodes any message.
+#[tokio::test]
+async fn flow_receiver_refuses_too_many_messages() {
+    let (address, mut received, server) = server().await;
+    let channel = crate::tls::Transport::default().channel(&address).unwrap();
+    let mut client = TransportClient::new(channel);
+    let mut request = Request::new(tokio_stream::iter([Batch {
+        sequence: 1,
+        messages: vec![message(false).encode_to_vec(); BATCH_MESSAGES + 1],
+        confirm: false,
+    }]));
+    request
+        .metadata_mut()
+        .insert("x-cluster-id", "stream-test".parse().unwrap());
+    let error = client
+        .flow(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(received.try_recv().is_err());
+    server.abort();
+    let _ = server.await;
+}
+
 /// A member of an older binary routes only `Exchange`. A `Flow` call to it must fail with
 /// Unimplemented, so that a newer sender falls back to `Exchange` on that link.
 #[tokio::test]

@@ -117,6 +117,9 @@ pub(super) async fn run_batches(
                     return Err(Status::invalid_argument("peer sequence is out of order"));
                 }
                 sequence = batch.sequence;
+                if batch.messages.len() > BATCH_MESSAGES {
+                    return Err(Status::invalid_argument("peer batch has too many messages"));
+                }
                 let mut size = 0;
                 let mut messages = Vec::with_capacity(batch.messages.len());
                 for payload in batch.messages {
