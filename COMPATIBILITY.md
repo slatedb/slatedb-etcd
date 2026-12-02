@@ -110,7 +110,8 @@ Save a backup with `etcdctl snapshot save` or the
 A Watch create waits for an apply barrier, and a create that comes while a progress reply or an
 earlier barrier waits waits behind it. A Cancel of a create that still waits returns only
 Canceled, also for the first create of a stream, where etcd returns Created and then Canceled.
-This matters only to clients that pick their own watch IDs. See [Shared state](docs/shared-state.md).
+This matters only to clients that pick their own watch IDs.
+See [Shared state](docs/shared-state.md).
 Downgrade returns Unimplemented after administrator authorization.
 Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd
 does not do. `--auto-tls` and `--peer-auto-tls` are supported.

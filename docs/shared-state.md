@@ -897,9 +897,9 @@ before it. The stream keeps reading requests during the barrier: creates and pro
 that come meanwhile queue behind it, and the creates at the front of the queue share the next
 barrier. A Cancel of the last create of a barrier ends that barrier. After the client closes its
 side, the stream answers the requests that it read and keeps serving its watches, feed events
-and storage catch-up alike, as etcd does, until the client stops reading. At most 16,384 creates, or 4 MiB of create requests, wait in a
-barrier or in the queue. One more ends the stream with `Unavailable`, and the client resumes its
-watches on a new stream.
+and storage catch-up alike, as etcd does, until the client stops reading. At most 16,384
+creates, or 4 MiB of create requests, wait in a barrier or in the queue. One more ends the
+stream with `Unavailable`, and the client resumes its watches on a new stream.
 
 ### Writer faults
 
