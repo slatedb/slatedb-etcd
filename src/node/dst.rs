@@ -268,6 +268,7 @@ impl Simulation {
                     3 => self.overlay_max_bytes / 4,
                     _ => self.overlay_max_bytes,
                 },
+                overlay_warning_fraction: 0.5,
                 view_retention: Default::default(),
                 restore: None,
                 object_store: crate::object::Config::Test(store, "root".into()),

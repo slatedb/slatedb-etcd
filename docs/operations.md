@@ -81,6 +81,12 @@ NOSPACE. See [automatic compaction](configuration.md#automatic-compaction).
 Alert on `slatedb_etcd_quota_warning`. Then check which `slatedb_etcd_logical_size_bytes`
 kind grows. Compaction frees `history` and `watch_journal` bytes, not `current` bytes.
 
+Alert on `slatedb_etcd_shared_overlay_warning`. The overlay holds the writes that no checkpoint
+covers yet, so it grows while the object store is slow or failing. The leader rejects writes once
+the overlay passes `--overlay-max-bytes`; the warning comes at `--overlay-warning-fraction` of it,
+0.5 by default. Then check object store access, the leader's writer faults
+(`slatedb_etcd_shared_writer_consecutive_failures`), and its log.
+
 Inspect alarms before retrying failed writes. A NOSPACE alarm rejects writes and lease grants.
 Deletion and compaction remain available for cleanup. Disarm the alarm after resolving the cause.
 The quota counts logical stored bytes; it does not reserve disk capacity.

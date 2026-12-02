@@ -84,6 +84,8 @@ pub(in crate::node) struct Writer {
 pub(in crate::node) struct Gauges {
     base: prometheus::IntGauge,
     overlay: prometheus::IntGauge,
+    overlay_warning_bytes: prometheus::IntGauge,
+    overlay_warning: prometheus::IntGauge,
     paused: prometheus::IntGauge,
     leading: prometheus::IntGauge,
     reopens: prometheus::IntGauge,
@@ -113,6 +115,14 @@ impl Gauges {
             overlay: gauge(
                 "slatedb_etcd_shared_overlay_bytes",
                 "Bytes of applied batches in the overlay above the base.",
+            )?,
+            overlay_warning_bytes: gauge(
+                "slatedb_etcd_shared_overlay_warning_bytes",
+                "Overlay bytes that raise the early warning; zero when it is disabled.",
+            )?,
+            overlay_warning: gauge(
+                "slatedb_etcd_shared_overlay_warning",
+                "1 while the overlay is at or above its warning threshold.",
             )?,
             paused: gauge(
                 "slatedb_etcd_shared_apply_paused",
@@ -476,6 +486,16 @@ impl Writer {
         if let Some(index) = publish {
             self.remote_checkpoint = self.remote_checkpoint.max(index);
             self.demand = self.demand.max(index);
+        }
+    }
+
+    /// Set the overlay warning gauges: the threshold, zero when disabled, and the warning.
+    pub(super) fn set_overlay_warning(&self, threshold: Option<u64>, warned: bool) {
+        if let Some(gauges) = &self.gauges {
+            gauges
+                .overlay_warning_bytes
+                .set(threshold.unwrap_or(0) as i64);
+            gauges.overlay_warning.set(warned.into());
         }
     }
 

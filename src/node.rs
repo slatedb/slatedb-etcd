@@ -202,6 +202,9 @@ pub struct NodeOptions {
     /// Shared mode: the leader rejects client proposals above this overlay size. Apply waits
     /// above twice this size.
     pub overlay_max_bytes: u64,
+    /// Shared mode: the share of `overlay_max_bytes` that raises the early warning. Zero
+    /// disables it.
+    pub overlay_warning_fraction: f64,
     /// Shared mode: whether the leader deletes old view checkpoints.
     pub view_retention: crate::state::ViewRetention,
     /// Shared mode: the rows of a native snapshot that seed a new cluster.
@@ -314,6 +317,8 @@ pub struct Node {
     auto_compaction: Option<auto_compaction::AutoCompaction>,
     /// Quota usage has reached the warning threshold and the warning is logged.
     quota_warned: bool,
+    /// The overlay reached its warning threshold, and has not fallen below it since.
+    overlay_warned: bool,
     /// Simulation: the leader does not propose compaction steps, as if their reads were slow.
     #[cfg(test)]
     hold_compact_steps: bool,
@@ -543,6 +548,7 @@ impl Node {
         let mut node = Self {
             auto_compaction,
             quota_warned: false,
+            overlay_warned: false,
             #[cfg(test)]
             hold_compact_steps: false,
             metrics,

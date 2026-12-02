@@ -1105,6 +1105,7 @@ impl Node {
     /// Run the periodic shared-mode work: `ViewAck` reports, the paused checkpoint poll, and the
     /// leader's demand for a base.
     pub(super) fn tick_shared(&mut self) -> Result<()> {
+        self.check_overlay_warning();
         self.certify_base()?;
         self.tick_clock();
         self.tick_writer_health();
@@ -1190,6 +1191,47 @@ impl Node {
 
     /// Return true when the overlay is over the soft limit. The leader then rejects client
     /// proposals. `ViewCheckpoint` entries are exempt.
+    /// Log once when the overlay reaches its warning threshold, and once when it falls back.
+    /// The overlay grows while checkpoints are slow, as with a slow or failing object store,
+    /// so the warning comes before the leader rejects writes at `overlay_max_bytes`.
+    pub(super) fn check_overlay_warning(&mut self) {
+        let limit = self.options.overlay_max_bytes;
+        let threshold = super::warning_bytes(limit, self.options.overlay_warning_fraction);
+        let (base, _, bytes) = self.state.view;
+        match threshold {
+            Some(threshold) if !self.overlay_warned && bytes >= threshold => {
+                self.overlay_warned = true;
+                tracing::warn!(
+                    node = self.options.id,
+                    bytes,
+                    threshold,
+                    limit,
+                    base,
+                    applied = self.state.applied,
+                    "The overlay reached its warning threshold: checkpoints are slow. Check \
+                     the object store and the leader's writer before writes are rejected"
+                );
+            }
+            Some(threshold)
+                if self.overlay_warned
+                    && (bytes as f64)
+                        < threshold as f64 * super::auto_compaction::WARNING_CLEAR =>
+            {
+                self.overlay_warned = false;
+                tracing::info!(
+                    node = self.options.id,
+                    bytes,
+                    threshold,
+                    "The overlay fell below its warning threshold"
+                );
+            }
+            None => self.overlay_warned = false,
+            _ => {}
+        }
+        self.writer
+            .set_overlay_warning(threshold, self.overlay_warned);
+    }
+
     pub(super) fn overlay_full(&self) -> bool {
         let (_, _, bytes) = self.state.view;
         bytes > self.options.overlay_max_bytes

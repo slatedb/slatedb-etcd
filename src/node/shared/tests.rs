@@ -1556,3 +1556,57 @@ async fn a_dropped_base_is_reported_until_the_pause_ends() {
     assert!(!node.apply_paused());
     assert_eq!(report(&node), Value::Null);
 }
+
+/// The overlay warning gauges follow the overlay size against `--overlay-warning-fraction` of
+/// the limit, and the warning clears only below 95 % of the threshold. Zero disables it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_overlay_warning_follows_the_threshold() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = super::super::tests::options(dir.path());
+    config.object_store = crate::object::Config::Test(store, "root".into());
+    config.overlay_max_bytes = 1000;
+    config.overlay_warning_fraction = 0.5;
+    let (events, _) = mpsc::channel(256);
+    let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
+        .await
+        .unwrap();
+    let gauges = |node: &Node| {
+        let value = |name: &str| {
+            node.worker
+                .state()
+                .metrics
+                .registry
+                .gather()
+                .iter()
+                .find(|family| family.name() == name)
+                .map(|family| family.get_metric()[0].get_gauge().get_value())
+                .unwrap()
+        };
+        (
+            value("slatedb_etcd_shared_overlay_warning_bytes"),
+            value("slatedb_etcd_shared_overlay_warning"),
+        )
+    };
+    for (bytes, warned) in [
+        (499, false),
+        (500, true),
+        // Hysteresis: the warning stays down to 95 % of the threshold.
+        (480, true),
+        (474, false),
+        (900, true),
+    ] {
+        node.state.view = (1, 1, bytes);
+        node.check_overlay_warning();
+        assert_eq!(node.overlay_warned, warned, "{bytes} bytes");
+        assert_eq!(
+            gauges(&node),
+            (500.0, f64::from(u8::from(warned))),
+            "{bytes}"
+        );
+    }
+    node.options.overlay_warning_fraction = 0.0;
+    node.check_overlay_warning();
+    assert!(!node.overlay_warned);
+    assert_eq!(gauges(&node), (0.0, 0.0));
+}

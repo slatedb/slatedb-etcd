@@ -9,6 +9,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         view_max_age: std::time::Duration::from_secs(10),
         view_pin_max: std::time::Duration::from_secs(300),
         overlay_max_bytes: 1 << 30,
+        overlay_warning_fraction: 0.0,
         view_retention: Default::default(),
         restore: None,
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
