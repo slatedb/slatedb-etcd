@@ -106,3 +106,30 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 	require.Equal(t, last.Header.Revision, response.Events[0].Kv.ModRevision)
 	require.NoError(t, stream.CloseSend())
 }
+
+// A client that closes its request side keeps receiving the events of its watches.
+func TestWatchEventsAfterCloseSend(t *testing.T) {
+	c := newCluster(t)
+	for name, api := range map[string]*clientv3.Client{
+		"service": client(t, c.addresses), "etcd": reference(t),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			stream, err := pb.NewWatchClient(api.ActiveConnection()).Watch(ctx)
+			require.NoError(t, err)
+			require.NoError(t, stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{
+				CreateRequest: &pb.WatchCreateRequest{Key: []byte("half-close"), WatchId: 1}}}))
+			require.NoError(t, stream.CloseSend())
+			created, err := stream.Recv()
+			require.NoError(t, err)
+			require.True(t, created.Created)
+			put, err := api.Put(ctx, "half-close", "v")
+			require.NoError(t, err)
+			event, err := stream.Recv()
+			require.NoError(t, err)
+			require.Len(t, event.Events, 1)
+			require.Equal(t, put.Header.Revision, event.Events[0].Kv.ModRevision)
+		})
+	}
+}

@@ -14,6 +14,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// request as it arrives, so a client that pipelines creates needs room for its pipeline.
 #[cfg(not(test))]
 const MAX_WAITING_CREATES: usize = 16_384;
+/// Encoded bytes of the creates that wait, also rejected ones. One more ends the stream as the
+/// count does. The old limit of 64 creates of up to 64 KiB held 4 MiB.
+const MAX_WAITING_CREATE_BYTES: usize = 4 << 20;
 #[cfg(test)]
 pub(crate) const MAX_WAITING_CREATES: usize = 1024;
 
@@ -87,6 +90,8 @@ struct Stream {
     held_ids: HashSet<i64>,
     /// The creates in `waiting`, also the rejected ones that still need their reply.
     waiting_creates: usize,
+    /// The encoded bytes of the creates in `waiting` and `barrier`.
+    waiting_bytes: usize,
     /// Runs once after the next journal scan, before the responses take a new view.
     #[cfg(test)]
     after_scan: Option<Box<dyn FnOnce() + Send>>,
@@ -149,6 +154,7 @@ impl Stream {
             barrier: vec![],
             held_ids: HashSet::new(),
             waiting_creates: 0,
+            waiting_bytes: 0,
             #[cfg(test)]
             after_scan: None,
         }
@@ -681,7 +687,16 @@ impl Stream {
         if reason.is_empty() {
             self.held_ids.insert(request.watch_id);
         }
+        self.waiting_bytes += request.encoded_len();
         Create { request, reason }
+    }
+
+    /// Forget a decided create that leaves the queue or its barrier.
+    fn release(&mut self, create: &Create) {
+        if create.reason.is_empty() {
+            self.held_ids.remove(&create.request.watch_id);
+        }
+        self.waiting_bytes -= create.request.encoded_len();
     }
 
     /// Return true while a request must wait: a progress reply or an apply barrier waits, or
@@ -700,7 +715,9 @@ impl Stream {
         if !self.held() {
             return Ok(Some(create));
         }
-        if self.waiting_creates + self.barrier.len() >= MAX_WAITING_CREATES {
+        if self.waiting_creates + self.barrier.len() >= MAX_WAITING_CREATES
+            || self.waiting_bytes > MAX_WAITING_CREATE_BYTES
+        {
             return Err(Status::unavailable(
                 "etcdserver: too many watch creates wait; retry",
             ));
@@ -731,7 +748,7 @@ impl Stream {
         };
         if let Waiting::Create(create) = waiting {
             self.waiting_creates -= 1;
-            self.held_ids.remove(&create.request.watch_id);
+            self.release(&create);
         }
         let progress = |waiting: Option<&Waiting>| matches!(waiting, Some(Waiting::Progress));
         if at > 0 && progress(self.waiting.get(at - 1)) && progress(self.waiting.get(at)) {
@@ -809,13 +826,11 @@ impl Stream {
 
     /// Reply to a decided create, and add its watcher. See `Stream::decide`.
     async fn acknowledge(&mut self, create: Create) -> Result<(), Status> {
+        self.release(&create);
         let Create {
             mut request,
             reason,
         } = create;
-        if reason.is_empty() {
-            self.held_ids.remove(&request.watch_id);
-        }
         let state = self.current(false)?;
         state
             .view
@@ -886,7 +901,7 @@ impl Stream {
             false => match self.barrier.iter().position(held) {
                 Some(at) => {
                     let create = self.barrier.remove(at);
-                    self.held_ids.remove(&create.request.watch_id);
+                    self.release(&create);
                     true
                 }
                 None => {
@@ -1108,8 +1123,8 @@ impl Service {
         type Barrier<'a> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Status>> + Send + 'a>>;
         let mut pending: Option<Barrier<'_>> = None;
-        // After the client closes its side, the stream still answers every request that it read,
-        // in order, and then ends. A client that leaves ends it at once.
+        // After the client closes its side, the stream answers every request that it read and
+        // keeps delivering events, as etcd does, until the client stops reading.
         let mut closed = false;
         loop {
             while pending.is_none() {
@@ -1129,10 +1144,6 @@ impl Service {
                     }
                     None => break,
                 }
-            }
-            if closed && pending.is_none() && stream.waiting.is_empty() && stream.progress.is_none()
-            {
-                return Ok(());
             }
             let unsynced = stream.unsynced();
             let waiting = pending.is_some();
@@ -2119,10 +2130,10 @@ mod tests {
     }
 
     /// A client that closes its side while a create waits for the barrier still gets the replies
-    /// of the requests that it sent, in order. Then the stream ends.
+    /// of the requests that it sent, in order, and then the events of its watches, as in etcd.
     #[tokio::test]
-    async fn a_half_close_keeps_the_waiting_creates() {
-        let f = Fixture::new().await;
+    async fn a_half_close_keeps_the_waiting_creates_and_the_watches() {
+        let mut f = Fixture::new().await;
         let mut member = EarlyReply::start(&f).await;
         let (requests, mut output) = member.open().await;
         requests.send(create(request(1, "a", 0))).await.unwrap();
@@ -2140,10 +2151,9 @@ mod tests {
         let created = next(&mut output).await;
         assert!(created.created && !created.canceled);
         assert_eq!(created.watch_id, 2);
-        let end = tokio::time::timeout(std::time::Duration::from_secs(5), output.message())
-            .await
-            .expect("the stream ends");
-        assert!(matches!(end, Ok(None)), "{end:?}");
+        member.batches.send(f.put("b", "1").await).unwrap();
+        let event = next(&mut output).await;
+        assert_eq!((event.watch_id, event.events.len()), (2, 1));
         f.close().await;
     }
 
