@@ -221,8 +221,12 @@ func TestVersionEndpoint(t *testing.T) {
 	settled := `{"etcdserver":"3.6.5","etcdcluster":"3.6.0","storage":"3.6.0"}`
 	// Eventually polls in another goroutine, so the poll reports a transport error as not yet
 	// settled instead of failing the test there.
+	base := refs[0]
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
 	require.Eventually(t, func() bool {
-		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + refs[0] + "/version")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/version")
 		if err != nil {
 			return false
 		}
