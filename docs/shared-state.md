@@ -890,8 +890,15 @@ Cancel takes effect and gets its reply at once, and it can end a waiting create 
 That create then gets only the Canceled reply. etcd sends Created first, so a client that picks
 its own watch IDs must not wait for Created after it cancels a create. The Go client lets the
 server pick IDs. A Cancel that ends a waiting create also folds the progress requests on its two
-sides. Progress requests next to each other in the queue fold into one. At most 64 creates wait. One
-more ends the stream with `Unavailable`, and the client resumes its watches on a new stream.
+sides. Progress requests next to each other in the queue fold into one.
+
+Each create also waits for an apply barrier, so it observes every Put that the member answered
+before it. The stream keeps reading requests during the barrier: creates and progress requests
+that come meanwhile queue behind it, and the creates at the front of the queue share the next
+barrier. A Cancel of the last create of a barrier ends that barrier. After the client closes its
+side, the accepted creates still get their replies. At most 16,384 creates wait, in a barrier or
+in the queue. One more ends the stream with `Unavailable`, and the client resumes its watches on a
+new stream.
 
 ### Writer faults
 

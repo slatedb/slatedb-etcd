@@ -1,6 +1,6 @@
 use super::*;
 use crate::watch::{Batch, FeedState, PAGE_REVISIONS};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -83,6 +83,8 @@ struct Stream {
     /// Creates that wait for the apply barrier of the stream loop, in request order. One
     /// barrier serves every create that the stream read before it started.
     barrier: Vec<Create>,
+    /// The IDs of the accepted creates that wait in `waiting` or `barrier`.
+    held_ids: HashSet<i64>,
     /// Runs once after the next journal scan, before the responses take a new view.
     #[cfg(test)]
     after_scan: Option<Box<dyn FnOnce() + Send>>,
@@ -143,6 +145,7 @@ impl Stream {
             progress: None,
             waiting: VecDeque::new(),
             barrier: vec![],
+            held_ids: HashSet::new(),
             #[cfg(test)]
             after_scan: None,
         }
@@ -654,18 +657,7 @@ impl Stream {
         if request.key.is_empty() {
             request.key = vec![0];
         }
-        let queued: Vec<i64> = self
-            .waiting
-            .iter()
-            .filter_map(|waiting| match waiting {
-                Waiting::Create(create) => Some(create),
-                Waiting::Progress => None,
-            })
-            .chain(&self.barrier)
-            .filter(|create| create.reason.is_empty())
-            .map(|create| create.request.watch_id)
-            .collect();
-        let taken = |id: i64| self.watchers.contains_key(&id) || queued.contains(&id);
+        let taken = |id: i64| self.watchers.contains_key(&id) || self.held_ids.contains(&id);
         let reason = if !request.range_end.is_empty()
             && request.range_end != [0]
             && request.key >= request.range_end
@@ -682,6 +674,9 @@ impl Stream {
             }
             request.watch_id = self.next_id;
             self.next_id += 1;
+        }
+        if reason.is_empty() {
+            self.held_ids.insert(request.watch_id);
         }
         Create { request, reason }
     }
@@ -733,8 +728,11 @@ impl Stream {
     /// Remove the waiting create at `at`. Two progress requests that it kept apart fold into
     /// one, as in `hold_progress`, so the queue keeps its bound.
     fn unqueue(&mut self, at: usize) -> bool {
-        if self.waiting.remove(at).is_none() {
+        let Some(waiting) = self.waiting.remove(at) else {
             return false;
+        };
+        if let Waiting::Create(create) = waiting {
+            self.held_ids.remove(&create.request.watch_id);
         }
         let progress = |waiting: Option<&Waiting>| matches!(waiting, Some(Waiting::Progress));
         if at > 0 && progress(self.waiting.get(at - 1)) && progress(self.waiting.get(at)) {
@@ -811,6 +809,9 @@ impl Stream {
             mut request,
             reason,
         } = create;
+        if reason.is_empty() {
+            self.held_ids.remove(&request.watch_id);
+        }
         let state = self.current(false)?;
         state
             .view
@@ -872,7 +873,8 @@ impl Stream {
             true => self.remove(id).is_some(),
             false => match self.barrier.iter().position(held) {
                 Some(at) => {
-                    self.barrier.remove(at);
+                    let create = self.barrier.remove(at);
+                    self.held_ids.remove(&create.request.watch_id);
                     true
                 }
                 None => {
@@ -1094,6 +1096,10 @@ impl Service {
         type Barrier<'a> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Status>> + Send + 'a>>;
         let mut pending: Option<Barrier<'_>> = None;
+        // After the client closes its side, the accepted creates still get their replies, as
+        // when the stream read no request while a create waited. A progress reply that waits on
+        // storage does not hold the end.
+        let mut closed = false;
         loop {
             while pending.is_none() {
                 match stream.next_waiting() {
@@ -1112,6 +1118,12 @@ impl Service {
                     }
                     None => break,
                 }
+            }
+            if closed
+                && pending.is_none()
+                && (stream.waiting.is_empty() || stream.progress.is_some())
+            {
+                return Ok(());
             }
             let unsynced = stream.unsynced();
             let waiting = pending.is_some();
@@ -1147,8 +1159,11 @@ impl Service {
                         stream.acknowledge(create).await?;
                     }
                 }
-                message = input.message() => {
-                    let Some(message) = message? else { return Ok(()); };
+                message = input.message(), if !closed => {
+                    let Some(message) = message? else {
+                        closed = true;
+                        continue;
+                    };
                     // Requests observe all batches that the node published before them.
                     match message.request_union {
                         Some(RequestUnion::CreateRequest(request)) => {
@@ -1166,7 +1181,12 @@ impl Service {
                             if !progress {
                                 stream.drain(&mut events).await?;
                             }
-                            stream.cancel(request.watch_id).await?
+                            stream.cancel(request.watch_id).await?;
+                            // A Cancel of the last create of a batch ends its barrier, so the
+                            // requests behind it do not wait for an unused barrier.
+                            if stream.barrier.is_empty() {
+                                pending = None;
+                            }
                         }
                         Some(RequestUnion::ProgressRequest(_)) => {
                             if !stream.hold_progress() {
@@ -2055,14 +2075,15 @@ mod tests {
         for request in [
             create(request(2, "b", 0)),
             create(request(3, "c", 0)),
-            cancel(3),
             create(request(4, "d", 0)),
             progress_request(),
             create(request(5, "e", 0)),
+            cancel(3),
         ] {
             requests.send(request).await.unwrap();
         }
-        // The Cancel of the waiting create 3 goes out while the first barrier still waits.
+        // The Cancel of the waiting create 3 goes out while the first barrier still waits. Its
+        // reply shows that the stream read every request before it.
         let canceled = next(&mut output).await;
         assert!(canceled.canceled && !canceled.created);
         assert_eq!(canceled.watch_id, 3);
@@ -2085,6 +2106,54 @@ mod tests {
         assert!(created.created);
         assert_eq!(created.watch_id, 5);
         assert!(member.barriers.try_recv().is_err(), "an extra barrier");
+        f.close().await;
+    }
+
+    /// A client that closes its side while a create waits for the barrier still gets the
+    /// Created reply. Then the stream ends.
+    #[tokio::test]
+    async fn a_half_close_keeps_the_waiting_creates() {
+        let f = Fixture::new().await;
+        let mut member = EarlyReply::start(&f).await;
+        let (requests, mut output) = member.open().await;
+        requests.send(create(request(1, "a", 0))).await.unwrap();
+        let barrier = member.barrier().await;
+        requests.send(create(request(2, "b", 0))).await.unwrap();
+        drop(requests);
+        // Give the stream time to read the end of the requests.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        barrier.send(()).unwrap();
+        assert_eq!(next(&mut output).await.watch_id, 1);
+        member.barrier().await.send(()).unwrap();
+        let created = next(&mut output).await;
+        assert!(created.created && !created.canceled);
+        assert_eq!(created.watch_id, 2);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), output.message())
+            .await
+            .expect("the stream ends");
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        f.close().await;
+    }
+
+    /// A Cancel of the last create that waits for a barrier ends that barrier. A progress
+    /// request behind it gets its reply without the barrier.
+    #[tokio::test]
+    async fn a_cancel_of_the_last_waiting_create_ends_its_barrier() {
+        let f = Fixture::new().await;
+        let mut member = EarlyReply::start(&f).await;
+        let (requests, mut output) = member.open().await;
+        requests.send(create(request(1, "a", 0))).await.unwrap();
+        member.barrier().await.send(()).unwrap();
+        assert!(next(&mut output).await.created);
+        requests.send(create(request(2, "b", 0))).await.unwrap();
+        let _held = member.barrier().await;
+        requests.send(progress_request()).await.unwrap();
+        requests.send(cancel(2)).await.unwrap();
+        let canceled = next(&mut output).await;
+        assert!(canceled.canceled && canceled.watch_id == 2, "{canceled:?}");
+        let progress = next(&mut output).await;
+        assert_eq!(progress.watch_id, -1, "{progress:?}");
+        assert!(!progress.created && !progress.canceled);
         f.close().await;
     }
 
