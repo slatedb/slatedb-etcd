@@ -26,8 +26,6 @@ pub const DEFAULT_OVERLAY_MAX_BYTES: u64 = 1 << 30;
 
 /// The default quota usage fraction for the early warning.
 pub const DEFAULT_QUOTA_WARNING_FRACTION: f64 = 0.8;
-/// The default share of the overlay limit that raises the early warning.
-pub const DEFAULT_OVERLAY_WARNING_FRACTION: f64 = 0.5;
 
 /// Configuration for one member. Preserve its ID, cluster ID, and directory across restarts.
 #[derive(Clone)]
@@ -79,9 +77,6 @@ pub struct ServerConfig {
     /// Shared mode: new client writes wait above this overlay size, up to the request
     /// timeout, and apply waits above twice this size.
     pub overlay_max_bytes: u64,
-    /// Shared mode: the share of `overlay_max_bytes` that raises the early warning: slow
-    /// checkpoints, as with a slow or failing object store. Zero disables it.
-    pub overlay_warning_fraction: f64,
     /// Shared mode: whether the leader deletes old view checkpoints. `Fenced` by default.
     pub view_retention: crate::state::ViewRetention,
     /// Serve the `/debug` fault controls (partition, delays, log faults). Off by default.
@@ -153,7 +148,6 @@ impl ServerConfig {
             view_max_age: DEFAULT_VIEW_MAX_AGE,
             view_pin_max: DEFAULT_VIEW_PIN_MAX,
             overlay_max_bytes: DEFAULT_OVERLAY_MAX_BYTES,
-            overlay_warning_fraction: DEFAULT_OVERLAY_WARNING_FRACTION,
             view_retention: crate::state::ViewRetention::Fenced,
             fault_controls: false,
             raft_timing: crate::node::RaftTiming::default(),
@@ -197,10 +191,6 @@ impl Server {
         ensure!(
             (0.0..=1.0).contains(&config.quota_warning_fraction),
             "the quota warning fraction must be from 0 to 1"
-        );
-        ensure!(
-            (0.0..=1.0).contains(&config.overlay_warning_fraction),
-            "the overlay warning fraction must be from 0 to 1"
         );
         // A directly built retention gets the same zero and sign rules as the flags.
         config.auto_compaction = config
@@ -370,7 +360,6 @@ impl Server {
                 view_max_age: config.view_max_age,
                 view_pin_max: config.view_pin_max,
                 overlay_max_bytes: config.overlay_max_bytes,
-                overlay_warning_fraction: config.overlay_warning_fraction,
                 view_retention: config.view_retention,
                 restore,
                 transport,

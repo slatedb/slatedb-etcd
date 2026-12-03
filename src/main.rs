@@ -150,11 +150,6 @@ struct Args {
     /// Apply waits above twice this size.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_MAX_BYTES)]
     overlay_max_bytes: u64,
-    /// Shared mode: overlay share of --overlay-max-bytes that raises the early-warning gauge and
-    /// log. The overlay grows when checkpoints are slow, as with a slow or failing object store.
-    /// Zero disables it.
-    #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_WARNING_FRACTION)]
-    overlay_warning_fraction: f64,
     /// Shared mode: `fenced` deletes unpinned old view checkpoints, with a known race against a
     /// new leader. `off` keeps every view checkpoint, so storage grows without a bound.
     #[arg(long, value_enum, default_value = "fenced")]
@@ -319,7 +314,6 @@ async fn run(args: Args) -> Result<()> {
         view_max_age: args.view_max_age,
         view_pin_max: args.view_pin_max,
         overlay_max_bytes: args.overlay_max_bytes,
-        overlay_warning_fraction: args.overlay_warning_fraction,
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
         raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,

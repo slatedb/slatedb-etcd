@@ -223,7 +223,6 @@ batches.
 | `--view-max-age` | `10s` | Age of the oldest unflushed write that starts a flush and checkpoint. |
 | `--view-pin-max` | `5m` | Age after which a read view fails with a retryable error. |
 | `--overlay-max-bytes` | 1073741824 | Leader admission limit of the overlay. Apply waits at 2x. |
-| `--overlay-warning-fraction` | 0.5 | Share of that limit that raises the warning. Zero: off. |
 | `--view-retention` | `fenced` | `fenced` deletes unpinned view checkpoints. `off` keeps all. |
 
 The [shared state guide](shared-state-guide.md) gives the rules of the object store, access,

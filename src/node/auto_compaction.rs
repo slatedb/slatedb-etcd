@@ -12,7 +12,7 @@ use crate::proto::etcdserverpb::CompactionResponse;
 
 /// The warning clears below this share of its threshold, so the log does not repeat while
 /// usage moves around the threshold.
-pub(super) const WARNING_CLEAR: f64 = 0.95;
+const WARNING_CLEAR: f64 = 0.95;
 
 pub(super) struct AutoCompaction {
     compactor: Compactor,
