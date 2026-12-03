@@ -1793,9 +1793,16 @@ impl Simulation {
             sim.start(id).await;
         }
         sim.messages.clear();
-        while sim.leader().is_none() {
+        for _ in 0..100 {
+            if sim.leader().is_some() {
+                break;
+            }
             sim.settle(1).await;
         }
+        assert!(
+            sim.leader().is_some(),
+            "seed {seed}: the voters elected no leader"
+        );
         sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
         let mut writers = BTreeMap::new();
         for id in sim.members + 1..=sim.members + learners {
@@ -1880,6 +1887,7 @@ async fn read_rounds_skip_learners() {
     sim.write(3).await;
     let mut periodic = 0;
     for wave in 0..6 {
+        let completed = sim.read_count;
         for id in 1..=5 {
             sim.linear_read_on(id).await;
             assert!(!sim.read_round_heartbeat_to_learner());
@@ -1892,6 +1900,12 @@ async fn read_rounds_skip_learners() {
             assert!(!sim.read_round_heartbeat_to_learner(), "wave {wave}");
         }
         assert!(sim.reads.is_empty(), "a read got no proof in wave {wave}");
+        // `drive` also drops failed reads, so count the successful ones.
+        assert_eq!(
+            sim.read_count,
+            completed + 5,
+            "a read failed in wave {wave}"
+        );
         for id in 1..=5 {
             sim.tick(id).await;
         }
@@ -1950,5 +1964,61 @@ async fn learner_reads_stay_linearizable_under_faults() {
         }
         sim.settle(30).await;
         assert!(sim.read_count > start, "seed {seed}: no read completed");
+        // Each learner still serves a linearizable read after the faults.
+        for id in 4..=5 {
+            let completed = sim.read_count;
+            sim.linear_read_on(id).await;
+            for _ in 0..600 {
+                if sim.reads.is_empty() {
+                    break;
+                }
+                sim.deliver(false).await;
+                if sim.choose(20) == 0 {
+                    sim.settle(1).await;
+                }
+            }
+            assert_eq!(
+                sim.read_count,
+                completed + 1,
+                "seed {seed}: learner {id} read failed"
+            );
+        }
+    }
+}
+
+/// raft-rs puts the last pending read context on the periodic heartbeat too. While a read round
+/// waits for the voters, each leader tick still sends every learner one heartbeat, without the
+/// context, so a learner whose replication paused resumes.
+#[tokio::test]
+async fn learners_get_periodic_heartbeats_while_a_read_waits() {
+    let mut sim = Simulation::with_learners(95, 2).await;
+    sim.write(2).await;
+    let leader = sim.leader().unwrap();
+    sim.linear_read_on(leader).await;
+    for tick in 0..5 {
+        // Withhold every reply, so the read round stays pending across the ticks.
+        sim.messages.clear();
+        sim.tick(leader).await;
+        for learner in 4..=5 {
+            let beats: Vec<_> = sim
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.from == leader
+                        && m.to == learner
+                        && m.get_msg_type() == MessageType::MsgHeartbeat
+                })
+                .collect();
+            assert_eq!(beats.len(), 1, "tick {tick}: learner {learner} heartbeats");
+            assert!(beats[0].context.is_empty(), "tick {tick}: a read context");
+        }
+        assert!(
+            sim.messages
+                .iter()
+                .any(|m| m.get_msg_type() == MessageType::MsgHeartbeat
+                    && m.to <= 3
+                    && !m.context.is_empty()),
+            "tick {tick}: the read round is not pending"
+        );
     }
 }

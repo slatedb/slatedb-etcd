@@ -287,6 +287,8 @@ pub struct Node {
     read_executor: read::executor::Executor,
     /// The ReadIndex reads, the queued reads, and the revision waits. See `read::table`.
     reads: read::table::ReadIndexTable,
+    /// Leader: the learners that may still get a heartbeat in this tick. See `Node::send`.
+    learner_beats: BTreeSet<u64>,
     state: AppliedState,
     worker: Worker,
     /// The submitted apply jobs, the delivered commit index, and the queued state reads. See
@@ -579,6 +581,7 @@ impl Node {
             log: ready::pipeline::LogPipeline::new(),
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
+            learner_beats: BTreeSet::new(),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,
@@ -1427,9 +1430,19 @@ impl Node {
     fn send(&mut self, messages: Vec<Message>) {
         let leads = self.raw.raft.state == StateRole::Leader;
         for mut message in messages {
-            let learners = self.raw.raft.prs().conf().learners();
-            if leads && read_round_heartbeat_to_learner(&message, |id| learners.contains(&id)) {
-                continue;
+            if leads
+                && message.get_msg_type() == MessageType::MsgHeartbeat
+                && self.raw.raft.prs().conf().learners().contains(&message.to)
+            {
+                // A learner gets one heartbeat per tick, without a read context: its
+                // acknowledgement never counts toward a ReadIndex round (`has_quorum` counts
+                // voters), but the periodic heartbeat resumes its replication. raft-rs puts the
+                // last pending read context on the periodic heartbeat too (`bcast_heartbeat`), so
+                // the context alone cannot tell the two apart.
+                if !self.learner_beats.remove(&message.to) {
+                    continue;
+                }
+                message.context.clear();
             }
             // A view snapshot above its row names the receiver process that can install it, or
             // zero, which no process has. The transport sends it on its own route. See
@@ -1666,16 +1679,4 @@ impl Node {
         });
         Ok(status)
     }
-}
-
-/// A heartbeat of a ReadIndex round (it carries the round's context) to a learner. raft-rs sends
-/// each round to every peer, but counts only voter acknowledgements toward its quorum
-/// (`ProgressTracker::has_quorum`), so such a heartbeat cannot help confirm a read. The leader
-/// drops it: with many learners these were most of a read round's messages. A learner still gets
-/// the periodic heartbeat without context on every tick, and entries and the commit index through
-/// `MsgAppend`, and its own forwarded reads are answered with `MsgReadIndexResp`.
-fn read_round_heartbeat_to_learner(message: &Message, is_learner: impl Fn(u64) -> bool) -> bool {
-    message.get_msg_type() == MessageType::MsgHeartbeat
-        && !message.context.is_empty()
-        && is_learner(message.to)
 }
