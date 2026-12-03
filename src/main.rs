@@ -146,8 +146,8 @@ struct Args {
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     #[arg(long, default_value = "5m", value_parser = humantime::parse_duration)]
     view_pin_max: std::time::Duration,
-    /// Shared mode: reject client proposals above this overlay size, in bytes. Apply waits
-    /// above twice this size.
+    /// Shared mode: hold new client writes above this overlay size, in bytes, for up to 5 s.
+    /// Apply waits above twice this size.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_MAX_BYTES)]
     overlay_max_bytes: u64,
     /// Shared mode: `fenced` deletes unpinned old view checkpoints, with a known race against a
@@ -201,6 +201,10 @@ struct Args {
     /// The most learners that the membership can hold, as etcd's flag. The leader's value applies.
     #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_LEARNERS)]
     max_learners: u32,
+    /// Run as a read replica: a learner that serves reads and Watch and is never promoted. It
+    /// fails the leader's write probe, so `member promote` refuses it.
+    #[arg(long)]
+    replica: bool,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -304,6 +308,7 @@ async fn run(args: Args) -> Result<()> {
         auth_token: args.auth_token,
         strict_reconfiguration: args.strict_reconfig_check,
         max_learners: args.max_learners,
+        replica: args.replica,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
         view_max_age: args.view_max_age,

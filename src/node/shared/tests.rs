@@ -348,12 +348,20 @@ async fn a_restart_refuses_a_base_with_another_term_at_the_record() {
 
 /// One key changes 16 times. A Watch with prev_kv catches up from the base with a short pin
 /// and slow object reads. It receives every revision once, each with its previous value.
+///
+/// Each value fills a 4 KiB block, so every history read gets its block from the store, and each
+/// store read takes 40 ms. One response then takes about 80 ms and fits the 600 ms pin with room
+/// for a busy host, while the page of 16 does not: the first page stops at its pin, and the
+/// catch-up resumes on a fresh view. The values stay below the batch byte limit, so only the pin
+/// stops a page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_prev_kv_catch_up_makes_progress() {
+    // A key that no other test watches, for `PARTIAL_PAGE_STOPS`.
+    const KEY: &[u8] = b"slow-prev-kv-catch-up";
     use crate::object::faults::{FaultStore, DELAY_SST_GET};
     use crate::proto::etcdserverpb::{
-        kv_client::KvClient, watch_client::WatchClient, watch_request, PutRequest,
-        WatchCreateRequest, WatchRequest,
+        kv_client::KvClient, maintenance_client::MaintenanceClient, watch_client::WatchClient,
+        watch_request, DefragmentRequest, PutRequest, WatchCreateRequest, WatchRequest,
     };
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let dir = tempfile::tempdir().unwrap();
@@ -362,7 +370,7 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         crate::object::Config::Test(faults.clone(), "root".into()),
     );
     config.view_max_age = Duration::from_millis(100);
-    config.view_pin_max = Duration::from_millis(24);
+    config.view_pin_max = Duration::from_millis(600);
     // A tiny cache, so history reads go to the store.
     config.state_cache = crate::state::StateCache {
         block_bytes: 1,
@@ -377,12 +385,17 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         .await
         .unwrap();
     let mut kv = KvClient::new(channel.clone());
+    let value = |n: usize| {
+        let mut value = format!("v{n}-").into_bytes();
+        value.resize(4 << 10, b'x');
+        value
+    };
     let mut revisions = vec![];
     for n in 0..16 {
         let reply = kv
             .put(PutRequest {
-                key: b"key".to_vec(),
-                value: format!("v{n}").into_bytes(),
+                key: KEY.to_vec(),
+                value: value(n),
                 ..Default::default()
             })
             .await
@@ -391,19 +404,52 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     }
     // The base covers every write when the overlay holds no batch. The applied index can be
     // higher: a later `ViewCheckpoint` entry changes no state, so no base reaches it.
+    let mut base = String::new();
     eventually("a base that covers the writes", async || {
         let status = status(&server).await;
-        status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
+        base = status["shared_state"]["base_checkpoint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        // An early Put reply can come before its apply, so the last revision must be applied
+        // before an empty overlay means that the base holds every write.
+        status["revision"].as_i64() >= revisions.last().copied()
+            && status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
             && status["shared_state"]["base_applied_index"].as_u64() > Some(0)
     })
     .await;
-    faults.set_delay(Duration::from_millis(4));
+    // Defragment compacts the writes into one sorted run, so a history read costs the same
+    // few store reads in every run. Many small L0 tables would cost one index, filter, and
+    // block read each, and one response could then outlive the pin. A busy host can see a
+    // retryable refusal, as a client would; the whole setup is bounded.
+    let mut maintenance = MaintenanceClient::new(channel.clone());
+    let mut refusal = None;
+    let defragmented = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match maintenance.defragment(DefragmentRequest {}).await {
+                Ok(_) => break,
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    refusal = Some(status);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("defragment failed: {status}"),
+            }
+        }
+    })
+    .await;
+    assert!(defragmented.is_ok(), "no defragment: {refusal:?}");
+    // No write follows, so the next base is the compacted checkpoint.
+    eventually("the compacted base", async || {
+        status(&server).await["shared_state"]["base_checkpoint"].as_str() != Some(&base)
+    })
+    .await;
+    faults.set_delay(Duration::from_millis(40));
     faults.set(DELAY_SST_GET);
     let (send, receive) = mpsc::channel(1);
     send.send(WatchRequest {
         request_union: Some(watch_request::RequestUnion::CreateRequest(
             WatchCreateRequest {
-                key: b"key".to_vec(),
+                key: KEY.to_vec(),
                 start_revision: revisions[0],
                 prev_kv: true,
                 ..Default::default()
@@ -418,14 +464,25 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         .unwrap()
         .into_inner();
     let mut events = vec![];
+    // Stops in a row back off up to 5 s, so the bound covers the catch-up, not each message.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while events.len() < revisions.len() {
-        let message = tokio::time::timeout(Duration::from_secs(20), stream.message())
+        let message = tokio::time::timeout_at(deadline, stream.message())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("the catch-up stopped at {} events", events.len()))
             .unwrap()
             .unwrap();
         events.extend(message.events);
     }
+    // All 16 revisions fit one page by count and by bytes, so only the pin stops a page.
+    assert!(
+        crate::grpc::PARTIAL_PAGE_STOPS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key == KEY),
+        "no page stopped at its pin after preparing some responses"
+    );
     let seen: Vec<_> = events
         .iter()
         .map(|event| event.kv.as_ref().unwrap().mod_revision)
@@ -433,7 +490,7 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     assert_eq!(seen, revisions);
     for (n, event) in events.iter().enumerate().skip(1) {
         let previous = event.prev_kv.as_ref().expect("prev_kv");
-        assert_eq!(previous.value, format!("v{}", n - 1).into_bytes());
+        assert_eq!(previous.value, value(n - 1));
     }
     faults.set(0);
     drop(send);
@@ -1353,6 +1410,28 @@ async fn a_step_down_during_defragment_storage_work_is_retryable() {
         );
         state.close().await.unwrap();
     }
+}
+
+/// A read replica that becomes a voter stops before it campaigns, also when a leadership transfer
+/// comes before its next tick.
+#[tokio::test]
+async fn a_replica_made_a_voter_refuses_a_leadership_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = super::super::tests::leader_node(dir.path()).await;
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term, 2);
+    node.options.replica = true;
+    let message = raft::eraftpb::Message {
+        msg_type: raft::eraftpb::MessageType::MsgTimeoutNow as i32,
+        from: 2,
+        to: 1,
+        term,
+        ..Default::default()
+    };
+    let (tx, _reply) = tokio::sync::oneshot::channel();
+    let stopped = node.handle(Event::Step(message, tx), &mut vec![]).await;
+    assert!(stopped.is_err());
+    assert_eq!(node.raw.raft.state, raft::StateRole::Follower);
 }
 
 /// An adopt across membership changes leaves Raft with the checkpoint's ConfState, also

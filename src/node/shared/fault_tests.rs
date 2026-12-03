@@ -1437,8 +1437,8 @@ async fn a_flush_error_rewrites_the_overlay_into_the_next_checkpoint() {
     server.shutdown().await.unwrap();
 }
 
-/// The overlay limits hold while the writer fails: proposals fail at the soft limit, and apply
-/// pauses at the hard limit. Both end after the store recovers. A linearizable Range above the
+/// The overlay limits hold while the writer fails: writes wait unproposed at the soft limit and
+/// fail at their deadline, and apply pauses at the hard limit. Both end after the store recovers. A linearizable Range above the
 /// paused apply fails with Unavailable within the 5 s read wait, so a client can retry on another
 /// member, and succeeds after the recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1479,9 +1479,25 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
         status(&server).await["shared_state"]["writer"]["paused"] == true
     })
     .await;
+    // New writes wait unproposed while the store fails, then fail at the 5 s request timeout
+    // with etcd's error. No reply is lost, and the queue drains.
+    let started = Instant::now();
+    let late = (0..32_u8).map(|n| {
+        let mut kv = KvClient::new(channel.clone());
+        async move { kv.put(put(&format!("k-late{n}"), "x")).await }
+    });
+    for rejected in futures::future::join_all(late).await {
+        let rejected = rejected.unwrap_err();
+        assert_eq!(
+            rejected.code(),
+            tonic::Code::ResourceExhausted,
+            "{rejected}"
+        );
+        assert_eq!(rejected.message(), "etcdserver: too many requests");
+    }
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert_eq!(status(&server).await["waiting_proposals"], 0);
     let mut kv = KvClient::new(channel.clone());
-    let rejected = kv.put(put("k-late", "x")).await.unwrap_err();
-    assert!(rejected.message().contains("too many"), "{rejected}");
     eventually("a committed entry that waits for apply", async || {
         let status = status(&server).await;
         status["applied_index"].as_u64() < status["commit_index"].as_u64()
@@ -1727,7 +1743,7 @@ async fn a_fault_on_the_leader_moves_leadership_once() {
 }
 
 /// A write fault of the whole backend. No member stops, leadership moves at most once per
-/// member, and proposals fail at the soft limit. After the fault clears the cluster recovers.
+/// member, and writes fail at the soft limit after their request timeout. After the fault clears the cluster recovers.
 /// Then a later fault on the new leader alone moves leadership to a member whose mark is older
 /// than that leader's publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1736,13 +1752,17 @@ async fn a_fault_on_every_member_moves_leadership_at_most_once_per_member() {
     for id in 1..=3 {
         cluster.fault(id).set(FAIL_STATE_PUT);
     }
+    // A write above the soft limit waits for the 5 s request timeout, so stop at the first.
     let mut rejected = false;
     for n in 0..32 {
         if let Err(status) = cluster.put(&format!("k{n}-{}", "x".repeat(8 * 1024))).await {
-            rejected |= status.message().contains("too many");
+            rejected |= status.code() == tonic::Code::ResourceExhausted;
+        }
+        if rejected {
+            break;
         }
     }
-    assert!(rejected, "no proposal failed at the soft limit");
+    assert!(rejected, "no write failed at the soft limit");
     let leaders = cluster.leaders(Duration::from_secs(40)).await;
     let mut seen = leaders.clone();
     seen.sort_unstable();
