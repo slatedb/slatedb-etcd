@@ -63,6 +63,9 @@ impl Node {
             let early = ready.take_messages();
             let messages = ready.take_persisted_messages();
             let reads = ready.take_read_states();
+            // Forwarded reads need no local log write: answer them now, as raft-rs sends its own
+            // MsgReadIndexResp from this Ready. Local reads still wait for the log below.
+            self.answer_peer_rounds(&reads);
             let number = ready.number();
             // Apply only entries that Raft has delivered, even if disk commit is ahead.
             self.apply.deliver(ready.snapshot().get_metadata().index);

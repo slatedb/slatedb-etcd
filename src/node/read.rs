@@ -91,6 +91,16 @@ impl Node {
                 .add(message.from, message.entries[0].data.to_vec(), raft.term)
     }
 
+    /// Answer the forwarded requests of the rounds in `reads` when the leader takes their proof
+    /// from Ready. `confirm_reads` later finds nothing left for them.
+    pub(super) fn answer_peer_rounds(&mut self, reads: &[raft::ReadState]) {
+        for state in reads {
+            if let Some(id) = self.reads.context_id(state.request_ctx.as_ref()) {
+                self.answer_peer_reads(id, state.index);
+            }
+        }
+    }
+
     pub(super) fn confirm_reads(&mut self, reads: Vec<raft::ReadState>) {
         for state in reads {
             let Some(id) = self.reads.context_id(state.request_ctx.as_ref()) else {

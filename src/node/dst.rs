@@ -63,6 +63,8 @@ struct Simulation {
     requests: Vec<ClientRequest>,
     reads: Vec<ReadRequest>,
     read_count: usize,
+    /// The heartbeats that each member sent, counted as they leave its links.
+    heartbeats: BTreeMap<u64, usize>,
     revisions: Vec<RevisionRequest>,
     revision_count: usize,
     acknowledged: BTreeMap<String, String>,
@@ -192,6 +194,7 @@ impl Simulation {
             requests: vec![],
             reads: vec![],
             read_count: 0,
+            heartbeats: BTreeMap::new(),
             revisions: vec![],
             revision_count: 0,
             acknowledged: BTreeMap::new(),
@@ -363,6 +366,9 @@ impl Simulation {
         }
         for (&(from, _), link) in &mut self.links {
             while let Ok(message) = link.try_recv() {
+                if message.get_msg_type() == MessageType::MsgHeartbeat {
+                    *self.heartbeats.entry(from).or_default() += 1;
+                }
                 if let Some(node) = self.nodes.get(&from) {
                     if !message.reject
                         && matches!(
@@ -1758,11 +1764,7 @@ impl Simulation {
 
     /// Heartbeats that `leader` sent, among the delivered messages in the trace.
     fn heartbeats_from(&self, leader: u64) -> usize {
-        let prefix = format!("message {leader} ");
-        self.trace
-            .iter()
-            .filter(|line| line.starts_with(&prefix) && line.contains(" MsgHeartbeat "))
-            .count()
+        self.heartbeats.get(&leader).copied().unwrap_or(0)
     }
 }
 

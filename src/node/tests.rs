@@ -759,6 +759,58 @@ async fn a_slow_log_write_does_not_stop_leader_heartbeats() {
     assert!(later.await.unwrap().is_ok());
 }
 
+/// A forwarded read gets its answer when the quorum proves the round, also while the leader's
+/// log worker still holds an earlier write. raft-rs answers its own forwarded reads the same way.
+#[tokio::test]
+async fn a_forwarded_read_does_not_wait_for_the_leaders_log_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "slow-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    while messages.try_recv().is_ok() {}
+    // Member 2 forwards a ReadIndex request.
+    let mut forwarded = Message::default();
+    forwarded.set_msg_type(MessageType::MsgReadIndex);
+    forwarded.from = 2;
+    forwarded.to = 1;
+    forwarded.entries = vec![Entry {
+        data: b"follower-read".to_vec(),
+        ..Default::default()
+    }];
+    node.step_peer(forwarded).unwrap();
+    node.drive_ready().await.unwrap();
+    let heartbeat = std::iter::from_fn(|| messages.try_recv().ok())
+        .find(|m| m.get_msg_type() == MessageType::MsgHeartbeat && !m.context.is_empty())
+        .expect("the leader started no round");
+    let mut response = Message::default();
+    response.set_msg_type(MessageType::MsgHeartbeatResponse);
+    response.from = 2;
+    response.to = 1;
+    response.term = node.raw.raft.term;
+    response.context = heartbeat.context;
+    node.raw.step(response).unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy(), "the earlier write is still held");
+    let reply = std::iter::from_fn(|| messages.try_recv().ok())
+        .find(|m| m.get_msg_type() == MessageType::MsgReadIndexResp)
+        .expect("the forwarded read waited for the log write");
+    assert_eq!(reply.to, 2);
+    assert_eq!(reply.entries[0].data, b"follower-read".to_vec());
+    node.drain_log().await.unwrap();
+}
+
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
 async fn tick_leader(node: &mut Node, messages: &mut mpsc::Receiver<Message>) -> bool {
     node.tick_raft().unwrap();
