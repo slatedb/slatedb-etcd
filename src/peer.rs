@@ -474,27 +474,26 @@ enum FlowEnd {
 /// The batches that a `Flow` request stream took from the sender.
 #[derive(Default)]
 struct Taken {
-    /// The sequence and the time of the last batch taken, and of the last probe taken.
-    state: std::sync::Mutex<Option<TakenState>>,
+    state: std::sync::Mutex<TakenState>,
     notify: tokio::sync::Notify,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct TakenState {
-    last: Instant,
-    probe: Option<(u64, Instant)>,
+    /// When the stream last took a batch.
+    last: Option<Instant>,
+    /// The sequence of each batch that asks for a Receipt, and when the stream took it.
+    probes: VecDeque<(u64, Instant)>,
 }
 
 impl Taken {
     fn record(&self, batch: &Batch) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let probe = if batch.confirm {
-            Some((batch.sequence, now))
-        } else {
-            state.and_then(|s| s.probe)
-        };
-        *state = Some(TakenState { last: now, probe });
+        state.last = Some(now);
+        if batch.confirm {
+            state.probes.push_back((batch.sequence, now));
+        }
         drop(state);
         self.notify.notify_one();
     }
@@ -502,14 +501,18 @@ impl Taken {
     /// The time from which the Receipt of probe `sequence`, built at `sent`, is due: when the
     /// stream took the probe, or else the later of `sent` and the last batch taken before it.
     fn since(&self, sequence: u64, sent: Instant) -> Instant {
-        let state = *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match state {
-            Some(TakenState {
-                probe: Some((taken, at)),
-                ..
-            }) if taken == sequence => at,
-            Some(TakenState { last, .. }) => last.max(sent),
-            None => sent,
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state
+            .probes
+            .front()
+            .is_some_and(|&(taken, _)| taken < sequence)
+        {
+            state.probes.pop_front();
+        }
+        match (state.probes.front(), state.last) {
+            (Some(&(taken, at)), _) if taken == sequence => at,
+            (_, Some(last)) => last.max(sent),
+            (_, None) => sent,
         }
     }
 }
@@ -581,13 +584,15 @@ async fn run_flow(
     let mut carry = Some(first);
     let mut snapshot: Option<Message> = None;
     let mut sequence = 0_u64;
-    // The sequence of the batch that asks for a Receipt, when it left, and the unconfirmed
-    // messages up to it.
-    let mut confirm: Option<(u64, Instant, usize)> = None;
+    // The batches that ask for a Receipt, in order: sequence, when it was built, and the
+    // messages sent up to it.
+    let mut confirms: VecDeque<(u64, Instant, usize)> = VecDeque::new();
     let mut last_probe = Instant::now() - PROBE_INTERVAL;
     let mut healthy = false;
-    // Messages sent since the last Receipt. A failure counts them as lost.
-    let mut unconfirmed = 0_usize;
+    // Messages sent, and messages up to the last Receipt. A failure counts the rest as lost.
+    let (mut sent_messages, mut confirmed_messages) = (0_usize, 0_usize);
+    // Bytes sent since the last batch that asked for a Receipt.
+    let mut unasked_bytes = 0_usize;
     // A batch that waits for room in the stream. The sender takes no message meanwhile, so the
     // queue of the link fills, as when the old stream's window is full.
     let mut held: Option<(Batch, Instant, usize)> = None;
@@ -597,7 +602,8 @@ async fn run_flow(
         loop {
             // Send what is ready: the carried message and the queue behind it, or a request for
             // a Receipt before a snapshot.
-            let wants_snapshot_confirm = snapshot.is_some() && confirm.is_none();
+            let wants_snapshot_confirm =
+                snapshot.is_some() && confirms.back().map(|c| c.0) != Some(sequence);
             if held.is_none() && (carry.is_some() || wants_snapshot_confirm) {
                 let mut batch = Batch { sequence: 0, messages: Vec::new(), confirm: false };
                 let mut bytes = 0;
@@ -626,17 +632,24 @@ async fn run_flow(
                     next = messages.try_recv().ok();
                 }
                 let now = Instant::now();
-                let probe = confirm.is_none()
-                    && (!healthy || now - last_probe >= PROBE_INTERVAL || snapshot.is_some());
+                // A batch asks for a Receipt when the link has none yet, about once a second,
+                // before a snapshot, and after each MiB: a slow link that makes progress keeps
+                // getting Receipts, as the old stream got one for each frame.
+                let probe = (!healthy && confirms.is_empty())
+                    || (confirms.is_empty() && now - last_probe >= PROBE_INTERVAL)
+                    || snapshot.is_some()
+                    || unasked_bytes + bytes >= BATCH_BYTES;
                 // An empty batch only asks for the Receipt before a snapshot.
                 if !batch.messages.is_empty() || probe {
                     sequence = sequence.checked_add(1).context("peer sequence exhausted")?;
                     batch.sequence = sequence;
                     batch.confirm = probe;
-                    unconfirmed += count;
+                    sent_messages += count;
+                    unasked_bytes += bytes;
                     if probe {
-                        confirm = Some((sequence, now, unconfirmed));
+                        confirms.push_back((sequence, now, sent_messages));
                         last_probe = now;
+                        unasked_bytes = 0;
                     }
                     match batches.try_send(batch) {
                         Ok(()) => traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed),
@@ -652,10 +665,10 @@ async fn run_flow(
                     continue;
                 }
             }
-            // A Receipt is due from the time the stream took its probe. While the probe waits behind
-            // other batches, each batch that the stream takes is progress. A full stream that takes
-            // no batch fails too.
-            let receipt_since = confirm.map(|(probe, sent, _)| taken.since(probe, sent));
+            // The oldest Receipt is due from the time the stream took its batch. While that batch
+            // waits behind others, each batch that the stream takes is progress. A full stream
+            // that takes no batch fails too.
+            let receipt_since = confirms.front().map(|&(probe, sent, _)| taken.since(probe, sent));
             let since = match (receipt_since, &held) {
                 (Some(receipt), Some((_, at, _))) => Some(receipt.min(*at)),
                 (Some(receipt), None) => Some(receipt),
@@ -672,11 +685,11 @@ async fn run_flow(
                         }
                         receipt => receipt?.context("peer stream closed")?,
                     };
-                    let (expected, sent_at, covered) = confirm.take().context("unexpected peer receipt")?;
+                    let (expected, sent_at, covered) =
+                        confirms.pop_front().context("unexpected peer receipt")?;
                     ensure!(receipt.sequence == expected, "peer receipt is out of order");
                     traffic.observe_rtt(peer, Instant::now() - sent_at);
-                    // Batches after the probe stay unconfirmed.
-                    unconfirmed -= covered;
+                    confirmed_messages = covered;
                     if !healthy {
                         report(events, peer, false, true).await;
                         healthy = true;
@@ -700,7 +713,7 @@ async fn run_flow(
                     carry = Some(message);
                 }
                 // The stream took a batch: look at the deadline again.
-                _ = taken.notify.notified(), if confirm.is_some() => {}
+                _ = taken.notify.notified(), if !confirms.is_empty() => {}
                 _ = tokio::time::sleep_until(deadline), if since.is_some() => {
                     anyhow::bail!("peer stream made no progress");
                 }
@@ -715,34 +728,20 @@ async fn run_flow(
             unsupported = status.code() == tonic::Code::Unimplemented;
         }
     }
+    let lost = (sent_messages - confirmed_messages
+        + usize::from(carry.is_some())
+        + usize::from(snapshot.is_some()))
+    .max(1);
     match result {
         Ok(()) => FlowEnd::Closed,
         Err(_) if unsupported => {
             // Raft sends the lost messages again, on the old stream.
-            failed(
-                events,
-                peer,
-                messages,
-                snapshot.is_some(),
-                (unconfirmed + usize::from(carry.is_some()) + usize::from(snapshot.is_some()))
-                    .max(1),
-                traffic,
-            )
-            .await;
+            failed(events, peer, messages, snapshot.is_some(), lost, traffic).await;
             FlowEnd::Unsupported(None)
         }
         Err(error) => {
             tracing::debug!(peer, %error, "peer stream failed");
-            failed(
-                events,
-                peer,
-                messages,
-                snapshot.is_some(),
-                (unconfirmed + usize::from(carry.is_some()) + usize::from(snapshot.is_some()))
-                    .max(1),
-                traffic,
-            )
-            .await;
+            failed(events, peer, messages, snapshot.is_some(), lost, traffic).await;
             FlowEnd::Failed
         }
     }
