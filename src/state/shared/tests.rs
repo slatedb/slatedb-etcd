@@ -1673,11 +1673,8 @@ async fn a_cold_small_read_fetches_one_disk_cache_part() {
     let block = cached.get_opts(&path, read(5 * 1024 * 1024)).await.unwrap();
     assert_eq!(block.bytes().await.unwrap().len(), 4096);
     let fetched = faults.read_bytes.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(
-        fetched,
-        super::DISK_CACHE_PART_BYTES as u64,
-        "bytes fetched for one block"
-    );
+    // 256 KiB, not SlateDB's 4 MiB default.
+    assert_eq!(fetched, 256 * 1024, "bytes fetched for one block");
     let again = cached
         .get_opts(&path, read(5 * 1024 * 1024 + 8192))
         .await

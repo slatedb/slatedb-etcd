@@ -1168,9 +1168,11 @@ const DISK_CACHE_FILES: usize = 64;
 
 /// Bytes of one cached SST part. A read that misses fetches its whole aligned part. A point read
 /// needs one 4 KiB block and, when the meta cache misses, the SST index. SlateDB's 4 MiB default
-/// made a cold Get read about 1.7 MB from the store at 10M keys. Scans read 1 MiB ahead, so a
-/// part of 256 KiB still serves them in a few requests. Part file names hold the part size, so
-/// parts of an older size are never read as this size; the cache evicts them by age.
+/// made a cold Get read about 1.7 MB from the store at 10M keys. A Range scan reads up to 256 KiB
+/// ahead and the startup key index scan 1 MiB, so a scan still needs few parts. A read that
+/// crosses a part boundary fetches both parts. Part file names hold the part size, so parts of
+/// an older size are never read as this size; the cache evicts them by age. After an upgrade
+/// from 4 MiB parts the cache starts cold: the first restart reads like one without a cache.
 const DISK_CACHE_PART_BYTES: usize = 256 * 1024;
 
 /// The directory of the SST disk cache in the data directory.
