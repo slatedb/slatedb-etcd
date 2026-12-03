@@ -1189,8 +1189,6 @@ impl Node {
             .or_else(|| self.options.peers.get(&id))
     }
 
-    /// Return true when the overlay is over the soft limit. The leader then rejects client
-    /// proposals. `ViewCheckpoint` entries are exempt.
     /// Log once when the overlay reaches its warning threshold, and once when it falls back.
     /// The overlay grows while checkpoints are slow, as with a slow or failing object store,
     /// so the warning comes before the leader rejects writes at `overlay_max_bytes`.
@@ -1234,6 +1232,8 @@ impl Node {
             .set_overlay_warning(threshold, self.overlay_warned);
     }
 
+    /// Return true when the overlay is over the soft limit. The leader then rejects client
+    /// proposals. `ViewCheckpoint` entries are exempt.
     pub(super) fn overlay_full(&self) -> bool {
         let (_, _, bytes) = self.state.view;
         bytes > self.options.overlay_max_bytes
