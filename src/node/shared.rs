@@ -1191,7 +1191,7 @@ impl Node {
 
     /// Log once when the overlay reaches its warning threshold, and once when it falls back.
     /// The overlay grows while checkpoints are slow, as with a slow or failing object store,
-    /// so the warning comes before the leader rejects writes at `overlay_max_bytes`.
+    /// so the warning comes before client writes wait at `overlay_max_bytes`.
     pub(super) fn check_overlay_warning(&mut self) {
         let limit = self.options.overlay_max_bytes;
         let threshold = super::warning_bytes(limit, self.options.overlay_warning_fraction);
@@ -1208,8 +1208,7 @@ impl Node {
                     applied = self.state.applied,
                     "The overlay reached its warning threshold: this member's base lags. \
                      Checkpoints may be slow (check the object store and the leader's writer), \
-                     or this member cannot open them; the leader rejects writes above \
-                     --overlay-max-bytes"
+                     or this member cannot open them; client writes wait above --overlay-max-bytes"
                 );
             }
             Some(threshold)
@@ -1232,8 +1231,8 @@ impl Node {
             .set_overlay_warning(threshold, self.overlay_warned);
     }
 
-    /// Return true when the overlay is over the soft limit. The leader then rejects client
-    /// proposals. `ViewCheckpoint` entries are exempt.
+    /// Return true when the overlay is over the soft limit. New client writes then wait, and
+    /// membership changes fail. `ViewCheckpoint` entries and lease expiry are exempt.
     pub(super) fn overlay_full(&self) -> bool {
         let (_, _, bytes) = self.state.view;
         bytes > self.options.overlay_max_bytes
@@ -1385,7 +1384,9 @@ impl Node {
     /// leader and its writer keeps retrying. See `Handoff::step`.
     pub(super) fn tick_writer_health(&mut self) {
         let leader = self.raw.raft.state == StateRole::Leader;
-        let wait = TICK * HANDOFF_TIMEOUTS * self.raw.raft.election_timeout() as u32;
+        let wait = self.options.raft_timing.tick()
+            * HANDOFF_TIMEOUTS
+            * self.raw.raft.election_timeout() as u32;
         let paused = self.worker.control.paused();
         let held = self.apply_held_at.is_some() || paused.is_some();
         let (term, transferee) = (self.raw.raft.term, self.raw.raft.lead_transferee);

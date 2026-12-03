@@ -24,11 +24,15 @@ x-member: &member
   entrypoint:
     - /bin/sh
     - -c
-    - exec slatedb-etcd --id "$$0" --listen "127.0.0.1:$$1" $$MEMBER_FLAGS
+    - >-
+      exec slatedb-etcd --id "$$0" --listen "127.0.0.1:$$1"
+      --listen-metrics-urls "http://127.0.0.1:$$2" $$MEMBER_FLAGS
 
 services:
   rustfs:
     image: rustfs/rustfs:1.0.6
+    ports:
+      - 127.0.0.1:9090:9090
     environment:
       RUSTFS_ACCESS_KEY: slatedb-demo
       RUSTFS_SECRET_KEY: slatedb-demo-secret
@@ -60,18 +64,34 @@ services:
 
   member-1:
     <<: *member
-    command: ["1", "2379"]
+    command: ["1", "2379", "2390"]
     volumes: [member-1:/data]
 
   member-2:
     <<: *member
-    command: ["2", "2381"]
+    command: ["2", "2381", "2391"]
     volumes: [member-2:/data]
 
   member-3:
     <<: *member
-    command: ["3", "2383"]
+    command: ["3", "2383", "2392"]
     volumes: [member-3:/data]
+
+  # Optional: scrape all three members with Prometheus.
+  # Start it with `docker compose --profile metrics up -d`.
+  prometheus:
+    profiles: [metrics]
+    image: prom/prometheus:v3.16.0
+    network_mode: service:rustfs
+    restart: unless-stopped
+    depends_on: [member-1, member-2, member-3]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.listen-address=0.0.0.0:9090
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus:/prometheus
 
   # Optional: run Kubernetes (k3s) with this cluster as its datastore.
   # Start it with `docker compose --profile kubernetes up -d`.
@@ -94,6 +114,7 @@ services:
 
 volumes:
   k3s:
+  prometheus:
   rustfs:
   member-1:
   member-2:

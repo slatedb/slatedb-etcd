@@ -436,8 +436,8 @@ The owner takes no Ready while the queue holds 64 jobs, 1024 Readys, 16 MiB of e
 deferred messages, and read contexts, or 64 MiB of snapshots. raft-rs keeps a 56-byte record for
 each Ready until `on_persist_ready`, so the Ready limit bounds that memory. Ready jobs alone do
 not fill the 64 job slots. At any limit, a leader sends no heartbeat until the log worker
-completes the job that fills the queue. One heartbeat Ready for each 100 ms tick reaches the
-Ready limit in 102 seconds. Proposals and messages also make Readys, so the limit sets no time.
+completes the job that fills the queue. One heartbeat Ready for each default 100 ms tick reaches
+the Ready limit in 102 seconds. Proposals and messages also make Readys, so the limit sets no time.
 
 Each fetch carries a cache generation. Overwrite, compaction, and snapshot replacement advance it.
 The owner discards results from old generations before they can enter the cache.
@@ -711,8 +711,12 @@ That entry sets a new generation, so an older expiry has no effect on the renewe
 Lease metadata, attached key deletion, Watch events, and the apply marker commit together.
 Followers do not expire leases from their local clocks. SlateDB TTL does not control leases.
 
-The minimum TTL is two seconds. A new leader gives each surviving lease its full granted TTL
-plus the longest election timeout, two seconds by default. etcd's Promote adds the same extension.
+The minimum TTL is etcd's `minTTL`, 1.5 election timeouts in whole ticks rounded up to seconds,
+but never below two seconds. The proposer raises a shorter grant, so apply does not depend on a
+member's flags; a leader renews a shorter stored lease for the minimum. A new leader gives each
+surviving lease its full granted TTL plus twice the election timeout, the longest randomized
+election timeout: two seconds by default. etcd's Promote adds one election timeout; the second one
+covers a follower whose randomized timeout is the longest.
 Local renewals are lost on leader change. The service does not checkpoint remaining TTL.
 A renewal is cancelled if apply reaches its proof index more than that extension after the proof.
 The old leader therefore cannot promise a deadline later than the one the next leader sets.

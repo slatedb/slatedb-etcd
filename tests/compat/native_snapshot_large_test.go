@@ -20,6 +20,8 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/snapshot"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // processMemory returns the current and peak resident set size of a process in bytes. It reads
@@ -54,6 +56,19 @@ func putRetrying(ctx context.Context, api *clientv3.Client, key, value string) (
 			return response, err
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// defragmentRetrying runs Defragment until it succeeds. On a busy host the compaction of a large
+// state can outlast the server's wait; the server then returns Unavailable, and the job goes on,
+// so a retry finds less to do.
+func defragmentRetrying(ctx context.Context, api *clientv3.Client, endpoint string) error {
+	for {
+		_, err := api.Defragment(ctx, endpoint)
+		if status.Code(err) != codes.Unavailable {
+			return err
+		}
+		time.Sleep(time.Second)
 	}
 }
 
@@ -92,13 +107,19 @@ func TestNativeSnapshotStreamsLargeState(t *testing.T) {
 	stream.Close()
 
 	// Flush the loaded rows first. The save would otherwise also pay for that memtable flush.
-	_, err = source.http(1, "/checkpoint", map[string]any{})
+	// On a busy host the checkpoint can outlast its wait and return 503; it is retryable.
+	for {
+		_, err = source.http(1, "/checkpoint", map[string]any{})
+		if err == nil || !strings.HasPrefix(err.Error(), "HTTP 503") || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
 	require.NoError(t, err)
 	// Compact them too. Background compactions of the loaded rows hold their SST upload buffers in
 	// memory, about 100 MiB on S3, and would count against the save (#157). Defragment returns
 	// after the data is one sorted run, so no compaction runs during the save.
-	_, err = api.Defragment(ctx, source.addresses[0])
-	require.NoError(t, err)
+	require.NoError(t, defragmentRetrying(ctx, api, source.addresses[0]))
 	save := func(name string) (string, time.Duration) {
 		file := filepath.Join(t.TempDir(), name)
 		started := time.Now()

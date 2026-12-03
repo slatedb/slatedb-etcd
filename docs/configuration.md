@@ -81,6 +81,31 @@ reserve CPUs for other processes. Log I/O uses a separate thread. Embedded serve
 runtime. More workers can increase task handoffs. Measure the target workload before changing this
 setting.
 
+## Raft timing
+
+| Flag | Meaning and default |
+| --- | --- |
+| `--heartbeat-interval` | Heartbeat interval in milliseconds, and the Raft tick; 100 by default. |
+| `--election-timeout` | Election timeout in milliseconds; 1000 by default. |
+
+The flags follow etcd: both are positive, the election timeout is at least five heartbeat
+intervals and at most 50 s, and the election timeout counts whole ticks, rounded down. Set the
+heartbeat near the round-trip time between members and the election timeout to about ten
+heartbeats.
+
+Give every member the same values. The lease extension of a new leader must cover a renewal that
+the old leader finished late, and each member derives both from its own flags. While members
+differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
+election timeout can promise more TTL than a new leader grants.
+
+The minimum lease TTL is etcd's: 1.5 election timeouts counted in whole ticks (the half tick is
+dropped), times the heartbeat, then rounded up to whole seconds. It is never below two seconds;
+etcd grants one second when its minimum is one. Leases stored with a shorter TTL, for example
+under a shorter election timeout, renew for the minimum. A new leader extends each inherited
+lease by twice the election timeout, the longest randomized election timeout. The writer handoff
+aborts a transfer that Raft still holds after two election timeouts; see
+[shared state](shared-state.md). ReadIndex retries stay on the 100 ms member tick.
+
 ## Watch progress
 
 Use `--watch-progress-notify-interval` to set the interval for idle watches with progress enabled.
@@ -118,8 +143,11 @@ benchmark against RustFS, the disk cache raised throughput from about 2k to 14k 
 that holds the read set raised it to about 27k ops/s.
 
 The budget is per member, on the volume of the data directory. Leave space for the Raft log
-beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
-it does not delete the files that are already in `sst-cache`.
+beside it. The cache stores SSTs in parts of 256 KiB, and a read that misses fetches each missing
+part whole: one part, or two when the read crosses a part boundary. Parts cached by a release with
+another part size are not used and age out of the cache, so the first start after such an upgrade
+reads like a start without a cache. The cache keeps at most 64 part files open. A budget of zero
+stops the caching, but it does not delete the files that are already in `sst-cache`.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.

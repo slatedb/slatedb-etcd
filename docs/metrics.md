@@ -136,12 +136,10 @@ change when a backup starts or ends, and every 100 ms while one streams.
 - A clock lag that lasts means that the clock of the new leader is behind the stored writer
   time, as after a leader with a fast clock. Writes continue at the stored time. Check NTP on
   each host. See [Clocks](shared-state.md#clocks).
-- Overlay bytes near `--overlay-max-bytes` mean that checkpoints are slow. The leader then
-  rejects proposals. `slatedb_etcd_shared_overlay_warning` turns 1 at
-  `--overlay-warning-fraction` of the limit, and the member logs a warning once; it clears below
-  95 % of the threshold. The member samples the overlay on each 100 ms tick, so with a limit not
-  much larger than one write, writes can be rejected before the warning shows. A slow or failing
-  object store is the usual cause.
+- Overlay bytes near `--overlay-max-bytes` mean that checkpoints are slow. New client writes then
+  wait, and fail with "too many requests" after 5 s. A slow or failing object store is the usual
+  cause. `slatedb_etcd_shared_overlay_warning` turns 1 at `--overlay-warning-fraction` of the
+  limit, and the member logs a warning once. It clears below 95 % of the threshold.
 - Backup bytes near `--overlay-max-bytes` mean that a backup client reads slowly. New backups then
   fail, and the oldest one ends. See [backups](shared-state.md#backups).
 - A growing checkpoint count means growing storage. With the default `fenced`, a member pins

@@ -88,6 +88,18 @@ See [Kubernetes status](#kubernetes) for what we test and what is missing.
 
 [k3s]: https://k3s.io
 
+### Monitor it with Prometheus
+
+The `metrics` profile starts Prometheus and scrapes all three members every five seconds:
+
+```sh
+docker compose --profile metrics up -d
+```
+
+Open <http://127.0.0.1:9090> and query `etcd_server_has_leader`.
+The result has one series for each member. Stop the profile with `docker compose down`.
+See [Prometheus metrics](docs/metrics.md) for the available signals and example queries.
+
 ## Build from source
 
 The [quick start](docs/getting-started.md) has the prerequisites, the RustFS fixture, and one-

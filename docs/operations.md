@@ -82,7 +82,7 @@ Alert on `slatedb_etcd_quota_warning`. Then check which `slatedb_etcd_logical_si
 kind grows. Compaction frees `history` and `watch_journal` bytes, not `current` bytes.
 
 Alert on `slatedb_etcd_shared_overlay_warning`. The overlay holds the writes that no checkpoint
-covers yet, so it grows while the object store is slow or failing. The leader rejects writes once
+covers yet, so it grows while the object store is slow or failing. Client writes wait once
 the overlay passes `--overlay-max-bytes`; the warning comes at `--overlay-warning-fraction` of it,
 0.5 by default. Then check object store access, the leader's writer faults
 (`slatedb_etcd_shared_writer_consecutive_failures`), and its log. Each member measures the overlay

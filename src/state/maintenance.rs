@@ -95,6 +95,7 @@ impl StateMachine {
         let mut batch = WriteBatch::new();
         let mut alarms = self.alarms.clone();
         let result = self.auth.admin(credentials).and_then(|()| match command {
+            // Log entries from before `EtcdAlarm`: member ID 0 and AlarmType NONE match any.
             Command::Alarm(request) => {
                 use alarm_request::AlarmAction;
                 let matches = |a: &AlarmMember| {
@@ -119,6 +120,42 @@ impl StateMachine {
                     selected
                 } else {
                     alarms.iter().filter(|a| matches(a)).cloned().collect()
+                };
+                Ok(json!({"header": mvcc::header(self.revision), "alarms": response}))
+            }
+            Command::EtcdAlarm(request) => {
+                use alarm_request::AlarmAction;
+                // etcd keys each alarm by its type and member. Get filters by type only, and
+                // AlarmType NONE selects all types. Activate and Deactivate act on the exact
+                // member and type; member ID 0 is a member ID like any other.
+                let exact =
+                    |a: &AlarmMember| a.member_id == request.member_id && a.alarm == request.alarm;
+                let response: Vec<AlarmMember> = match AlarmAction::try_from(request.action) {
+                    Ok(AlarmAction::Get) => alarms
+                        .iter()
+                        .filter(|a| request.alarm == 0 || a.alarm == request.alarm)
+                        .cloned()
+                        .collect(),
+                    // etcd ignores an activation without an alarm type.
+                    Ok(AlarmAction::Activate) if request.alarm == 0 => vec![],
+                    Ok(AlarmAction::Activate) => match alarms.iter().find(|a| exact(a)) {
+                        Some(existing) => vec![*existing],
+                        None => {
+                            let alarm = AlarmMember {
+                                member_id: request.member_id,
+                                alarm: request.alarm,
+                            };
+                            alarms.push(alarm);
+                            vec![alarm]
+                        }
+                    },
+                    Ok(AlarmAction::Deactivate) => match alarms.iter().position(exact) {
+                        Some(index) => vec![alarms.remove(index)],
+                        None => vec![],
+                    },
+                    Err(_) => {
+                        return Err(KvError::new(Code::InvalidArgument, "invalid alarm request"))
+                    }
                 };
                 Ok(json!({"header": mvcc::header(self.revision), "alarms": response}))
             }
@@ -306,7 +343,16 @@ pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::st
     Ok(size)
 }
 
-/// Compact every L0 SST and sorted run into one sorted run, and wait up to 8 s for the end.
+/// The longest wait for the compaction of a Defragment. A Defragment RPC waits up to 60 s, and
+/// the publication of its checkpoint up to 20 s after this.
+const COMPACT_WAIT: Duration = Duration::from_secs(30);
+
+/// The error of a compaction that did not end in time. The job can still finish; a retry then
+/// finds less to compact.
+pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out; retry";
+
+/// Compact every L0 SST and sorted run into one sorted run, and wait up to `COMPACT_WAIT` for the
+/// end.
 /// The compactor of the database writer runs the job. Defragment uses this.
 /// Return the version of the manifest that shows compaction is complete.
 ///
@@ -316,7 +362,7 @@ pub(crate) async fn compact_all(
     admin: &slatedb::admin::Admin,
     allowed: &(dyn Fn() -> Result<()> + Send + Sync),
 ) -> Result<u64> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + COMPACT_WAIT;
     loop {
         let manifest = admin
             .read_manifest(None)
@@ -345,10 +391,7 @@ pub(crate) async fn compact_all(
             .submit_compaction(CompactionSpec::new(sources, destination))
             .await?;
         loop {
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "defragmentation timed out"
-            );
+            ensure!(tokio::time::Instant::now() < deadline, DEFRAGMENT_TIMED_OUT);
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Some(job) = admin.read_compaction(job.id(), None).await? {
                 match job.status() {
@@ -366,10 +409,7 @@ pub(crate) async fn compact_all(
                         {
                             return Ok(manifest.id());
                         }
-                        ensure!(
-                            tokio::time::Instant::now() < deadline,
-                            "defragmentation timed out"
-                        );
+                        ensure!(tokio::time::Instant::now() < deadline, DEFRAGMENT_TIMED_OUT);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     },
                     CompactionStatus::Failed => break,

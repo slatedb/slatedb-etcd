@@ -73,8 +73,8 @@ pub struct ServerConfig {
     pub view_max_age: Duration,
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size, and apply
-    /// waits above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout, and apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: the share of `overlay_max_bytes` that raises the early warning: slow
     /// checkpoints, as with a slow or failing object store. Zero disables it.
@@ -83,6 +83,8 @@ pub struct ServerConfig {
     pub view_retention: crate::state::ViewRetention,
     /// Serve the `/debug` fault controls (partition, delays, log faults). Off by default.
     pub fault_controls: bool,
+    /// etcd's `--heartbeat-interval` and `--election-timeout`. 100 ms and 1 s by default.
+    pub raft_timing: crate::node::RaftTiming,
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
@@ -150,6 +152,7 @@ impl ServerConfig {
             overlay_warning_fraction: DEFAULT_OVERLAY_WARNING_FRACTION,
             view_retention: crate::state::ViewRetention::Fenced,
             fault_controls: false,
+            raft_timing: crate::node::RaftTiming::default(),
             #[cfg(test)]
             now_ms: None,
             #[cfg(test)]
@@ -367,6 +370,7 @@ impl Server {
                 view_retention: config.view_retention,
                 restore,
                 transport,
+                raft_timing: config.raft_timing,
             },
             events.clone(),
         )
