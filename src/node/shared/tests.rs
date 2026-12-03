@@ -1607,6 +1607,15 @@ async fn the_overlay_warning_follows_the_threshold() {
             "{bytes}"
         );
     }
+    // Another fraction and an uneven limit: the threshold rounds up to 251 bytes.
+    node.options.overlay_max_bytes = 1001;
+    node.options.overlay_warning_fraction = 0.25;
+    for (bytes, warned) in [(1, false), (250, false), (251, true)] {
+        node.state.view = (1, 1, bytes);
+        node.tick_shared().unwrap();
+        assert_eq!(node.overlay_warned, warned, "{bytes} bytes");
+        assert_eq!(gauges(&node), (251.0, f64::from(u8::from(warned))));
+    }
     node.options.overlay_warning_fraction = 0.0;
     node.tick_shared().unwrap();
     assert!(!node.overlay_warned);

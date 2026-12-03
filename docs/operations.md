@@ -85,7 +85,9 @@ Alert on `slatedb_etcd_shared_overlay_warning`. The overlay holds the writes tha
 covers yet, so it grows while the object store is slow or failing. The leader rejects writes once
 the overlay passes `--overlay-max-bytes`; the warning comes at `--overlay-warning-fraction` of it,
 0.5 by default. Then check object store access, the leader's writer faults
-(`slatedb_etcd_shared_writer_consecutive_failures`), and its log.
+(`slatedb_etcd_shared_writer_consecutive_failures`), and its log. Each member measures the overlay
+above its own base: a follower that warns while the leader does not cannot open new checkpoints.
+Check that member's `slatedb_etcd_shared_base_applied_index` and its log for checkpoint opens.
 
 Inspect alarms before retrying failed writes. A NOSPACE alarm rejects writes and lease grants.
 Deletion and compaction remain available for cleanup. Disarm the alarm after resolving the cause.
