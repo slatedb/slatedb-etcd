@@ -20,7 +20,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |
 | `--max-learners` | Most learners in the membership; 1 by default, as in etcd. |
-| `--replica` | Run this learner as a read replica: it refuses the write probe, so it is never promoted. See [read replicas](administration.md#read-replicas). |
+| `--replica` | Run as a learner that is never promoted: a [read replica][read-replicas]. |
 | `--enable-fault-controls` | Serve the `/debug` fault controls. Off by default; tests only. |
 
 Without a separate peer listener, the plaintext port also serves trusted diagnostic controls.
@@ -240,3 +240,5 @@ The writer clock follows these rules:
 For example, `RUST_LOG=slatedb_etcd=info,slatedb=warn` reduces storage log volume.
 `PROTOC` selects the build-time protobuf compiler; it is not a server option.
 Test-only environment variables appear in the [test guide](../tests/README.md).
+
+[read-replicas]: administration.md#read-replicas

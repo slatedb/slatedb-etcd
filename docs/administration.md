@@ -78,8 +78,7 @@ A read replica is a learner started with `--replica`. It serves reads and Watch 
 and is never promoted: it answers the leader's write probe with a refusal, so `member promote`
 fails with `FailedPrecondition` whatever its S3 credentials allow. It needs only read access to
 the shared state. Add replicas as learners (raise `--max-learners` on the voters), start each
-with `--join --replica`, and remove one with `member remove` when it is no longer needed. A
-replica copies no data when it joins.
+with `--join --replica`, and remove one with `member remove` when it is no longer needed.
 
 What a client sees on a replica:
 
