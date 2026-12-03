@@ -401,10 +401,10 @@ impl Stream {
                         }
                         Err(status) => return Err(status),
                     };
-                    // A response holds whole revisions within the byte budget, so it stays far
-                    // below the gRPC message limit. One revision alone may exceed the budget.
+                    // A response holds whole revisions up to `MERGE_BYTES`. One revision alone
+                    // may exceed it.
                     let more_size = more.response.encoded_len();
-                    if let Some(full) = response.take_if(|_| size + more_size > PREPARED_BYTES) {
+                    if let Some(full) = response.take_if(|_| size + more_size > MERGE_BYTES) {
                         self.add_prepared(&mut prepared, &mut view, &mut credentials, id, full)
                             .await?;
                     }
@@ -522,15 +522,18 @@ impl Stream {
             } else {
                 resume.next
             };
+            // The first row with an event that the watcher takes, by key range and event type,
+            // as `watch::select` decides.
             let request = &watcher.request;
             let from = rows[floor..]
                 .iter()
                 .find(|(revision, journal)| {
                     *revision >= start
-                        && (!request.range_end.is_empty()
-                            || journal.events.iter().any(|event| {
-                                event.kv.as_ref().is_some_and(|kv| kv.key == request.key)
-                            }))
+                        && journal.events.iter().any(|event| {
+                            event.kv.as_ref().is_some_and(|kv| {
+                                crate::mvcc::contains(&kv.key, &request.key, &request.range_end)
+                            }) && !request.filters.contains(&event.r#type)
+                        })
                 })
                 .map_or(last + 1, |(revision, _)| *revision);
             starts.push((id, from));
@@ -1237,6 +1240,11 @@ impl Prepared {
 /// then sends one response per watcher for the group, not one per revision.
 const MAX_GROUP: usize = 64;
 
+/// The estimated bytes up to which one response takes the events of later revisions. The
+/// output channel holds 32 responses, so it keeps about 4 MiB, as with one response per revision
+/// of up to 128 KiB. A single revision may exceed it, as before.
+const MERGE_BYTES: usize = 128 << 10;
+
 /// Plan entries, one per watcher and row whose events can match, that one chunk of a group
 /// holds. A chunk ends after the row that reaches it. Tests use a small value, so groups go in
 /// several chunks.
@@ -1261,8 +1269,8 @@ struct Resume {
 #[derive(Default)]
 struct Prepare {
     responses: Vec<(i64, Prepared)>,
-    /// The index in `responses` of each watcher's response.
-    slots: HashMap<i64, usize>,
+    /// The index in `responses` of each watcher's latest response, and its estimated bytes.
+    slots: HashMap<i64, (usize, usize)>,
     /// The estimated bytes of `responses`.
     bytes: usize,
 }
@@ -1276,16 +1284,21 @@ impl Prepare {
             return Err(prepared);
         }
         self.bytes += size;
-        match self.slots.entry(id) {
-            std::collections::hash_map::Entry::Occupied(slot) => {
-                self.responses[*slot.get()].1.append(prepared);
+        match self.slots.get_mut(&id) {
+            Some((at, merged)) if *merged + size <= MERGE_BYTES => {
+                *merged += size;
+                self.responses[*at].1.append(prepared);
             }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(self.responses.len());
+            _ => {
+                self.slots.insert(id, (self.responses.len(), size));
                 self.responses.push((id, prepared));
             }
         }
         Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.responses.is_empty()
     }
 
     /// Add the response of a watcher that has no response yet. Return it when it does not fit
@@ -2049,6 +2062,19 @@ mod tests {
         .await;
         f.watch(request(2, "z", 0)).await;
         f.watch(request(3, "q", 0)).await;
+        f.watch(WatchCreateRequest {
+            watch_id: 4,
+            key: "z".into(),
+            range_end: "zz".into(),
+            ..Default::default()
+        })
+        .await;
+        // Watcher 5 takes no Put events, so the group has none for it.
+        f.watch(WatchCreateRequest {
+            filters: vec![0],
+            ..request(5, "z", 0)
+        })
+        .await;
         let batches = [
             f.put("n1", "1").await,
             f.put("x", "1").await,
@@ -2066,14 +2092,17 @@ mod tests {
             chunk: 0,
             next: 4,
             watcher: (1, 2),
-            waiting: vec![2],
+            waiting: vec![2, 4, 5],
         };
         f.stream.resume_group(&rows, previous, last, &resume);
         let start = |f: &Fixture, id: i64| f.stream.watchers[&id].start;
         assert_eq!(start(&f, 1), Some(revision(2)));
         assert_eq!(start(&f, 2), Some(revision(3)));
-        // Watcher 3 has nothing in the group, so it starts after it.
+        // A range watcher resumes at its first matching key, not at the chunk start.
+        assert_eq!(start(&f, 4), Some(revision(3)));
+        // Watchers 3 and 5 take nothing in the group, so they start after it.
         assert_eq!(start(&f, 3), Some(last + 1));
+        assert_eq!(start(&f, 5), Some(last + 1));
         f.close().await;
     }
 

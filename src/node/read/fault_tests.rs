@@ -398,6 +398,11 @@ async fn a_failed_feed_read_resumes_each_watcher_without_a_gap() {
     }
     failed_read(&faults).await;
     faults.set(0);
+    // A linearizable read waits until this member applied the last Put, so the progress goal
+    // covers it.
+    let last = revisions.last().unwrap().1;
+    let read = kv.range(range("k0", "", false)).await.unwrap().into_inner();
+    assert!(read.header.unwrap().revision >= last);
     requests
         .send(watch_request(RequestUnion::ProgressRequest(
             Default::default(),
@@ -412,6 +417,10 @@ async fn a_failed_feed_read_resumes_each_watcher_without_a_gap() {
             .expect("the watch failed")
             .expect("the watch ended");
         if reply.watch_id == -1 {
+            assert!(
+                reply.header.unwrap().revision >= last,
+                "an early progress reply"
+            );
             break;
         }
         for event in &reply.events {
