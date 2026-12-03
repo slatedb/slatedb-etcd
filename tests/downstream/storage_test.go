@@ -108,7 +108,15 @@ func backend(t *testing.T, kind string, progress time.Duration) *clientv3.Client
 				require.NoError(t, err)
 				cmd.Stdout, cmd.Stderr = log, log
 				require.NoError(t, cmd.Start())
-				t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait(); log.Close() })
+				t.Cleanup(func() {
+					cmd.Process.Kill()
+					cmd.Wait()
+					log.Close()
+					if t.Failed() {
+						data, _ := os.ReadFile(log.Name())
+						t.Logf("node %d: %s", i+1, data[max(0, len(data)-16000):])
+					}
+				})
 			}
 		}
 	}
