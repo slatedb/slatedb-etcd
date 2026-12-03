@@ -1084,7 +1084,7 @@ impl Service {
 
     async fn watch_stream(
         &self,
-        mut input: tonic::Streaming<WatchRequest>,
+        input: tonic::Streaming<WatchRequest>,
         tx: &Output,
         require_leader: bool,
         credentials: crate::auth::Credentials,
@@ -1126,6 +1126,7 @@ impl Service {
         // After the client closes its side, the stream answers every request that it read and
         // keeps delivering events, as etcd does, until the client stops reading.
         let mut closed = false;
+        let (mut requests, _reader) = read_ahead(input);
         loop {
             while pending.is_none() {
                 match stream.next_waiting() {
@@ -1179,7 +1180,11 @@ impl Service {
                         stream.acknowledge(create).await?;
                     }
                 }
-                message = input.message(), if !closed => {
+                received = requests.recv(), if !closed => {
+                    let Some((message, _budget)) = received else {
+                        closed = true;
+                        continue;
+                    };
                     let Some(message) = message? else {
                         closed = true;
                         continue;
@@ -1220,6 +1225,55 @@ impl Service {
             }
         }
     }
+}
+
+/// Request bytes that the reader of a stream holds before the stream loop takes them.
+const READ_AHEAD_BYTES: usize = 1 << 20;
+
+type ReadAhead = (
+    Result<Option<WatchRequest>, Status>,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
+
+/// Aborts the request reader of a stream when the stream ends.
+struct Reader(tokio::task::JoinHandle<()>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read the requests of a stream as they arrive, in order, also while the stream loop sends
+/// replies or waits for a barrier. So a client's pipeline does not wait in the HTTP/2 receive
+/// buffers, where h2 would close the connection. At most `READ_AHEAD_BYTES` of requests wait
+/// for the loop, plus one; then the reader stops reading. Each request carries its share of the
+/// budget until the loop drops it.
+fn read_ahead(
+    mut input: tonic::Streaming<WatchRequest>,
+) -> (mpsc::UnboundedReceiver<ReadAhead>, Reader) {
+    let budget = Arc::new(tokio::sync::Semaphore::new(READ_AHEAD_BYTES));
+    let (requests, received) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        loop {
+            let message = input.message().await;
+            let permit = match &message {
+                Ok(Some(request)) => {
+                    let size = request.encoded_len().clamp(1, READ_AHEAD_BYTES) as u32;
+                    match budget.clone().acquire_many_owned(size).await {
+                        Ok(permit) => Some(permit),
+                        Err(_) => return,
+                    }
+                }
+                _ => None,
+            };
+            let end = !matches!(message, Ok(Some(_)));
+            if requests.send((message, permit)).is_err() || end {
+                return;
+            }
+        }
+    });
+    (received, Reader(task))
 }
 
 async fn send(tx: &Output, response: WatchResponse) -> Result<(), Status> {
@@ -2218,14 +2272,15 @@ mod tests {
     }
 
     /// Waiting creates are also bounded by their bytes: the create past 4 MiB ends the stream.
+    /// A create that waits for the barrier counts, and a Cancel gives its bytes back.
     #[tokio::test]
     async fn waiting_creates_are_bounded_by_bytes() {
-        let mut f = Fixture::new().await;
-        // A progress reply waits, so every create queues.
-        f.stream.progress = Some(f.stream.position);
         // Four creates fit in 4 MiB with their framing; a fifth does not.
         let key = "k".repeat((1 << 20) - 1024);
-        for id in 1..=4 {
+        let mut f = Fixture::new().await;
+        let first = f.stream.decide(request(1, &key, 0));
+        f.stream.batch_creates(first);
+        for id in 2..=4 {
             assert!(f
                 .stream
                 .hold_create(request(id, &key, 0))
@@ -2236,6 +2291,21 @@ mod tests {
             panic!("the create past the byte bound was queued");
         };
         assert_eq!(status.code(), tonic::Code::Unavailable);
+        f.close().await;
+        // A Cancel of the create in the barrier frees room for one more.
+        let mut f = Fixture::new().await;
+        let first = f.stream.decide(request(1, &key, 0));
+        f.stream.batch_creates(first);
+        for id in 2..=4 {
+            assert!(f
+                .stream
+                .hold_create(request(id, &key, 0))
+                .unwrap()
+                .is_none());
+        }
+        f.stream.cancel(1).await.unwrap();
+        assert!(f.stream.hold_create(request(5, &key, 0)).unwrap().is_none());
+        assert!(f.stream.hold_create(request(6, &key, 0)).is_err());
         f.close().await;
     }
 

@@ -31,11 +31,13 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 	require.NoError(t, err)
 	// Read while sending, so neither side waits on flow control.
 	responses := make(chan *pb.WatchResponse, 2*watchers)
+	var recvErr error
 	go func() {
 		defer close(responses)
 		for {
 			response, err := stream.Recv()
 			if err != nil {
+				recvErr = err
 				return
 			}
 			responses <- response
@@ -45,14 +47,21 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 		t.Helper()
 		select {
 		case response, ok := <-responses:
-			require.True(t, ok, "watch stream ended")
+			require.True(t, ok, "watch stream ended: %v", recvErr)
 			return response
 		case <-ctx.Done():
 			t.Fatal("no watch response")
 			return nil
 		}
 	}
-	send := func(r *pb.WatchRequest) { t.Helper(); require.NoError(t, stream.Send(r)) }
+	send := func(r *pb.WatchRequest) {
+		t.Helper()
+		if err := stream.Send(r); err != nil {
+			// Send returns io.EOF when the stream ended; Recv holds the status.
+			_, recv := stream.Recv()
+			require.NoError(t, err, "stream status: %v", recv)
+		}
+	}
 	key := func(id int64) string { return fmt.Sprintf("%s%d", prefix, id) }
 	// Even IDs watch the prefix. Odd IDs watch their own key. The client pipelines every
 	// create, as etcd allows.

@@ -871,8 +871,9 @@ stop until apply passes those entries, and the entries apply on the committed pa
 A Watch page that fails for a transient or missing object runs again on a new view. Each
 watcher resumes at its own next revision, so no revision is lost. The first retry runs at once,
 and later retries in a row wait from 100 ms up to 5 s. A corrupt page ends the stream with
-`DataLoss`. The stream reads one catch-up page at a time between its other work. So a Cancel, a
-closed client, or a closed request stream still ends the work while the store fails.
+`DataLoss`. The stream reads one catch-up page at a time between its other work. So a Cancel
+or a closed client still ends the work while the store fails. A client that only closes its
+request side keeps the watch, and gets its events once the store recovers.
 
 A progress request follows etcd in one case: a watcher of the stream that asked for a start
 revision above the current revision drops it, with no reply. A watcher with no start revision
@@ -900,6 +901,13 @@ side, the stream answers the requests that it read and keeps serving its watches
 and storage catch-up alike, as etcd does, until the client stops reading. At most 16,384
 creates, or 4 MiB of create requests, wait in a barrier or in the queue. One more ends the
 stream with `Unavailable`, and the client resumes its watches on a new stream.
+
+A reader task takes each stream's requests as they arrive, up to 1 MiB ahead of the stream, so
+they do not wait in the HTTP/2 buffers. HTTP/2 connections use a 16 MiB window. The h2 library
+closes a connection whose unread small DATA frames cost more than half of that window, about
+38,000 tiny frames; the reader keeps far fewer unread. A client that floods more small frames
+than that while the server cannot read, for example on many streams of one connection at once,
+can still lose the connection; etcd has no such limit.
 
 ### Writer faults
 
