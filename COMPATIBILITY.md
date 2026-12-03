@@ -107,6 +107,8 @@ Mixed binary versions, rolling upgrades, and downgrades are not supported.
 Use `--restore-snapshot` for native backups; `etcdutl` cannot restore them.
 Save a backup with `etcdctl snapshot save` or the
 [native export tool](docs/operations.md#backups-and-restoration).
+A Watch response can hold events of several revisions, as etcd sends to a watcher that catches
+up; its header names the newest one. A stream that falls behind then sends fewer responses.
 A Watch create that comes while a progress reply waits waits behind it. A Cancel of such a create
 returns only Canceled, where etcd returns Created and then Canceled. This matters only to
 clients that pick their own watch IDs. See [Shared state](docs/shared-state.md).
