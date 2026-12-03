@@ -492,6 +492,8 @@ async fn a_failed_feed_read_stops_only_its_watcher() {
     let fresh = put("kz").await;
     let other = put("y").await;
     let overwrite = put("k0").await;
+    // The feed read of the overwrite's previous value fails before the fault clears.
+    failed_read(&faults).await;
     let mut seen: Vec<(i64, i64)> = vec![];
     while !(seen.contains(&(1, fresh)) && seen.contains(&(2, other))) {
         let reply = reply(&mut stream).await;
