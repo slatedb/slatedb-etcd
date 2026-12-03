@@ -15,6 +15,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+        replica: false,
         join: false,
         quota_bytes: 0,
         quota_warning_fraction: 0.0,
@@ -2199,6 +2200,25 @@ async fn an_expired_lease_is_not_renewed_before_its_expire_entry_applies() {
     assert!(node.state.leases.contains_key(&8));
     assert_eq!(node.lease_clock.expiring(), 0);
     assert_eq!(keep_alive(&mut node, 7).await.unwrap(), 0);
+}
+
+/// Above the overlay soft limit, client writes wait, but an expired lease is still proposed and
+/// applied. Its keys must not stay visible until a base switch frees the overlay.
+#[tokio::test]
+async fn a_lease_expires_while_the_overlay_holds_client_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    grant_lease(&mut node, 7, 60).await;
+    let last = node.raw.raft.raft_log.last_index();
+    let (base, checkpoint, _) = node.state.view;
+    node.state.view = (base, checkpoint, node.options.overlay_max_bytes + 1);
+    assert!(node.clients_backlogged());
+    node.lease_clock
+        .set_deadline(7, Instant::now() - Duration::from_millis(1));
+    node.expire_leases().unwrap();
+    assert_eq!(node.raw.raft.raft_log.last_index(), last + 1);
+    commit_with_peer(&mut node).await;
+    assert!(!node.state.leases.contains_key(&7));
 }
 
 #[tokio::test]

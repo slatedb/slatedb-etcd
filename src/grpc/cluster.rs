@@ -37,7 +37,7 @@ impl Service {
                 self.forward_unary(error.leader_id, path, request.into_inner(), &credentials)
                     .await?
             }
-            Err(error) => return Err(Status::unavailable(error.error)),
+            Err(error) => return Err(node_status(error, "")),
         };
         Ok(Response::new(response))
     }
