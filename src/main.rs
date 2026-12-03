@@ -172,9 +172,11 @@ struct Args {
     /// State cache budget for SST data blocks, in bytes.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     state_block_cache_bytes: u64,
-    /// State cache budget for SST indexes, filters, and stats, in bytes.
-    #[arg(long, default_value_t = 64 * 1024 * 1024)]
-    state_meta_cache_bytes: u64,
+    /// State cache budget for SST indexes, filters, and stats, in bytes. Default: 1/16 of the
+    /// memory limit (cgroup or host), between 64 MiB and 4 GiB. The cache grows with the SST data
+    /// up to this budget.
+    #[arg(long)]
+    state_meta_cache_bytes: Option<u64>,
     /// Budget for SST parts cached on local disk under `<data-dir>/sst-cache`, in bytes. New SSTs
     /// go to the cache when they are written. Zero disables the disk cache.
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
@@ -292,7 +294,9 @@ async fn run(args: Args) -> Result<()> {
         },
         state_cache: slatedb_etcd::state::StateCache {
             block_bytes: args.state_block_cache_bytes,
-            meta_bytes: args.state_meta_cache_bytes,
+            meta_bytes: args
+                .state_meta_cache_bytes
+                .unwrap_or_else(slatedb_etcd::state::auto_meta_cache_bytes),
             disk_bytes: args.state_disk_cache_bytes,
         },
         quota_bytes: args.quota_backend_bytes,
@@ -313,8 +317,14 @@ async fn run(args: Args) -> Result<()> {
         fault_controls: args.enable_fault_controls,
         raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
     };
+    let meta_cache_bytes = config.state_cache.meta_bytes;
     let mut server = Server::start(config).await?;
-    tracing::info!(node = args.id, listen = %server.client_addr(), "Node started");
+    tracing::info!(
+        node = args.id,
+        listen = %server.client_addr(),
+        meta_cache_bytes,
+        "Node started"
+    );
     tokio::select! {
         result = server.wait() => result,
         result = tokio::signal::ctrl_c() => {

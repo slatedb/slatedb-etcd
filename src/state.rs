@@ -137,6 +137,47 @@ impl Default for StateCache {
     }
 }
 
+/// The smallest automatic metadata budget: the fixed default before it scaled.
+const META_CACHE_MIN: u64 = 64 * 1024 * 1024;
+/// The largest automatic metadata budget.
+const META_CACHE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The default budget for SST indexes, filters, and stats: 1/16 of the memory that this process
+/// may use, between 64 MiB and 4 GiB.
+///
+/// SST metadata is about 1.5-2% of SST data. A point read that misses the metadata cache reads
+/// the whole index of its SST, about 1 MB for a 64 MiB SST, so a budget below the metadata makes
+/// cold reads expensive. The cache holds only the metadata of SSTs that exist, so its memory grows
+/// with the data, up to this bound. With 16 GiB, the bound is 1 GiB, enough for about 50 GiB of
+/// SST data.
+pub fn auto_meta_cache_bytes() -> u64 {
+    meta_cache_bytes_for(memory_limit())
+}
+
+fn meta_cache_bytes_for(limit: Option<u64>) -> u64 {
+    limit.map_or(META_CACHE_MIN, |limit| {
+        (limit / 16).clamp(META_CACHE_MIN, META_CACHE_MAX)
+    })
+}
+
+/// The memory this process may use: the cgroup limit when one is set, else the host memory.
+fn memory_limit() -> Option<u64> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let cgroup = read("/sys/fs/cgroup/memory.max")
+        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let host = read("/proc/meminfo").and_then(|info| {
+        let line = info.lines().find(|line| line.starts_with("MemTotal:"))?;
+        let kib = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        Some(kib * 1024)
+    });
+    // A cgroup v1 member without a limit reports a value near u64::MAX.
+    match (cgroup, host) {
+        (Some(cgroup), Some(host)) => Some(cgroup.min(host)),
+        (cgroup, host) => cgroup.or(host),
+    }
+}
+
 impl StateCache {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -615,3 +656,22 @@ fn data_key(key: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod meta_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_meta_cache_default_is_a_bounded_sixteenth_of_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(meta_cache_bytes_for(None), META_CACHE_MIN);
+        assert_eq!(
+            meta_cache_bytes_for(Some(512 * 1024 * 1024)),
+            META_CACHE_MIN
+        );
+        assert_eq!(meta_cache_bytes_for(Some(16 * GIB)), GIB);
+        assert_eq!(meta_cache_bytes_for(Some(32 * GIB)), 2 * GIB);
+        assert_eq!(meta_cache_bytes_for(Some(256 * GIB)), META_CACHE_MAX);
+        assert!(auto_meta_cache_bytes() >= META_CACHE_MIN);
+    }
+}
