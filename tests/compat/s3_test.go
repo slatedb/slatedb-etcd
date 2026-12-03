@@ -161,6 +161,9 @@ func TestS3Recovery(t *testing.T) {
 		before, err := c.http(leader, "/status", nil)
 		require.NoError(t, err)
 		entered, release := proxies[leader].arm("pause")
+		// A failed check must not leave the upload paused for the next subtests.
+		resume := sync.OnceFunc(func() { close(release) })
+		defer resume()
 		done := make(chan error, 1)
 		go func() { _, err := c.http(leader, "/checkpoint", map[string]any{}); done <- err }()
 		waitS3Fault(t, entered)
@@ -169,10 +172,11 @@ func TestS3Recovery(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, before["term"], current["term"])
 		require.Equal(t, "Leader", current["role"])
-		// The base cannot pass a pending upload, so the log is not truncated through it.
-		require.Equal(t, before["snapshot_index"], current["snapshot_index"])
-		require.Equal(t, before["first_log_index"], current["first_log_index"])
-		close(release)
+		// The base cannot pass a pending upload, so the log is not truncated through it. A truncation
+		// for an earlier upload can still end here.
+		require.LessOrEqual(t, current["snapshot_index"], before["applied_index"])
+		require.LessOrEqual(t, current["snapshot_index"], current["shared_state"].(map[string]any)["base_applied_index"])
+		resume()
 		require.NoError(t, <-done)
 		// After the upload, the base passes the writes, and the log truncates through them.
 		require.Eventually(t, func() bool {
@@ -208,8 +212,8 @@ func TestS3Recovery(t *testing.T) {
 		write(leader, leader%3+1, "before-crash", "committed")
 		current, err := c.http(leader, "/status", nil)
 		require.NoError(t, err)
-		require.Equal(t, before["snapshot_index"], current["snapshot_index"])
-		require.Equal(t, before["first_log_index"], current["first_log_index"])
+		require.LessOrEqual(t, current["snapshot_index"], before["applied_index"])
+		require.LessOrEqual(t, current["snapshot_index"], current["shared_state"].(map[string]any)["base_applied_index"])
 		c.stop(leader)
 		<-done
 		proxies[leader].clear()

@@ -73,7 +73,7 @@ impl Service {
                     .await
                     .map_err(|_| Status::deadline_exceeded("etcdserver: maintenance timed out"))??
             }
-            Err(error) => return Err(Status::unavailable(error.error)),
+            Err(error) => return Err(node_status(error, "")),
         };
         Ok(Response::new(response))
     }
@@ -113,11 +113,9 @@ impl maintenance_server::Maintenance for Service {
     }
     async fn alarm(
         &self,
-        mut request: Request<AlarmRequest>,
+        request: Request<AlarmRequest>,
     ) -> Result<Response<AlarmResponse>, Status> {
-        if request.get_ref().action == 1 && request.get_ref().member_id == 0 {
-            request.get_mut().member_id = self.member;
-        }
+        // Like etcd, the request names the member. Member ID 0 is not this member.
         let command = Command::Alarm(*request.get_ref());
         self.maintenance_call(request, command, "/etcdserverpb.Maintenance/Alarm")
             .await

@@ -72,6 +72,36 @@ leader. It reads the checkpoint from S3 to rebuild its key index, which can fill
    then fails with a retryable error and starts the check. Call it again after some seconds.
 5. Use `move-leader ID` when the new voter should become leader.
 
+### Read replicas
+
+A read replica is a learner started with `--replica`. It serves reads and Watch like any learner.
+While it runs with the flag, `member promote` fails with `FailedPrecondition` whatever its S3
+credentials allow. A voter started with the flag stops with an error. A replica needs only read
+access to the shared state.
+
+Add each replica as a learner and start it with `--join --replica`. Each one uses a learner slot.
+Set `--max-learners` on the voters to the number of replicas plus one, so that a new voter can still
+join as a learner. Remove a replica with `member remove`.
+
+What a client sees on a replica:
+
+- Linearizable reads use ReadIndex through the leader and wait for the replica to apply that
+  index, so they are as fresh as on the leader.
+- Serializable reads and Watch use the replica's applied state, which can trail the leader. Its
+  lag is the leader's `etcd_server_proposals_applied_total` minus the replica's.
+  Serializable reads that move between replicas are not monotonic.
+- Writes are forwarded to the leader. The reply waits until the replica has applied the write,
+  so a later read on the same replica sees it.
+
+Clients reach replicas through explicit endpoints: clientv3 auto-sync drops learners. One way is
+a TCP load balancer or a Kubernetes Service per zone over that zone's replicas, with
+`/readyz?exclude=non_learner` as the health check (plain `/readyz` fails on a learner, as in
+etcd), and the clients of the zone (for example kube-apiserver
+`--etcd-servers`) pointed at it.
+
+Each replica adds leader work: its copy of the log and the messages of linearizable reads.
+Measure leader CPU when adding many replicas.
+
 MemberUpdate changes where members dial that peer. As in etcd, a working connection stays open.
 Raft and forwarded requests use the new URL after that connection fails.
 
@@ -94,6 +124,10 @@ NOSPACE alarms reject writes; deletion and compaction can free logical space bef
 
 Physical Compact waits for the MVCC deletion batch to flush to SlateDB.
 Defragment rewrites the current SST set and waits for the replacement manifest.
+It waits up to 30 s for the compaction and 20 s for its checkpoint. A wait that ends first returns
+`Unavailable`, and the compaction goes on. A retry rewrites all the data again, so Defragment cannot
+succeed on a state that takes more than 30 s to rewrite. Background compaction still reclaims space.
+Only stored data that does not decode returns `DataLoss`.
 Neither operation promises immediate filesystem shrinkage. SlateDB retains objects needed by
 checkpoints and reclaims obsolete objects through its own garbage collector.
 
