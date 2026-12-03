@@ -144,11 +144,8 @@ benchmark against RustFS, the disk cache raised throughput from about 2k to 14k 
 that holds the read set raised it to about 27k ops/s.
 
 The budget is per member, on the volume of the data directory. Leave space for the Raft log
-beside it. The cache stores SSTs in parts of 256 KiB, and a read that misses fetches each missing
-part whole: one part, or two when the read crosses a part boundary. Parts cached by a release with
-another part size are not used and age out of the cache, so the first start after such an upgrade
-reads like a start without a cache. The cache keeps at most 64 part files open. A budget of zero
-stops the caching, but it does not delete the files that are already in `sst-cache`.
+beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
+it does not delete the files that are already in `sst-cache`.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.

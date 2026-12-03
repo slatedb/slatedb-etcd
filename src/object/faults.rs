@@ -23,8 +23,6 @@ pub(crate) struct FaultStore {
     /// The paths of puts and copy targets, and of reads, for access tests.
     pub written: std::sync::Mutex<std::collections::BTreeSet<String>>,
     pub read: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// The bytes of every successful read, for read amplification tests.
-    pub read_bytes: std::sync::atomic::AtomicU64,
     /// The put that `DETACH_STATE_PUT` kept.
     detached: std::sync::Mutex<Option<(Path, PutPayload, PutOptions)>>,
 }
@@ -96,7 +94,6 @@ impl FaultStore {
             delay_ms: std::sync::atomic::AtomicU64::new(120),
             written: Default::default(),
             read: Default::default(),
-            read_bytes: Default::default(),
             detached: Default::default(),
         }
     }
@@ -315,10 +312,7 @@ impl ObjectStore for FaultStore {
                 GetResultPayload::Stream(Box::pin(futures::stream::once(async { Ok(garbage) })));
             return Ok(result);
         }
-        let result = self.inner.get_opts(path, options).await?;
-        self.read_bytes
-            .fetch_add(result.range.end - result.range.start, Ordering::SeqCst);
-        Ok(result)
+        self.inner.get_opts(path, options).await
     }
 
     fn delete_stream(
