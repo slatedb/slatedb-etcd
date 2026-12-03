@@ -48,7 +48,7 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use slatedb_etcd::node::LogMemory;
+use slatedb_etcd::node::{LogMemory, RaftTiming};
 use slatedb_etcd::server::{Server, ServerConfig};
 
 static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -146,8 +146,8 @@ struct Args {
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     #[arg(long, default_value = "5m", value_parser = humantime::parse_duration)]
     view_pin_max: std::time::Duration,
-    /// Shared mode: reject client proposals above this overlay size, in bytes. Apply waits
-    /// above twice this size.
+    /// Shared mode: hold new client writes above this overlay size, in bytes, for up to 5 s.
+    /// Apply waits above twice this size.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_MAX_BYTES)]
     overlay_max_bytes: u64,
     /// Shared mode: `fenced` deletes unpinned old view checkpoints, with a known race against a
@@ -160,6 +160,12 @@ struct Args {
     /// Size of one Raft log file. Truncation frees disk space one whole file at a time.
     #[arg(long, default_value_t = slatedb_etcd::storage::DEFAULT_LOG_FILE_BYTES)]
     log_file_bytes: u64,
+    /// Time (in milliseconds) of a heartbeat interval. It is also the Raft tick.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_HEARTBEAT_MS)]
+    heartbeat_interval: u64,
+    /// Time (in milliseconds) for an election to timeout. At least five heartbeat intervals.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_ELECTION_MS)]
+    election_timeout: u64,
     /// Log entry cache budget in bytes.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     log_cache_bytes: usize,
@@ -199,6 +205,10 @@ struct Args {
     /// The most learners that the membership can hold, as etcd's flag. The leader's value applies.
     #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_LEARNERS)]
     max_learners: u32,
+    /// Run as a read replica: a learner that serves reads and Watch and is never promoted. It
+    /// fails the leader's write probe, so `member promote` refuses it.
+    #[arg(long)]
+    replica: bool,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -303,6 +313,7 @@ async fn run(args: Args) -> Result<()> {
         auth_token: args.auth_token,
         strict_reconfiguration: args.strict_reconfig_check,
         max_learners: args.max_learners,
+        replica: args.replica,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
         view_max_age: args.view_max_age,
@@ -310,6 +321,7 @@ async fn run(args: Args) -> Result<()> {
         overlay_max_bytes: args.overlay_max_bytes,
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
+        raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
     };
     let mut server = Server::start(config).await?;
     tracing::info!(node = args.id, listen = %server.client_addr(), "Node started");

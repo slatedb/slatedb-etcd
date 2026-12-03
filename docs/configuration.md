@@ -20,6 +20,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |
 | `--max-learners` | Most learners in the membership; 1 by default, as in etcd. |
+| `--replica` | Run as a learner that is never promoted: a [read replica][read-replicas]. |
 | `--enable-fault-controls` | Serve the `/debug` fault controls. Off by default; tests only. |
 
 Without a separate peer listener, the plaintext port also serves trusted diagnostic controls.
@@ -56,7 +57,13 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 Auth starts disabled. Configure users and roles through the official Auth API before enabling it.
 All members must use the same JWT key pair and token settings.
 The default simple-token lifetime is 300 seconds. Auth changes invalidate existing tokens.
-Certificates are read at startup. Certificate reload is unsupported.
+Certificate and key files reload while the member runs, like etcd. Unlike etcd, the trusted CA files
+also reload. A new connection checks the files at most once per second and loads them again after a
+change. Open connections keep their identity. A file that does not load keeps the previous version
+and logs `cannot reload TLS files`; later checks retry it. New connections that start while a check
+runs use the previous files, so the first peer connection after a rotation can fail once and retry.
+Replace each file with a rename. To rotate the CA, first trust a bundle of the old and new CAs, then
+switch the identities, then drop the old CA.
 Keep client and peer trust roots separate. See [security](../SECURITY.md).
 
 ## Monitoring
@@ -74,6 +81,31 @@ fallback when that count is unavailable. Pin the process with `taskset` or set a
 reserve CPUs for other processes. Log I/O uses a separate thread. Embedded servers use the caller's
 runtime. More workers can increase task handoffs. Measure the target workload before changing this
 setting.
+
+## Raft timing
+
+| Flag | Meaning and default |
+| --- | --- |
+| `--heartbeat-interval` | Heartbeat interval in milliseconds, and the Raft tick; 100 by default. |
+| `--election-timeout` | Election timeout in milliseconds; 1000 by default. |
+
+The flags follow etcd: both are positive, the election timeout is at least five heartbeat
+intervals and at most 50 s, and the election timeout counts whole ticks, rounded down. Set the
+heartbeat near the round-trip time between members and the election timeout to about ten
+heartbeats.
+
+Give every member the same values. The lease extension of a new leader must cover a renewal that
+the old leader finished late, and each member derives both from its own flags. While members
+differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
+election timeout can promise more TTL than a new leader grants.
+
+The minimum lease TTL is etcd's: 1.5 election timeouts counted in whole ticks (the half tick is
+dropped), times the heartbeat, then rounded up to whole seconds. It is never below two seconds;
+etcd grants one second when its minimum is one. Leases stored with a shorter TTL, for example
+under a shorter election timeout, renew for the minimum. A new leader extends each inherited
+lease by twice the election timeout, the longest randomized election timeout. The writer handoff
+aborts a transfer that Raft still holds after two election timeouts; see
+[shared state](shared-state.md). ReadIndex retries stay on the 100 ms member tick.
 
 ## Watch progress
 
@@ -155,7 +187,7 @@ Native backups and `Maintenance.Snapshot` stream from a pinned checkpoint with b
 The image has no size limit, but each row has a 64 MiB limit. The overlay segments that backups
 keep after a base switch count against `--overlay-max-bytes`; see
 [administration](administration.md#maintenance-and-storage).
-A peer snapshot names a checkpoint of the shared database. It copies no data.
+A peer snapshot names a checkpoint of the shared database, not its contents.
 See [log pool accounting](architecture.md#bounded-log-pools) for admission and recovery rules.
 
 ## Automatic compaction
@@ -224,3 +256,5 @@ The writer clock follows these rules:
 For example, `RUST_LOG=slatedb_etcd=info,slatedb=warn` reduces storage log volume.
 `PROTOC` selects the build-time protobuf compiler; it is not a server option.
 Test-only environment variables appear in the [test guide](../tests/README.md).
+
+[read-replicas]: administration.md#read-replicas

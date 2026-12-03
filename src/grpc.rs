@@ -11,9 +11,12 @@ mod auth;
 mod cluster;
 mod forwarding;
 mod health;
+pub(crate) use health::{http_router as health_router, version_router};
 mod lease;
 mod maintenance;
 mod watch;
+#[cfg(test)]
+pub(crate) use watch::{MAX_WAITING_CREATES, PARTIAL_PAGE_STOPS};
 
 use crate::mvcc::{self, Outcome};
 use crate::node::Event;
@@ -202,23 +205,7 @@ impl Service {
 
     // A forwarded result can supply a revision for the next local STM read.
     async fn local_barrier(&self) -> Result<(), Status> {
-        let (tx, rx) = oneshot::channel();
-        self.submit(Event::LinearRead(
-            RequestOp {
-                request: Some(Op::RequestRange(RangeRequest {
-                    key: vec![0],
-                    limit: 1,
-                    ..Default::default()
-                })),
-            },
-            tx,
-        ))?;
-        let timed_out = "etcdserver: local apply timed out; outcome unknown";
-        let value = wait_reply(rx, Duration::from_secs(10), timed_out)
-            .await?
-            .map_err(|e| Status::unavailable(e.error))?;
-        decode::<ResponseOp>(value)?;
-        Ok(())
+        health::read_check(&self.events, false, Duration::from_secs(10)).await
     }
 
     async fn execute(
@@ -266,9 +253,19 @@ impl Service {
             (Err(error), Some((op, credentials))) if error.error == "not leader" => {
                 self.forward_kv(error.leader_id, op, &credentials).await
             }
-            (Err(error), _) => Err(Status::unavailable(format!("etcdserver: {}", error.error))),
+            (Err(error), _) => Err(node_status(error, "etcdserver: ")),
         }
     }
+}
+
+/// The status of a node error. etcd answers a write that it holds too long or cannot queue with
+/// ResourceExhausted "etcdserver: too many requests". The node did not propose it. Other node
+/// errors are Unavailable.
+fn node_status(error: crate::ApiError, prefix: &str) -> Status {
+    if error.error == crate::node::TOO_MANY_REQUESTS {
+        return Status::resource_exhausted(format!("etcdserver: {}", error.error));
+    }
+    Status::unavailable(format!("{prefix}{}", error.error))
 }
 
 /// The deadline error of a request whose outcome the member does not know.
@@ -451,7 +448,7 @@ impl Kv for Service {
                 }
                 result?.into_inner()
             }
-            Err(error) => return Err(Status::unavailable(format!("etcdserver: {}", error.error))),
+            Err(error) => return Err(node_status(error, "etcdserver: ")),
         };
         if let Some(header) = &mut response.header {
             header.member_id = self.member;
@@ -573,5 +570,20 @@ mod tests {
             started.elapsed(),
             crate::node::WIDE_READ_LIMIT + Duration::from_secs(10)
         );
+    }
+
+    /// etcd's ErrGRPCTooManyRequests: a write that the leader held or could not queue.
+    #[test]
+    fn a_held_write_fails_with_etcds_too_many_requests() {
+        let error = |message: &str| crate::ApiError {
+            error: message.into(),
+            leader_id: 1,
+        };
+        let status = node_status(error(crate::node::TOO_MANY_REQUESTS), "");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(status.message(), "etcdserver: too many requests");
+        let status = node_status(error("not leader"), "etcdserver: ");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "etcdserver: not leader");
     }
 }

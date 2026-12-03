@@ -13,7 +13,7 @@ const MAX_WAITING: usize = 8192;
 const MAX_WAITING_BYTES: usize = 2 * log::MAX_BYTES;
 /// etcd returns ErrTooManyRequests when apply falls too far behind. A deferred
 /// proposal that expires was never proposed, so its outcome is known.
-pub(super) const TOO_MANY_REQUESTS: &str = "too many requests";
+pub(crate) const TOO_MANY_REQUESTS: &str = "too many requests";
 
 /// A client reply for a write that has not been proposed yet.
 enum Deferred {
@@ -63,7 +63,6 @@ impl Waiting {
         self.requests.is_empty()
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.requests.len()
     }
@@ -102,10 +101,6 @@ impl Node {
             let _ = response.send(Err(self.error("not leader")));
             return Ok(());
         }
-        if self.pending.len() + self.put_proposals.clients.len() >= 1024 || self.overlay_full() {
-            let _ = response.send(Err(self.error("too many pending requests")));
-            return Ok(());
-        }
         let id = uuid::Uuid::new_v4().to_string();
         let data = RaftCommand::encode_kv(id.clone(), self.options.id, request, credentials);
         if self.must_wait() {
@@ -118,7 +113,7 @@ impl Node {
 
     /// A new write waits behind earlier waiting writes or while capacity is short.
     pub(super) fn must_wait(&mut self) -> bool {
-        !self.waiting_proposals.is_empty() || self.backlogged()
+        !self.waiting_proposals.is_empty() || self.clients_backlogged()
     }
 
     /// Hold an encoded write until capacity returns. Nothing reaches Raft here, so
@@ -132,7 +127,7 @@ impl Node {
         if waiting.requests.len() >= MAX_WAITING
             || waiting.bytes + data.capacity() > MAX_WAITING_BYTES
         {
-            response.error(self.error("state apply backlog is full"));
+            response.error(self.error(TOO_MANY_REQUESTS));
             return;
         }
         waiting.bytes += data.capacity();
@@ -145,22 +140,19 @@ impl Node {
         });
     }
 
-    /// Propose waiting writes in order while capacity allows. Fail stale, expired, and
-    /// cancelled writes without proposing them.
+    /// Propose waiting writes in order while capacity allows, up to one batch per turn. Fail
+    /// stale, expired, and cancelled writes without proposing them. These do not count against
+    /// the batch, so an idle member answers a whole expired burst in one turn.
     pub(super) fn resume_proposals(&mut self) {
-        for _ in 0..apply::BATCH_ENTRIES {
+        let mut proposed = 0;
+        while proposed < apply::BATCH_ENTRIES {
             let Some(first) = self.waiting_proposals.requests.front() else {
                 break;
             };
             let current =
                 self.raw.raft.state == StateRole::Leader && first.term == self.raw.raft.term;
             let expired = Instant::now() >= first.expires;
-            if current
-                && !expired
-                && !first.response.is_closed()
-                && (self.backlogged()
-                    || self.pending.len() + self.put_proposals.clients.len() >= 1024)
-            {
+            if current && !expired && !first.response.is_closed() && self.clients_backlogged() {
                 break;
             }
             let waiting = self.waiting_proposals.requests.pop_front().unwrap();
@@ -173,6 +165,7 @@ impl Node {
             } else if expired {
                 waiting.response.error(self.error(TOO_MANY_REQUESTS));
             } else {
+                proposed += 1;
                 match waiting.response {
                     Deferred::Put(response) => self.append_put(waiting.id, waiting.data, response),
                     Deferred::Command(response) => {
@@ -401,12 +394,10 @@ mod tests {
             held.push(send(&mut node, txn_op(b"q", vec![n as u8])).await);
         }
         let rejected = send(&mut node, txn_op(b"q", vec![])).await;
-        assert!(rejected
-            .await
-            .unwrap()
-            .unwrap_err()
-            .error
-            .contains("backlog"));
+        assert_eq!(
+            rejected.await.unwrap().unwrap_err().error,
+            TOO_MANY_REQUESTS
+        );
         assert_eq!(node.waiting_proposals.requests.len(), MAX_WAITING);
     }
 
@@ -470,6 +461,113 @@ mod tests {
                 Err(oneshot::error::TryRecvError::Empty)
             ));
         }
+    }
+
+    /// More than `MAX_PENDING` puts wait for a quorum. The first `MAX_PENDING` are in Raft, the
+    /// rest wait unproposed, and none fails. All commit in order when the voter returns.
+    #[tokio::test]
+    async fn puts_past_the_pending_limit_wait_then_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = super::super::tests::leader_node(dir.path()).await;
+        node.request_timeout = Duration::from_secs(3600);
+        let last = node.raw.raft.raft_log.last_index();
+        assert!(node.pending.is_empty());
+        let total = MAX_PENDING + 500;
+        let mut replies: Vec<_> = (0..total as u32)
+            .map(|n| waiting_put(&mut node, n.to_be_bytes().to_vec()))
+            .collect();
+        node.drive_ready().await.unwrap();
+        node.drain_log().await.unwrap();
+        node.drive_ready().await.unwrap();
+        assert_eq!(node.pending.len(), MAX_PENDING);
+        assert_eq!(node.waiting_proposals.len(), total - MAX_PENDING);
+        assert_eq!(
+            node.raw.raft.raft_log.last_index(),
+            last + MAX_PENDING as u64
+        );
+        assert!(node.backlog_rejects[5] > 0);
+        for reply in &mut replies {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        commit_puts(&mut node, replies).await;
+        assert!(node.pending.is_empty());
+    }
+
+    /// Above the overlay soft limit, a put waits unproposed. At its deadline it fails with
+    /// etcd's "too many requests". When the overlay is free again, puts are proposed.
+    #[tokio::test]
+    async fn a_full_overlay_holds_puts_until_their_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = super::super::tests::leader_node(dir.path()).await;
+        let last = node.raw.raft.raft_log.last_index();
+        let limit = node.options.overlay_max_bytes;
+        let view = node.state.view;
+        node.state.view = (view.0, view.1, limit + 1);
+        let expired = waiting_put(&mut node, vec![1]);
+        let mut held = waiting_put(&mut node, vec![2]);
+        node.drive_ready().await.unwrap();
+        assert_eq!(node.waiting_proposals.len(), 2);
+        assert!(node.backlog_rejects[6] > 0);
+        node.waiting_proposals.requests.front_mut().unwrap().expires = Instant::now();
+        node.drive_ready().await.unwrap();
+        assert_eq!(expired.await.unwrap().unwrap_err().error, TOO_MANY_REQUESTS);
+        assert!(matches!(
+            held.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(node.raw.raft.raft_log.last_index(), last);
+        node.state.view = view;
+        commit_puts(&mut node, vec![held]).await;
+        assert_eq!(node.raw.raft.raft_log.last_index(), last + 1);
+    }
+
+    /// An idle member answers a whole burst of expired writes in one turn, not one batch per
+    /// tick, so each client gets "too many requests" before its gRPC deadline.
+    #[tokio::test]
+    async fn expired_writes_fail_in_one_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = super::super::tests::leader_node(dir.path()).await;
+        let last = node.raw.raft.raft_log.last_index();
+        let (base, checkpoint, _) = node.state.view;
+        node.state.view = (base, checkpoint, node.options.overlay_max_bytes + 1);
+        let replies: Vec<_> = (0..3072u32)
+            .map(|n| waiting_put(&mut node, n.to_be_bytes().to_vec()))
+            .collect();
+        assert_eq!(node.waiting_proposals.len(), 3072);
+        for waiting in &mut node.waiting_proposals.requests {
+            waiting.expires = Instant::now();
+        }
+        node.resume_proposals();
+        assert!(node.waiting_proposals.is_empty());
+        for reply in replies {
+            assert_eq!(reply.await.unwrap().unwrap_err().error, TOO_MANY_REQUESTS);
+        }
+        assert_eq!(node.raw.raft.raft_log.last_index(), last);
+    }
+
+    /// A member update is a normal entry, but it fails at once above the overlay soft limit, as
+    /// a membership change does, instead of waiting behind client writes.
+    #[tokio::test]
+    async fn a_member_update_fails_at_once_above_the_overlay_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = super::super::tests::leader_node(dir.path()).await;
+        let (base, checkpoint, _) = node.state.view;
+        node.state.view = (base, checkpoint, node.options.overlay_max_bytes + 1);
+        let update =
+            crate::cluster::Command::Update(crate::proto::etcdserverpb::MemberUpdateRequest {
+                id: 2,
+                peer_ur_ls: vec!["http://127.0.0.1:2".into()],
+            });
+        let error = member_change(&mut node, update)
+            .await
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.error, "too many pending requests");
+        assert!(node.waiting_proposals.is_empty());
     }
 
     /// Send one 64 KiB put, then persist it and everything Raft has ready.
@@ -638,7 +736,7 @@ mod tests {
         drop(waiting_put(&mut node, vec![]));
         let mut live = waiting_put(&mut node, vec![1]);
         let large = waiting_put(&mut node, vec![0; MAX_WAITING_BYTES]);
-        assert!(large.await.unwrap().unwrap_err().error.contains("backlog"));
+        assert_eq!(large.await.unwrap().unwrap_err().error, TOO_MANY_REQUESTS);
         node.resume_proposals();
         assert!(expired
             .await

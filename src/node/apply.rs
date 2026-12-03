@@ -37,6 +37,8 @@ pub(super) struct AppliedState {
     pub quota_bytes: i64,
     /// The flag of this member differs from `quota_bytes`.
     pub quota_mismatch: bool,
+    /// The `AlarmType` of each active alarm, in the order of the alarm list.
+    pub alarms: Vec<i32>,
     /// The stored membership row, if any. See `state::cluster`.
     pub members_row: Option<crate::state::cluster::MembersRow>,
     /// The leader whose row differed from this row at the last check.
@@ -69,6 +71,7 @@ impl AppliedState {
             base_checkpoint: state.base_checkpoint(),
             quota_bytes: state.quota_bytes(),
             quota_mismatch: state.quota_mismatch(),
+            alarms: state.alarms.iter().map(|a| a.alarm).collect(),
             members_row: state.members_row.clone(),
             members_mismatch: state.members_mismatch,
             members_checked: state.members_checked,
@@ -649,6 +652,9 @@ impl Worker {
         };
         #[cfg(test)]
         if manual {
+            // `step` waits for the running opens. An open that retries until the next
+            // announcement would hold the job that makes it.
+            executor.state.set_open_retries(false);
             return Self {
                 control,
                 work,
@@ -726,11 +732,16 @@ impl Worker {
         self.task.as_ref().unwrap().abort_handle()
     }
 
+    /// Tests: run the next queued job. Checkpoint opens that earlier jobs started finish first,
+    /// so the job's base switch does not depend on how fast an open task ran.
     #[cfg(test)]
     pub async fn step(&mut self) -> Result<Option<Completion>> {
         let (executor, jobs) = self.manual.as_mut().context("worker is not manual")?;
         match jobs.try_recv() {
-            Ok(work) => Ok(Some(executor.execute(work).await?)),
+            Ok(work) => {
+                executor.state.settle_opens().await;
+                Ok(Some(executor.execute(work).await?))
+            }
             Err(mpsc::error::TryRecvError::Empty) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -753,7 +764,7 @@ pub(super) async fn apply_entries(
     header: Header,
 ) -> Result<Vec<AppliedCommand>> {
     let mut replies = vec![];
-    apply_into(state, entries, header, &mut replies).await?;
+    apply_into(state, &entries, header, &mut replies).await?;
     Ok(replies)
 }
 
@@ -761,11 +772,11 @@ pub(super) async fn apply_entries(
 /// replies of the entries that applied before it.
 async fn apply_into(
     state: &mut StateMachine,
-    entries: Vec<Entry>,
+    entries: &[Entry],
     header: Header,
     replies: &mut Vec<AppliedCommand>,
 ) -> Result<()> {
-    let mut entries = entries.into_iter().peekable();
+    let mut entries = entries.iter().peekable();
     while let Some(entry) = entries.next() {
         ensure!(
             entry.index == state.applied + 1,

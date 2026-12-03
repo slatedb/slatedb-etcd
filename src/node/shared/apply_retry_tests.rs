@@ -874,3 +874,48 @@ async fn a_newer_snapshot_releases_the_base_of_an_install() {
 async fn a_stop_releases_the_base_of_an_install() {
     install_keeps_its_base(InstallEnd::Stopped).await;
 }
+
+fn view_entry(index: u64, checkpoint: uuid::Uuid, covers: u64) -> Entry {
+    Entry {
+        index,
+        term: 1,
+        data: RaftCommand::ViewCheckpoint {
+            id: index.to_string(),
+            checkpoint: checkpoint.to_string(),
+            covers,
+        }
+        .encode()
+        .unwrap(),
+        ..Default::default()
+    }
+}
+
+/// A manual worker settles checkpoint opens before each job. An announcement of a missing
+/// checkpoint must not hold the next job, which announces one that opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_open_does_not_hold_the_next_manual_job() {
+    use crate::state::shared::tests::{checkpoint, writer};
+    let state = cold(Arc::new(InMemory::new())).await;
+    let db = writer(&state).await;
+    let valid = checkpoint(&state, &db, &mut 0).await.checkpoint.unwrap();
+    db.close().await.unwrap();
+    let (events, _) = mpsc::channel(8);
+    let mut worker = Worker::start(state, events, true, None);
+    for (index, id) in [(5, uuid::Uuid::new_v4()), (6, valid), (7, valid)] {
+        worker
+            .submit(Work {
+                job: Job::Entries(vec![view_entry(index, id, 4)]),
+                header: HEADER,
+                delay: Duration::ZERO,
+            })
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(20), worker.step())
+            .await
+            .expect("the job waited for a failed open")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completion.applied, index);
+    }
+    assert_eq!(worker.state().base_checkpoint(), Some(valid));
+    worker.shutdown().await.unwrap();
+}

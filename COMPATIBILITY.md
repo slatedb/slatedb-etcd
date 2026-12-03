@@ -107,11 +107,15 @@ Mixed binary versions, rolling upgrades, and downgrades are not supported.
 Use `--restore-snapshot` for native backups; `etcdutl` cannot restore them.
 Save a backup with `etcdctl snapshot save` or the
 [native export tool](docs/operations.md#backups-and-restoration).
-A Watch create that comes while a progress reply waits waits behind it. A Cancel of such a create
-returns only Canceled, where etcd returns Created and then Canceled. This matters only to
-clients that pick their own watch IDs. See [Shared state](docs/shared-state.md).
+A Watch create waits for an apply barrier, and a create that comes while a progress reply or an
+earlier barrier waits waits behind it. A Cancel of a create that still waits returns only
+Canceled, also for the first create of a stream, where etcd returns Created and then Canceled.
+This matters only to clients that pick their own watch IDs.
+See [Shared state](docs/shared-state.md).
 Downgrade returns Unimplemented after administrator authorization.
-Certificate reload remains unsupported. `--auto-tls` and `--peer-auto-tls` are supported.
+With Auth on, Alarm needs the root role. etcd lets any client change alarms.
+Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd
+does not do. `--auto-tls` and `--peer-auto-tls` are supported.
 HashKV requires revision records from database creation; older databases return a format error.
 
 Physical Compact waits for flushed MVCC deletions. Defragment rewrites active SSTs.
@@ -122,7 +126,7 @@ State scans and full snapshot buffers do not have independent memory quotas.
 KV responses use etcd's send limit of `math.MaxInt32` bytes.
 An unpaginated Range holds its whole response in memory, as on etcd.
 Native backups have no image size limit, but each row has a 64 MiB limit.
-Peer snapshots name a shared checkpoint and copy no data.
+Peer snapshots name a shared checkpoint, not the database. The member reads it from S3.
 Lease remaining TTL is not checkpointed. A new leader resets surviving leases to their full TTL.
 DST does not control wall-clock lease expiry, operating system threads, or partial sector writes.
 The local Jepsen driver does not reproduce the upstream SSH, clock, bit-flip, or lazyfs environment.

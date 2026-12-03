@@ -8,6 +8,10 @@ Read [compatibility limits](../COMPATIBILITY.md) before storing valuable data.
 ## Health and shutdown
 
 Use `etcdctl endpoint health` to check quorum and local apply progress.
+Like etcd, the client and `--listen-metrics-urls` listeners serve HTTP `/health`, `/livez`, and
+`/readyz` with etcd's bodies and query options (`exclude=NOSPACE`, `serializable=true`,
+`verbose`). Probes can use `/livez` for the process and `/readyz` for quorum reads. The client
+listener also serves `/version`.
 `etcdctl endpoint status --write-out=table` reports local identity, leader, sizes, and Raft
 progress.
 Status and serializable member queries can work without quorum; they do not prove write
@@ -76,6 +80,9 @@ Set `--auto-compaction-retention` when clients do not compact. Otherwise history
 NOSPACE. See [automatic compaction](configuration.md#automatic-compaction).
 Alert on `slatedb_etcd_quota_warning`. Then check which `slatedb_etcd_logical_size_bytes`
 kind grows. Compaction frees `history` and `watch_journal` bytes, not `current` bytes.
+
+Alert when `slatedb_etcd_shared_overlay_bytes` stays above half of `--overlay-max-bytes`. Client
+writes wait above the limit. Check the write rate, checkpoint progress, and object storage.
 
 Inspect alarms before retrying failed writes. A NOSPACE alarm rejects writes and lease grants.
 Deletion and compaction remain available for cleanup. Disarm the alarm after resolving the cause.

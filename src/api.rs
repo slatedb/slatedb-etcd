@@ -26,6 +26,8 @@ pub struct ApiState {
     pub(crate) shared: std::sync::Arc<crate::state::shared::Source>,
     /// Shared mode: the write probes that the leader asks for before a promotion.
     pub(crate) prober: Option<std::sync::Arc<crate::node::Prober>>,
+    /// A read replica answers every write probe with a refusal. See `--replica`.
+    pub(crate) replica: bool,
     /// Serve the fault controls under `/debug`. Off unless a test cluster enables them.
     pub(crate) fault_controls: bool,
 }
@@ -305,12 +307,20 @@ async fn write_probe(
     if probe.member != prober.member() {
         return (StatusCode::CONFLICT, "the probe names another member").into_response();
     }
-    let error = prober.probe().await.err();
+    // A read replica does not probe: it must stay a learner whatever its credentials allow.
+    let error = if state.replica {
+        Some(format!(
+            "member {} runs as a read replica (--replica) and cannot be promoted",
+            probe.member
+        ))
+    } else {
+        prober.probe().await.err().map(|error| format!("{error:#}"))
+    };
     Json(crate::node::WriteProbeReply {
         nonce: probe.nonce,
         process: crate::peer::process_id(),
         store: state.peer.store.clone(),
-        error: error.map(|error| format!("{error:#}")),
+        error,
     })
     .into_response()
 }

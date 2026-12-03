@@ -9,9 +9,9 @@ of newer applied batches. The design is in `docs/shared-state.md`. The flags are
 
 | Property | Shared state |
 | --- | --- |
-| Copies of each SST | One for the cluster |
+| Copies of each SST in object storage | One for the cluster; members also cache SSTs locally |
 | S3 writes, flushes, and compactions | The leader only |
-| Raft snapshot for a new member | A checkpoint name, no data copy |
+| Raft snapshot for a new member | A checkpoint name; the member reads S3 |
 | Fault domain | A lost object affects all members |
 | Write access | Every voter can write the shared prefix |
 | Leader change | The writer clock must stay near the voter clocks |
@@ -159,8 +159,10 @@ that amount until real time catches up. See [Clocks](shared-state.md#clocks).
 
 - The overlay holds the applied batches above the base. It holds about `--view-max-age` of
   writes, or more when S3 is slow.
-- The leader rejects client proposals while the overlay is above `--overlay-max-bytes`. Apply
-  waits above twice that limit. Raft still persists and acknowledges entries.
+- New client writes wait before proposal while the overlay is above `--overlay-max-bytes`. A
+  write that waits 5 s fails with `ResourceExhausted` "etcdserver: too many requests", as in
+  etcd; it was not proposed. Membership changes fail at once. Apply waits above twice that
+  limit. Raft still persists and acknowledges entries.
 - `--view-pin-max` is a storage deadline of each read attempt. A read that runs again keeps
   its view. A native backup has no deadline. It ends when its client takes no message for 60 s.
 - Reads and backups keep the overlay segments of their views after a base switch. Reads have no
@@ -266,7 +268,7 @@ members.
 | --- | --- |
 | The leader stops with unflushed writes | The new leader materializes them from its overlay |
 | The old leader is partitioned | Its writer is fenced. It cannot change the manifest |
-| S3 is slow or down | New proposals fail at the overlay limit. Apply pauses at 2x |
+| S3 is slow or down | New writes wait up to 5 s at the overlay limit. Apply pauses at 2x |
 | One member cannot write to S3 | Its writer retries. The lead moves once to a healthy voter |
 | No member can write to S3 | Each writer retries after at most 30 s. Reads continue |
 | The writer cannot use the data | The writer halts and retries after at most 5 minutes |

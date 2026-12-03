@@ -30,6 +30,7 @@ pub(crate) const MAX_APPLY_BARRIERS: usize = apply::MAX_QUERIES;
 pub(crate) const WIDE_READ_LIMIT: Duration = Duration::from_secs(60);
 mod cache;
 pub use cache::LogMemory;
+pub use timing::{RaftTiming, DEFAULT_ELECTION_MS, DEFAULT_HEARTBEAT_MS};
 mod cluster;
 mod compaction;
 mod forwarding;
@@ -46,12 +47,14 @@ pub(crate) use shared::WriterReport;
 pub(crate) use shared::{Prober, WriteProbeReply, WriteProbeRequest, WRITE_PROBE_ROUTE};
 mod quorum_put;
 mod read;
+pub(crate) use proposal::TOO_MANY_REQUESTS;
 pub(crate) use read::table::MAX_PENDING_READS;
 mod ready;
 mod response;
 mod schedule;
 mod shared;
 mod step;
+mod timing;
 mod watch;
 use apply::{AppliedState, Completion, Header, Job, Output, Query, Reply, Worker};
 use response::ClientResponse;
@@ -101,6 +104,8 @@ pub enum Event {
     PeerFrame(Message, usize, Response),
     Status(Response),
     Metrics(oneshot::Sender<crate::metrics::Sample>),
+    /// The member facts that the HTTP `/health` and `/readyz` checks read.
+    Health(oneshot::Sender<HealthView>),
     LogStats(Response),
     Checkpoint(Response),
     LocalValue(String, Response),
@@ -144,6 +149,18 @@ pub enum Event {
     },
 }
 
+/// What the HTTP health endpoints read from the event loop, like etcd's `ServerHealth`.
+#[derive(Debug, Clone, Default)]
+pub struct HealthView {
+    /// The `AlarmType` of each active alarm, in the order of the alarm list.
+    pub alarms: Vec<i32>,
+    /// The Raft leader, or 0 when the member knows none.
+    pub leader: u64,
+    /// The member is a learner, or does not know its membership yet, as a joining member
+    /// before its first snapshot.
+    pub learner: bool,
+}
+
 /// A metrics scrape asks the event loop for a sample.
 impl From<oneshot::Sender<crate::metrics::Sample>> for Event {
     fn from(response: oneshot::Sender<crate::metrics::Sample>) -> Self {
@@ -178,6 +195,8 @@ pub struct NodeOptions {
     /// The most learners that a member add can leave. Each proposal carries it, so apply uses
     /// the proposer's value on every member.
     pub max_learners: u32,
+    /// This member is a read replica and stops if it is a voter. See `--replica`.
+    pub replica: bool,
     pub join: bool,
     pub client_peers: BTreeMap<u64, String>,
     pub transport: crate::tls::Transport,
@@ -187,13 +206,15 @@ pub struct NodeOptions {
     pub view_max_age: Duration,
     /// Shared mode: the longest time that a read view may pin its base checkpoint.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size. Apply waits
-    /// above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout. Apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: whether the leader deletes old view checkpoints.
     pub view_retention: crate::state::ViewRetention,
     /// Shared mode: the rows of a native snapshot that seed a new cluster.
     pub restore: Option<crate::state::shared::Restore>,
+    /// etcd's `--heartbeat-interval` and `--election-timeout`.
+    pub raft_timing: RaftTiming,
 }
 
 impl NodeOptions {
@@ -237,12 +258,17 @@ struct Pending {
     term: u64,
 }
 
-/// Raft tick interval. Election timeouts count these ticks.
+/// Interval of the periodic member work: ReadIndex retries, lease expiry, shared-mode reports
+/// and polls, and automatic compaction. The Raft tick is the heartbeat interval; see
+/// `RaftTiming`.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
 /// A client write fails if it waits longer than this before proposal, or after it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Raft's uncommitted byte limit. Writers wait at half of it; see `Node::backlog`.
 const MAX_UNCOMMITTED_BYTES: usize = 2 * log::MAX_BYTES;
+/// Proposed client requests that wait for apply. More ordinary writes wait before proposal;
+/// a membership change fails.
+const MAX_PENDING: usize = 1024;
 
 pub struct Node {
     /// The lock of the SST disk cache directory while the cache is enabled. See `lock_disk_cache`.
@@ -288,8 +314,8 @@ pub struct Node {
     /// The checkpoint schedule and the manual checkpoint requests. See `checkpoint`.
     checkpoints: checkpoint::Checkpointer,
     // Full backlog checks by cause: apply lag, queued log jobs, queued log bytes,
-    // uncommitted Raft bytes, unapplied log bytes.
-    backlog_rejects: [u64; 5],
+    // uncommitted Raft bytes, unapplied log bytes, pending requests, overlay bytes.
+    backlog_rejects: [u64; 7],
     // `REQUEST_TIMEOUT`. Tests that are slow by design raise it.
     request_timeout: Duration,
     compact_step: Option<(u64, u64)>,
@@ -402,6 +428,9 @@ impl Node {
             &shared,
         )
         .await?;
+        let manual_apply = transport_override.is_some();
+        // Before recovery, which can announce checkpoints too. See `Worker::step`.
+        state.set_open_retries(!manual_apply);
         let recovered = async {
             // Apply takes the quota from the cluster claim. The flag only shows a difference.
             state.set_quota_flag(options.effective_quota());
@@ -423,7 +452,7 @@ impl Node {
             }
             if options.require_peer_tls {
                 ensure!(
-                    options.transport.tls.is_some(),
+                    options.transport.is_secure(),
                     "remote peers require a TLS transport"
                 );
                 for member in state.members.members.values() {
@@ -453,7 +482,7 @@ impl Node {
             cache.initial_conf = Some(state.members.conf());
             let config = Config {
                 id: options.id,
-                election_tick: 10,
+                election_tick: options.raft_timing.election_ticks(),
                 heartbeat_tick: 1,
                 applied: raft_applied,
                 check_quorum: true,
@@ -481,12 +510,10 @@ impl Node {
                 return Err(error);
             }
         };
-        let manual_apply = transport_override.is_some();
         let identity = crate::peer::Identity {
             cluster: options.cluster_id.clone(),
             store: Some(state.store_id().to_string()),
         };
-        state.set_open_retries(!manual_apply);
         let links = match transport_override {
             Some(senders) => links::PeerLinks::manual(senders),
             None => links::PeerLinks::dial(
@@ -583,7 +610,7 @@ impl Node {
             installed_snapshots: 0,
             recovered_from_index,
             checkpoints: checkpoint::Checkpointer::new(next_checkpoint),
-            backlog_rejects: [0; 5],
+            backlog_rejects: [0; 7],
             request_timeout: REQUEST_TIMEOUT,
             compact_step: None,
             compact_ready_at: None,
@@ -618,10 +645,9 @@ impl Node {
         self.propose_members()
     }
 
-    /// One logical tick. A leader that this tick elects proposes its term-start entries before
-    /// the `Publish` of this member.
+    /// The periodic member work. The ReadIndex retry stays on this timer, so a slow heartbeat
+    /// cannot delay a lost proof past the request deadline.
     fn tick(&mut self) -> Result<()> {
-        self.tick_raft()?;
         self.retry_reads();
         self.tick_apply_pause();
         self.expire_leases()?;
@@ -669,6 +695,16 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn set_clock(&mut self, now_ms: Millis) {
         self.writer.set_clock(now_ms);
+    }
+
+    /// Tests: whether each writer of this member compacts only submitted jobs. See
+    /// `Source::manual_compaction`.
+    #[cfg(test)]
+    pub(crate) fn set_manual_compaction(&self, manual: bool) {
+        self.writer
+            .source()
+            .manual_compaction
+            .store(manual, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Tests: the switch that holds apply. While it is true, the apply worker starts no job
@@ -722,11 +758,14 @@ impl Node {
         self.drive_ready().await?;
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut raft_ticks = tokio::time::interval(self.options.raft_timing.tick());
+        raft_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut old_role = (
             self.raw.raft.state,
             self.raw.raft.term,
             self.raw.raft.leader_id,
         );
+        self.check_replica()?;
         self.campaign_alone()?;
         loop {
             let mut step_responses = vec![];
@@ -734,6 +773,7 @@ impl Node {
                 _ = tokio::time::sleep_until(
                     self.compact_ready_at.unwrap_or_else(Instant::now).into()
                 ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
+                _ = raft_ticks.tick() => self.tick_raft()?,
                 _ = ticks.tick() => self.tick()?,
                 persisted = self.log_worker.next() => { self.complete_log(persisted?)?; }
                 _ = self.compact_plan.changed() => {}
@@ -989,11 +1029,13 @@ impl Node {
             }
             Event::Lease(mut lease, response) => {
                 self.expire_leases()?;
-                if let LeaseCommand::Grant { id, .. } = &mut lease {
+                if let LeaseCommand::Grant { id, ttl } = &mut lease {
                     if *id == 0 {
                         *id = ((uuid::Uuid::new_v4().as_u128() as u64) & i64::MAX as u64).max(1)
                             as i64;
                     }
+                    // The proposer raises a short TTL, so apply stays the same on every member.
+                    *ttl = (*ttl).max(self.options.raft_timing.min_lease_ttl());
                 }
                 self.propose(
                     RaftCommand::Lease {
@@ -1006,6 +1048,8 @@ impl Node {
                 )?;
             }
             Event::Step(message, response) => {
+                // A leadership transfer can come before the tick after a membership change.
+                self.check_replica()?;
                 if self.options.join
                     && self.state.applied == 0
                     && self.raw.store().snapshot_index() == 0
@@ -1019,6 +1063,9 @@ impl Node {
                         index: message.index,
                         reject: true,
                         reject_hint: 0,
+                        // The log of the leader can start at index 1. Raft then sends no snapshot
+                        // unless the new member asks for one.
+                        request_snapshot: message.commit,
                         ..Default::default()
                     }]);
                     let _ = response.send(Ok(json!({"accepted": false})));
@@ -1051,6 +1098,19 @@ impl Node {
                 // etcd creates a Watch at the local revision. Wait like a read so that the
                 // create covers a Put this member already answered.
                 self.early_puts.watch_barrier(self.state.applied, response);
+            }
+            Event::Health(response) => {
+                // Answer from the published applied state, so that a slow apply cannot fail it.
+                let _ = response.send(HealthView {
+                    alarms: self.state.alarms.clone(),
+                    leader: self.raw.raft.leader_id,
+                    learner: self
+                        .state
+                        .members
+                        .members
+                        .get(&self.options.id)
+                        .is_none_or(|m| m.is_learner),
+                });
             }
             Event::Metrics(response) => {
                 let id = self.options.id;
@@ -1187,14 +1247,32 @@ impl Node {
         self.backlog(true)
     }
 
-    /// Return true when a membership change must fail. The change skips the byte holds for
-    /// ordinary writes: they keep room for it, so the remaining voters can remove a failed
-    /// voter while the writes wait for a quorum. The caller checks room for the entry.
+    /// Return true when a client write must wait: as `backlogged`, or at the client limits.
+    /// Lease expiry and compaction steps skip these limits. Neither adds a client reply, and an
+    /// expired lease must not stay visible until a base switch frees the overlay.
+    fn clients_backlogged(&mut self) -> bool {
+        let causes = [
+            // Replies wait in `pending` until apply. The open put group is counted too.
+            self.pending.len() + self.put_proposals.len() >= MAX_PENDING,
+            // Apply pauses at twice the overlay soft limit. Hold writers above the soft limit
+            // until a base switch frees the overlay.
+            self.overlay_full(),
+        ];
+        for (count, hit) in self.backlog_rejects[5..].iter_mut().zip(causes) {
+            *count += u64::from(hit);
+        }
+        self.backlogged() | causes.contains(&true)
+    }
+
+    /// Return true when a membership change must fail. The change skips the holds for ordinary
+    /// writes: the byte holds keep room for it, so the remaining voters can remove a failed
+    /// voter while the writes wait for a quorum. The caller checks room for the entry, pending
+    /// requests, and the overlay.
     fn membership_backlogged(&mut self) -> bool {
         self.backlog(false)
     }
 
-    fn backlog(&mut self, byte_holds: bool) -> bool {
+    fn backlog(&mut self, writes: bool) -> bool {
         let causes = [
             self.raw
                 .store()
@@ -1208,11 +1286,11 @@ impl Node {
             // a dropped Put. Raft counts each proposed entry until it leaves in a Ready
             // as committed, so this also covers entries that are on disk but need a
             // quorum. The open put group is not in Raft yet.
-            byte_holds
+            writes
                 && self.raw.raft.uncommitted_size() + self.put_proposals.bytes() >= log::MAX_BYTES,
             // The pending log quota holds each entry until it is applied. Hold writers at
             // half of it, so a put fails on this quota only if it is very large.
-            byte_holds
+            writes
                 && self.raw.store().pending_half_full(
                     self.raw.raft.raft_log.unstable_entries(),
                     self.put_proposals.bytes(),
@@ -1233,7 +1311,11 @@ impl Node {
             response.error(self.error("not leader"));
             return Ok(());
         }
-        if self.pending.len() >= 1024 || self.overlay_full() {
+        // A cluster request fails at once at these limits, so a membership change's checks stay
+        // current, and a member update does not wait behind client writes.
+        if matches!(command, RaftCommand::Cluster { .. })
+            && (self.pending.len() >= MAX_PENDING || self.overlay_full())
+        {
             response.error(self.error("too many pending requests"));
             return Ok(());
         }
@@ -1538,6 +1620,7 @@ impl Node {
             "snapshot_index": self.raw.store().snapshot_index(),
             "first_log_index": self.raw.store().snapshot_index() + 1, "last_log_index": self.raw.store().durable.last_index,
             "sync_writes": self.raw.store().durable.sync_writes, "pending": self.pending.len(),
+            "waiting_proposals": self.waiting_proposals.len(),
             "blocked_peers": self.blocked, "installed_snapshots": self.installed_snapshots,
             "recovered_from_index": self.recovered_from_index,
             "checkpoint_running": self.checkpoints.running(),
@@ -1588,6 +1671,8 @@ impl Node {
             "log_bytes": self.backlog_rejects[2],
             "uncommitted_bytes": self.backlog_rejects[3],
             "pending_log_bytes": self.backlog_rejects[4],
+            "pending_requests": self.backlog_rejects[5],
+            "overlay_bytes": self.backlog_rejects[6],
         });
         Ok(status)
     }

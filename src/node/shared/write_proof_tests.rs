@@ -325,7 +325,7 @@ async fn shared_leader(dir: &std::path::Path) -> Node {
         .await
         .unwrap();
     while node.raw.raft.state != StateRole::Leader {
-        node.tick().unwrap();
+        node.tick_raft().unwrap();
     }
     settle(&mut node).await;
     node
@@ -493,6 +493,16 @@ struct Learner {
 
 impl Learner {
     async fn start(mode: u8) -> Self {
+        Self::start_as(mode, false).await
+    }
+
+    /// Start the learner, as a read replica (`--replica`) when `replica`.
+    async fn start_as(mode: u8, replica: bool) -> Self {
+        Self::start_with(mode, replica, true).await
+    }
+
+    /// Start the new member as a learner or, without `learner`, as a voter.
+    async fn start_with(mode: u8, replica: bool, learner: bool) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = tempfile::tempdir().unwrap();
         let mut peers = BTreeMap::from([(1, crate::server::test_port())]);
@@ -513,7 +523,7 @@ impl Learner {
         let added = ClusterClient::new(channel(&voter).await)
             .member_add(MemberAddRequest {
                 peer_ur_ls: vec![format!("http://{address}")],
-                is_learner: true,
+                is_learner: learner,
             })
             .await
             .unwrap()
@@ -529,6 +539,7 @@ impl Learner {
         config.peers = peers.clone();
         config.client_peers = peers;
         config.join = true;
+        config.replica = replica;
         let learner = Server::start(config).await.unwrap();
         Self {
             voter,
@@ -645,5 +656,64 @@ async fn a_learner_that_cannot_delete_stays_a_learner_with_one_scratch_object() 
     let failures = proofs["members"][0]["failures"].as_u64().unwrap();
     assert!(failures >= 2, "{proofs}");
     assert_eq!(scratch(cluster.store.as_ref()).await.len(), 1);
+    cluster.shutdown().await;
+}
+
+/// A voter cannot run as a read replica. The same member runs without the flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_stops_as_a_read_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut config = shared_config(dir.path(), &faults);
+    config.replica = true;
+    let mut server = Server::start(config.clone()).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(20), server.wait()).await;
+    let error = format!("{:#}", stopped.expect("the voter runs").unwrap_err());
+    assert!(error.contains("cannot run as a read replica"), "{error}");
+    config.replica = false;
+    let server = Server::start(config).await.unwrap();
+    server.wait_ready(Duration::from_secs(20)).await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// A read replica (`--replica`) stays a learner although its store is writable: it answers
+/// the write probe with a refusal and writes no scratch object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_replica_is_never_promoted() {
+    let cluster = Learner::start_as(0, true).await;
+    let refusal = cluster.refused_for(4 * SECOND).await;
+    assert!(
+        refusal.message().contains("runs as a read replica"),
+        "{refusal:?}"
+    );
+    assert!(cluster.is_learner().await);
+    let written = cluster.faults.written.lock().unwrap().clone();
+    assert!(
+        !written
+            .iter()
+            .any(|path| path.contains("/shared/state/.probe/")),
+        "{written:?}"
+    );
+    cluster.shutdown().await;
+}
+
+/// A plain `member add` on one member: the new voter joins and the cluster commits again (#279).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_added_to_one_member_joins() {
+    use crate::proto::etcdserverpb::{kv_client::KvClient, PutRequest};
+    let cluster = Learner::start_with(0, false, false).await;
+    let mut kv = KvClient::new(channel(&cluster.voter).await);
+    let request = PutRequest {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        ..Default::default()
+    };
+    let write = async {
+        while kv.put(request.clone()).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let written = tokio::time::timeout(20 * SECOND, write).await;
+    written.expect("no write commits with the new voter");
     cluster.shutdown().await;
 }
