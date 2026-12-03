@@ -444,6 +444,7 @@ impl Writer {
             announced: self.applied.announced.clone(),
             leadership: self.leadership.subscribe(),
             term,
+            compact_wait: crate::state::maintenance::COMPACT_WAIT,
             pause: None,
         })
     }

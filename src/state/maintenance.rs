@@ -315,16 +315,16 @@ pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::st
     Ok(size)
 }
 
-/// The longest wait for the compaction of a Defragment. A Defragment RPC waits up to 60 s, and
-/// the publication of its checkpoint up to 20 s after this.
-const COMPACT_WAIT: Duration = Duration::from_secs(30);
+/// The wait of a Defragment for its compaction. A Defragment RPC waits up to 60 s, and the
+/// publication of its checkpoint up to 20 s after this.
+pub(crate) const COMPACT_WAIT: Duration = Duration::from_secs(30);
 
 /// The error of a compaction that did not end in time. The job can still finish, but a retry
 /// rewrites every SST again.
 pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out";
 
-/// Compact every L0 SST and sorted run into one sorted run, and wait up to `COMPACT_WAIT` for the
-/// end.
+/// Compact every L0 SST and sorted run into one sorted run, and poll for the end until `wait` has
+/// passed. A store call in progress at the deadline still finishes first.
 /// The compactor of the database writer runs the job. Defragment uses this.
 /// Return the version of the manifest that shows compaction is complete.
 ///
@@ -333,8 +333,9 @@ pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out";
 pub(crate) async fn compact_all(
     admin: &slatedb::admin::Admin,
     allowed: &(dyn Fn() -> Result<()> + Send + Sync),
+    wait: Duration,
 ) -> Result<u64> {
-    let deadline = tokio::time::Instant::now() + COMPACT_WAIT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         let manifest = admin
             .read_manifest(None)
