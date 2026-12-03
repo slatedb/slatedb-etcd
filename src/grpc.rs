@@ -15,6 +15,8 @@ pub(crate) use health::{http_router as health_router, version_router};
 mod lease;
 mod maintenance;
 mod watch;
+#[cfg(test)]
+pub(crate) use watch::PARTIAL_PAGE_STOPS;
 
 use crate::mvcc::{self, Outcome};
 use crate::node::Event;

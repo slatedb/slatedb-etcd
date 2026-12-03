@@ -356,6 +356,8 @@ async fn a_restart_refuses_a_base_with_another_term_at_the_record() {
 /// stops a page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_prev_kv_catch_up_makes_progress() {
+    // A key that no other test watches, for `PARTIAL_PAGE_STOPS`.
+    const KEY: &[u8] = b"slow-prev-kv-catch-up";
     use crate::object::faults::{FaultStore, DELAY_SST_GET};
     use crate::proto::etcdserverpb::{
         kv_client::KvClient, maintenance_client::MaintenanceClient, watch_client::WatchClient,
@@ -392,7 +394,7 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     for n in 0..16 {
         let reply = kv
             .put(PutRequest {
-                key: b"key".to_vec(),
+                key: KEY.to_vec(),
                 value: value(n),
                 ..Default::default()
             })
@@ -400,25 +402,42 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
             .unwrap();
         revisions.push(reply.into_inner().header.unwrap().revision);
     }
+    // The base covers every write when the overlay holds no batch. The applied index can be
+    // higher: a later `ViewCheckpoint` entry changes no state, so no base reaches it.
+    let mut base = String::new();
+    eventually("a base that covers the writes", async || {
+        let status = status(&server).await;
+        base = status["shared_state"]["base_checkpoint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
+            && status["shared_state"]["base_applied_index"].as_u64() > Some(0)
+    })
+    .await;
     // Defragment compacts the writes into one sorted run, so a history read costs the same
     // few store reads in every run. Many small L0 tables would cost one index, filter, and
-    // block read each, and one response could then outlive the pin.
-    // A busy host can see a retryable refusal, as a client would.
+    // block read each, and one response could then outlive the pin. A busy host can see a
+    // retryable refusal, as a client would; the whole setup is bounded.
     let mut maintenance = MaintenanceClient::new(channel.clone());
-    eventually("a defragment", async || {
-        match maintenance.defragment(DefragmentRequest {}).await {
-            Ok(_) => true,
-            Err(status) if status.code() == tonic::Code::Unavailable => false,
-            Err(status) => panic!("defragment failed: {status}"),
+    let mut refusal = None;
+    let defragmented = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match maintenance.defragment(DefragmentRequest {}).await {
+                Ok(_) => break,
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    refusal = Some(status);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("defragment failed: {status}"),
+            }
         }
     })
     .await;
-    // The base covers every write when the overlay holds no batch. The applied index can be
-    // higher: a later `ViewCheckpoint` entry changes no state, so no base reaches it.
-    eventually("a base that covers the writes", async || {
-        let status = status(&server).await;
-        status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
-            && status["shared_state"]["base_applied_index"].as_u64() > Some(0)
+    assert!(defragmented.is_ok(), "no defragment: {refusal:?}");
+    // No write follows, so the next base is the compacted checkpoint.
+    eventually("the compacted base", async || {
+        status(&server).await["shared_state"]["base_checkpoint"].as_str() != Some(&base)
     })
     .await;
     faults.set_delay(Duration::from_millis(40));
@@ -427,7 +446,7 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     send.send(WatchRequest {
         request_union: Some(watch_request::RequestUnion::CreateRequest(
             WatchCreateRequest {
-                key: b"key".to_vec(),
+                key: KEY.to_vec(),
                 start_revision: revisions[0],
                 prev_kv: true,
                 ..Default::default()
@@ -452,6 +471,15 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
             .unwrap();
         events.extend(message.events);
     }
+    // All 16 revisions fit one page by count and by bytes, so only the pin stops a page.
+    assert!(
+        crate::grpc::PARTIAL_PAGE_STOPS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key == KEY),
+        "no page stopped at its pin after preparing some responses"
+    );
     let seen: Vec<_> = events
         .iter()
         .map(|event| event.kv.as_ref().unwrap().mod_revision)

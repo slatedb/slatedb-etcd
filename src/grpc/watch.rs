@@ -561,6 +561,15 @@ impl Stream {
         // Release the view before any send. A slow client cannot hold the pin.
         drop((reads, rows, state));
         if storage {
+            #[cfg(test)]
+            if !prepared.is_empty() {
+                let mut stops = PARTIAL_PAGE_STOPS.lock().unwrap();
+                stops.extend(
+                    pending
+                        .iter()
+                        .map(|(id, _)| self.watchers[id].request.key.clone()),
+                );
+            }
             self.storage_stopped();
         } else {
             self.storage_stops = 0;
@@ -941,6 +950,12 @@ pub(crate) const PREPARED_BYTES: usize = 256 << 10;
 #[cfg(test)]
 pub(crate) static LARGEST_BATCH: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests: the keys of the watchers whose page a storage read stopped after some of its
+/// responses were prepared, as when a page outlives its pin.
+#[cfg(test)]
+pub(crate) static PARTIAL_PAGE_STOPS: std::sync::Mutex<Vec<Vec<u8>>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn record_batch(_bytes: usize, _responses: usize) {
     #[cfg(test)]
