@@ -95,35 +95,7 @@ impl StateMachine {
         let mut batch = WriteBatch::new();
         let mut alarms = self.alarms.clone();
         let result = self.auth.admin(credentials).and_then(|()| match command {
-            // Log entries from before `EtcdAlarm`: member ID 0 and AlarmType NONE match any.
             Command::Alarm(request) => {
-                use alarm_request::AlarmAction;
-                let matches = |a: &AlarmMember| {
-                    (request.member_id == 0 || request.member_id == a.member_id)
-                        && (request.alarm == 0 || request.alarm == a.alarm)
-                };
-                let selected: Vec<_> = alarms.iter().filter(|a| matches(a)).cloned().collect();
-                match AlarmAction::try_from(request.action) {
-                    Ok(AlarmAction::Get) => (),
-                    Ok(AlarmAction::Activate) if request.alarm == 1 || request.alarm == 2 => {
-                        if selected.is_empty() {
-                            alarms.push(AlarmMember {
-                                member_id: request.member_id,
-                                alarm: request.alarm,
-                            });
-                        }
-                    }
-                    Ok(AlarmAction::Deactivate) => alarms.retain(|a| !matches(a)),
-                    _ => return Err(KvError::new(Code::InvalidArgument, "invalid alarm request")),
-                }
-                let response = if request.action == AlarmAction::Deactivate as i32 {
-                    selected
-                } else {
-                    alarms.iter().filter(|a| matches(a)).cloned().collect()
-                };
-                Ok(json!({"header": mvcc::header(self.revision), "alarms": response}))
-            }
-            Command::EtcdAlarm(request) => {
                 use alarm_request::AlarmAction;
                 // etcd keys each alarm by its type and member. Get filters by type only, and
                 // AlarmType NONE selects all types. Activate and Deactivate act on the exact

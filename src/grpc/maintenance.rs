@@ -116,7 +116,7 @@ impl maintenance_server::Maintenance for Service {
         request: Request<AlarmRequest>,
     ) -> Result<Response<AlarmResponse>, Status> {
         // Like etcd, the request names the member. Member ID 0 is not this member.
-        let command = Command::EtcdAlarm(*request.get_ref());
+        let command = Command::Alarm(*request.get_ref());
         self.maintenance_call(request, command, "/etcdserverpb.Maintenance/Alarm")
             .await
     }

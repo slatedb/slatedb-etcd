@@ -206,8 +206,8 @@ async fn quota_matches_scan_across_state_changes() {
             state.applied + 1,
             &crate::maintenance::Command::Alarm(AlarmRequest {
                 action: alarm_request::AlarmAction::Deactivate as i32,
-                member_id: 0,
-                alarm: 0,
+                member_id: 1,
+                alarm: 1,
             }),
             &credentials,
         )
@@ -310,57 +310,5 @@ async fn append_accounting_keeps_original_absence_through_batch_rewrites() {
     state.write_batch(batch, 2).await.unwrap();
     check(&state).await;
     assert_eq!(state.logical_bytes.total(), 0);
-    state.close().await.unwrap();
-}
-
-/// A log entry of `Alarm` keeps its rules, so that a replay after an upgrade applies it as the
-/// earlier binary did: a disarm with member ID 0 clears the alarm of member 1, and the next Put
-/// applies. `EtcdAlarm` acts on the exact member and type, as etcd does.
-#[tokio::test]
-async fn logged_alarm_entries_keep_their_rules() {
-    use alarm_request::AlarmAction;
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = StateMachine::open_test(dir.path()).await.unwrap();
-    let credentials = Credentials::default();
-    let etcd_alarm = |action: AlarmAction, member_id| {
-        crate::maintenance::Command::EtcdAlarm(AlarmRequest {
-            action: action as i32,
-            member_id,
-            alarm: 1,
-        })
-    };
-    // A disarm of NOSPACE with member ID 0, as the Raft log of the earlier binary holds it.
-    let logged: crate::maintenance::Command =
-        serde_json::from_str(r#"{"Alarm":{"action":2,"member_id":0,"alarm":1}}"#).unwrap();
-    for (command, alarms) in [
-        (etcd_alarm(AlarmAction::Activate, 1), 1),
-        // An exact Deactivate needs the member: member ID 0 is another member.
-        (etcd_alarm(AlarmAction::Deactivate, 0), 1),
-        (logged, 0),
-    ] {
-        if alarms == 0 {
-            // NOSPACE rejects a Put before the disarm.
-            let rejected = state
-                .apply_etcd_quota(state.applied + 1, &put(b"before", b"disarm", 0), 1)
-                .await
-                .unwrap();
-            assert!(rejected.result.is_err());
-        }
-        state
-            .apply_maintenance(state.applied + 1, &command, &credentials)
-            .await
-            .unwrap()
-            .result
-            .unwrap();
-        assert_eq!(state.alarms.len(), alarms, "{command:?}");
-    }
-    let revision = state.revision;
-    state
-        .apply_etcd_quota(state.applied + 1, &put(b"after", b"disarm", 0), 1)
-        .await
-        .unwrap()
-        .result
-        .unwrap();
-    assert_eq!(state.revision, revision + 1);
     state.close().await.unwrap();
 }
