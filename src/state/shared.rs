@@ -336,7 +336,9 @@ impl Source {
         &self,
         clock: Arc<dyn slatedb_common::clock::SystemClock>,
     ) -> Result<WriterDb> {
-        let db = self.build_writer(slatedb_settings(), Some(clock)).await?;
+        let db = self
+            .build_writer(leader_writer_settings(), Some(clock))
+            .await?;
         Ok(WriterDb::new(db))
     }
 

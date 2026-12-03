@@ -5,8 +5,8 @@
 //! compactor checkpoint lifetime (`state::COMPACTOR_CHECKPOINT_LIFETIME`). A read of the writer
 //! `Db` that runs longer can fail with a missing SST. Members read through `view-` checkpoints
 //! instead, which GC keeps while retention keeps them. This type exposes no read, so the short
-//! lifetime stays safe when the code changes. Restore opens its own `Db` and reads two rows at
-//! its open (`restore::stored_rows`), far below the lifetime.
+//! lifetime stays safe when the code changes. Restore reads rows through its own `Db`, which
+//! keeps SlateDB's default lifetime.
 
 use std::sync::Arc;
 
