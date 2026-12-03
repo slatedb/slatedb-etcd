@@ -175,6 +175,7 @@ func TestS3Recovery(t *testing.T) {
 		// The base cannot pass a pending upload, so the log is not truncated through it. A truncation
 		// for an earlier upload can still end here.
 		require.LessOrEqual(t, current["snapshot_index"], before["applied_index"])
+		require.LessOrEqual(t, current["snapshot_index"], current["shared_state"].(map[string]any)["base_applied_index"])
 		resume()
 		require.NoError(t, <-done)
 		// After the upload, the base passes the writes, and the log truncates through them.
@@ -212,6 +213,7 @@ func TestS3Recovery(t *testing.T) {
 		current, err := c.http(leader, "/status", nil)
 		require.NoError(t, err)
 		require.LessOrEqual(t, current["snapshot_index"], before["applied_index"])
+		require.LessOrEqual(t, current["snapshot_index"], current["shared_state"].(map[string]any)["base_applied_index"])
 		c.stop(leader)
 		<-done
 		proxies[leader].clear()
