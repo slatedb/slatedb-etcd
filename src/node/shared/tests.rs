@@ -411,7 +411,10 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
+        // An early Put reply can come before its apply, so the last revision must be applied
+        // before an empty overlay means that the base holds every write.
+        status["revision"].as_i64() >= revisions.last().copied()
+            && status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
             && status["shared_state"]["base_applied_index"].as_u64() > Some(0)
     })
     .await;
