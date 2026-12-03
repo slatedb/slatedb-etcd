@@ -224,6 +224,14 @@ pub(crate) fn slatedb_settings() -> Settings {
             worker.bytes_to_fetch = COMPACTION_FETCH_BYTES;
         }
     }
+    // Measurement only: overrides for the s3r experiments.
+    if let Some(v) = std::env::var("S3R_L0_MAX_SSTS").ok().and_then(|v| v.parse().ok()) {
+        settings.l0_max_ssts = v;
+        settings.l0_max_ssts_per_key = v;
+    }
+    if let Some(v) = std::env::var("S3R_MAX_UNFLUSHED").ok().and_then(|v| v.parse().ok()) {
+        settings.max_unflushed_bytes = v;
+    }
     settings
 }
 
