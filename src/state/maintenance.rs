@@ -319,9 +319,9 @@ pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::st
 /// the publication of its checkpoint up to 20 s after this.
 const COMPACT_WAIT: Duration = Duration::from_secs(30);
 
-/// The error of a compaction that did not end in time. The job can still finish; a retry then
-/// finds less to compact.
-pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out; retry";
+/// The error of a compaction that did not end in time. The job can still finish, but a retry
+/// rewrites every SST again.
+pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out";
 
 /// Compact every L0 SST and sorted run into one sorted run, and wait up to `COMPACT_WAIT` for the
 /// end.

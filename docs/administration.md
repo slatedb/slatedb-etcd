@@ -122,8 +122,9 @@ NOSPACE alarms reject writes; deletion and compaction can free logical space bef
 Physical Compact waits for the MVCC deletion batch to flush to SlateDB.
 Defragment rewrites the current SST set and waits for the replacement manifest.
 It waits up to 30 s for the compaction and 20 s for its checkpoint. A wait that ends first returns
-`Unavailable`; the compaction goes on, so a retry finds less to do. Only stored data that does not
-decode returns `DataLoss`.
+`Unavailable`, and the compaction goes on. A retry rewrites all the data again, so Defragment cannot
+succeed on a state that takes more than 30 s to rewrite. Background compaction still reclaims space.
+Only stored data that does not decode returns `DataLoss`.
 Neither operation promises immediate filesystem shrinkage. SlateDB retains objects needed by
 checkpoints and reclaims obsolete objects through its own garbage collector.
 

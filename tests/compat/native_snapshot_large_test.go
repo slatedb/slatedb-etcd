@@ -60,8 +60,7 @@ func putRetrying(ctx context.Context, api *clientv3.Client, key, value string) (
 }
 
 // defragmentRetrying runs Defragment until it succeeds. On a busy host the compaction of a large
-// state can outlast the server's wait; the server then returns Unavailable, and the job goes on,
-// so a retry finds less to do.
+// state can outlast the server's wait, and the server then returns Unavailable.
 func defragmentRetrying(ctx context.Context, api *clientv3.Client, endpoint string) error {
 	for {
 		_, err := api.Defragment(ctx, endpoint)

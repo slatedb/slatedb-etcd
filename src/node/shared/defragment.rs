@@ -179,7 +179,7 @@ mod failure_tests {
         ));
         assert_eq!(timed_out.code, tonic::Code::Unavailable as i32);
         assert!(
-            timed_out.message.contains("timed out; retry"),
+            timed_out.message.contains("timed out"),
             "{}",
             timed_out.message
         );
