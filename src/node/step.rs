@@ -24,6 +24,9 @@ impl Node {
             );
             return Ok(());
         }
+        if self.hold_peer_read(&message) {
+            return Ok(());
+        }
         self.raw.step(message)?;
         if let Err(error) = self.propose_term_start() {
             tracing::warn!(%error, "cannot propose the term-start entries");

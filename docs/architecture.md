@@ -250,6 +250,12 @@ until apply passes it, also after a snapshot ended the held job.
 
 The receiving replica submits a unique context through raft-rs Safe ReadIndex.
 A follower sends the request through Raft to its known leader.
+raft-rs starts a heartbeat round for each forwarded request, so with one batch in flight on each
+member the leader would send about `n * n` heartbeats per round of reads. The leader instead holds
+a forwarded request until it starts its next own round, then answers every request that the round
+carried with that round's index. The round starts after the request arrived, so the reply proves
+the same as raft-rs's own round. It holds at most 1,024 requests; more go to raft-rs. A held
+request ends with a term change or after five seconds, and the follower sends it again.
 The context includes a process nonce and a counter, so restart cannot reuse an old context.
 Pending reads share one frozen context per quorum round. Later reads wait for the next round.
 Raft confirms leadership through a quorum and returns the associated committed index.

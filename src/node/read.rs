@@ -2,6 +2,7 @@ use super::*;
 pub(super) mod executor;
 #[cfg(test)]
 pub(super) mod fault_tests;
+pub(super) mod peer;
 pub(super) mod table;
 
 impl Node {
@@ -48,9 +49,19 @@ impl Node {
     }
 
     pub(super) fn issue_reads(&mut self) {
+        let leads = self.raw.raft.state == StateRole::Leader;
         // Freeze the batch before asking the quorum. Later requests need a new proof.
         if let Some(context) = self.reads.issue() {
+            if leads {
+                self.peer_reads.board(context);
+            }
             self.raw.read_index(self.reads.context(context));
+        } else if leads && self.peer_reads.has_waiting() && !self.peer_reads.in_flight() {
+            // Forwarded requests without a local read start a round of their own.
+            if let Some(round) = self.reads.next_id() {
+                self.peer_reads.board(round);
+                self.raw.read_index(self.reads.context(round));
+            }
         }
     }
 
@@ -59,7 +70,23 @@ impl Node {
         for context in self.reads.retry() {
             self.raw.read_index(self.reads.context(context));
         }
+        self.peer_reads.tick();
         self.retry_renewals();
+    }
+
+    /// Hold a ReadIndex request that a member forwarded to this leader for the next round, see
+    /// `read::peer`. Return false if raft-rs must answer it.
+    pub(super) fn hold_peer_read(&mut self, message: &Message) -> bool {
+        let raft = &self.raw.raft;
+        message.get_msg_type() == MessageType::MsgReadIndex
+            && raft.state == StateRole::Leader
+            && message.from != 0
+            && message.from != raft.id
+            && message.entries.len() == 1
+            && !raft.prs().is_singleton()
+            && self
+                .peer_reads
+                .add(message.from, message.entries[0].data.to_vec(), raft.term)
     }
 
     pub(super) fn confirm_reads(&mut self, reads: Vec<raft::ReadState>) {
@@ -71,8 +98,41 @@ impl Node {
             let raft = &self.raw.raft;
             self.reads
                 .confirm(id, state.index, raft.term, raft.leader_id, raft.state);
+            self.answer_peer_reads(id, state.index);
         }
         self.fence_reads();
+    }
+
+    /// The round `round` proved the leadership at `index`. Answer the forwarded requests that it
+    /// carried, as raft-rs answers a request after its own round. The replies need no durable
+    /// state, so they leave at once: a confirmation can arrive after this turn took its Ready.
+    fn answer_peer_reads(&mut self, round: u64, index: u64) {
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader {
+            return;
+        }
+        let (id, term) = (raft.id, raft.term);
+        let replies: Vec<Message> = self
+            .peer_reads
+            .confirm(round, term)
+            .into_iter()
+            .map(|read| {
+                let mut reply = Message::default();
+                reply.set_msg_type(MessageType::MsgReadIndexResp);
+                reply.from = id;
+                reply.to = read.from;
+                reply.term = term;
+                reply.index = index;
+                reply.entries = vec![raft::eraftpb::Entry {
+                    data: read.context,
+                    ..Default::default()
+                }];
+                reply
+            })
+            .collect();
+        if !replies.is_empty() {
+            self.send(replies);
+        }
     }
 
     pub(super) fn schedule_reads(&mut self) {
@@ -105,6 +165,8 @@ impl Node {
 
     pub(super) fn expire_reads(&mut self) {
         let raft = &self.raw.raft;
+        self.peer_reads
+            .expire(raft.term, raft.state == StateRole::Leader);
         let failed = self.reads.expire(raft.term, raft.leader_id, raft.state);
         if failed > 0 {
             self.metrics.failed_read_indexes.inc_by(failed as u64);

@@ -1730,3 +1730,188 @@ async fn auto_compaction_waits_for_pending_removal() {
         sim.assert_acknowledged(id).await;
     }
 }
+
+impl Simulation {
+    /// Start a linearizable Range of every `key-` row on member `id`. `drive` checks that the
+    /// reply holds each write that was acknowledged before this call.
+    async fn read_on(&mut self, id: u64) {
+        let (tx, rx) = oneshot::channel();
+        let request = RequestOp {
+            request: Some(Op::RequestRange(RangeRequest {
+                key: b"key-".to_vec(),
+                range_end: b"key.".to_vec(),
+                ..Default::default()
+            })),
+        };
+        self.nodes
+            .get_mut(&id)
+            .unwrap()
+            .linear_read_auth(request, None, ClientResponse::Kv(tx));
+        self.trace.push(format!("read {id}"));
+        self.reads.push(ReadRequest {
+            node: id,
+            known: self.acknowledged.clone(),
+            reply: rx,
+        });
+        self.drive().await;
+    }
+
+    /// Heartbeats that `leader` sent, among the delivered messages in the trace.
+    fn heartbeats_from(&self, leader: u64) -> usize {
+        let prefix = format!("message {leader} ");
+        self.trace
+            .iter()
+            .filter(|line| line.starts_with(&prefix) && line.contains(" MsgHeartbeat "))
+            .count()
+    }
+}
+
+/// Linearizable reads of all four followers of a five-member cluster share one leader round:
+/// the leader holds each forwarded ReadIndex for its next round instead of starting a round per
+/// request, which would send four heartbeats for each of the four requests.
+#[tokio::test]
+async fn follower_reads_share_the_leaders_rounds() {
+    let mut sim = Simulation::with_size(43, 5).await;
+    while sim.leader().is_none() {
+        sim.settle(1).await;
+    }
+    sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
+    sim.write(3).await;
+    let leader = sim.leader().unwrap();
+    let followers: Vec<u64> = (1..=5).filter(|&id| id != leader).collect();
+    for _wave in 0..3 {
+        let before = (sim.heartbeats_from(leader), sim.read_count);
+        for &id in &followers {
+            sim.read_on(id).await;
+        }
+        // The forwarded requests reach the leader before it drives its next Ready.
+        let (forwarded, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut sim.messages)
+            .into_iter()
+            .partition(|m| m.get_msg_type() == MessageType::MsgReadIndex);
+        sim.messages = rest;
+        assert_eq!(forwarded.len(), followers.len());
+        let node = sim.nodes.get_mut(&leader).unwrap();
+        for message in forwarded {
+            node.step_peer(message).unwrap();
+        }
+        sim.drive().await;
+        // Deliver without ticks, so the leader sends no periodic heartbeat.
+        for _ in 0..400 {
+            if sim.reads.is_empty() && sim.messages.is_empty() {
+                break;
+            }
+            sim.deliver(false).await;
+        }
+        assert!(sim.reads.is_empty(), "a follower read got no proof");
+        assert_eq!(sim.read_count - before.1, followers.len());
+        let heartbeats = sim.heartbeats_from(leader) - before.0;
+        assert_eq!(
+            heartbeats,
+            followers.len(),
+            "one round answers every follower"
+        );
+        sim.write(1).await;
+    }
+}
+
+/// A follower that misses the latest writes serves a linearizable read only after it applies
+/// them: the leader's reply carries the commit index of a round that started after the request.
+#[tokio::test]
+async fn a_lagging_follower_read_waits_for_the_writes_before_it() {
+    let mut sim = Simulation::with_size(44, 5).await;
+    while sim.leader().is_none() {
+        sim.settle(1).await;
+    }
+    sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
+    sim.write(2).await;
+    let leader = sim.leader().unwrap();
+    let lagging = (1..=5).find(|&id| id != leader).unwrap();
+    let mut held = Vec::new();
+    let hold = |sim: &mut Simulation, held: &mut Vec<Message>| {
+        let (appends, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut sim.messages)
+            .into_iter()
+            .partition(|m| m.to == lagging && m.get_msg_type() == MessageType::MsgAppend);
+        sim.messages = rest;
+        held.extend(appends);
+    };
+    // Three writes that the other four members acknowledge.
+    let acknowledged = sim.acknowledged.len();
+    for _ in 0..3 {
+        sim.propose().await;
+        for _ in 0..60 {
+            hold(&mut sim, &mut held);
+            sim.deliver(false).await;
+        }
+    }
+    hold(&mut sim, &mut held);
+    assert_eq!(sim.acknowledged.len(), acknowledged + 3);
+    sim.read_on(lagging).await;
+    for _ in 0..200 {
+        hold(&mut sim, &mut held);
+        if sim.messages.is_empty() {
+            break;
+        }
+        sim.deliver(false).await;
+    }
+    assert_eq!(
+        sim.reads.len(),
+        1,
+        "the read must wait for the missing writes"
+    );
+    sim.messages.extend(held);
+    for _ in 0..400 {
+        if sim.reads.is_empty() {
+            break;
+        }
+        sim.deliver(false).await;
+    }
+    assert!(
+        sim.reads.is_empty(),
+        "the read did not complete after the writes arrived"
+    );
+}
+
+/// Follower reads, lost and repeated messages, ticks, and leader changes: every read that
+/// completes holds each write acknowledged before it started (`drive` checks it).
+#[tokio::test]
+async fn follower_reads_stay_linearizable_under_faults() {
+    for seed in [5, 6, 7] {
+        let mut sim = Simulation::with_size(seed, 5).await;
+        while sim.leader().is_none() {
+            sim.settle(1).await;
+        }
+        sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
+        let mut completed = 0;
+        for step in 0..300 {
+            match sim.choose(6) {
+                0 => sim.propose().await,
+                1 => {
+                    let id = 1 + sim.choose(5) as u64;
+                    sim.read_on(id).await;
+                }
+                2 => {
+                    let id = 1 + sim.choose(5) as u64;
+                    sim.tick(id).await;
+                }
+                3 if step % 60 == 59 => {
+                    if let Some(leader) = sim.leader() {
+                        let target = 1 + (leader % 5);
+                        sim.nodes
+                            .get_mut(&leader)
+                            .unwrap()
+                            .raw
+                            .transfer_leader(target);
+                    }
+                }
+                _ => {
+                    for _ in 0..5 {
+                        sim.deliver(true).await;
+                    }
+                }
+            }
+            completed = sim.read_count;
+        }
+        sim.settle(4).await;
+        assert!(completed > 0, "seed {seed}: no follower read completed");
+    }
+}
