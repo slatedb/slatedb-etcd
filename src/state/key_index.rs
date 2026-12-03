@@ -23,6 +23,9 @@ use prost::Message;
 use crate::mvcc::CURRENT;
 use crate::state::{StateRead, StateScan};
 
+mod counted;
+use counted::CountedKeys;
+
 /// The revision metadata of one current key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyMeta {
@@ -107,14 +110,13 @@ impl KeyIndex {
             let key: Arc<[u8]> = key.into();
             index.link(meta.lease, key.clone());
             index.keys.insert(key.clone(), meta);
-            sorted.push((key, Presence::Live));
+            sorted.push(key);
         }
-        // The scan returns each key once in ascending order, so `collect` builds the tree in bulk.
-        let keys = sorted.into_iter().collect();
+        // The scan returns each key once in ascending order, so the blocks fill in one pass.
         index.order = Arc::new(KeyOrder {
             keys: RwLock::new(Ordered {
-                keys,
-                history: VecDeque::new(),
+                live: CountedKeys::from_sorted(sorted),
+                ..Ordered::default()
             }),
             pins: Mutex::default(),
         });
@@ -230,15 +232,8 @@ impl KeyIndex {
     #[cfg(test)]
     pub(crate) async fn matches(&self, db: &impl StateRead) -> Result<bool> {
         let fresh = Self::load(db).await?;
-        let latest = self.pin(u64::MAX);
-        let ordered = self.order.keys.read().unwrap();
-        let visible: Vec<&[u8]> = ordered
-            .keys
-            .iter()
-            .filter(|(_, presence)| presence.visible(latest.seq))
-            .map(|(key, _)| key.as_ref())
-            .collect();
-        let mut current: Vec<&[u8]> = self.keys.keys().map(AsRef::as_ref).collect();
+        let visible = self.order.keys.read().unwrap().visible(u64::MAX);
+        let mut current: Vec<Arc<[u8]>> = self.keys.keys().cloned().collect();
         current.sort_unstable();
         Ok(fresh.keys == self.keys
             && fresh.leases == self.leases
@@ -254,6 +249,10 @@ impl KeyIndex {
 /// its SlateDB batch, so a view pinned at sequence `s` sees exactly the keys of the
 /// `etcd/current/` rows that its SlateDB snapshot at `s` holds. Overwrites of a current key do not
 /// change the set. History older than every pinned view is folded into the base state.
+///
+/// A count costs O(log n) for the keys without history, plus one visibility check for each key of
+/// the interval with history. Only creations and deletions after the oldest pinned view have
+/// history.
 #[derive(Default)]
 pub(crate) struct KeyOrder {
     keys: RwLock<Ordered>,
@@ -261,31 +260,24 @@ pub(crate) struct KeyOrder {
     pins: Mutex<BTreeMap<u64, usize>>,
 }
 
+/// A key is in at most one of `live` and `changed`.
 #[derive(Default)]
 struct Ordered {
-    keys: BTreeMap<Arc<[u8]>, Presence>,
+    /// Keys present at every sequence that a pinned view can use.
+    live: CountedKeys,
+    /// Keys with history: `(seq, present)` changes in sequence order. The key is absent before
+    /// the first change.
+    changed: BTreeMap<Arc<[u8]>, Vec<(u64, bool)>>,
     /// Keys with history, by the sequence number of the change.
     history: VecDeque<(u64, Arc<[u8]>)>,
 }
 
-enum Presence {
-    /// Present at every sequence that a pinned view can use.
-    Live,
-    /// `(seq, present)` changes in sequence order. The key is absent before the first change.
-    History(Vec<(u64, bool)>),
-}
-
-impl Presence {
-    fn visible(&self, seq: u64) -> bool {
-        match self {
-            Self::Live => true,
-            Self::History(changes) => changes
-                .iter()
-                .rev()
-                .find(|(at, _)| *at <= seq)
-                .is_some_and(|(_, present)| *present),
-        }
-    }
+fn visible(changes: &[(u64, bool)], seq: u64) -> bool {
+    changes
+        .iter()
+        .rev()
+        .find(|(at, _)| *at <= seq)
+        .is_some_and(|(_, present)| *present)
 }
 
 impl KeyOrder {
@@ -315,26 +307,26 @@ impl KeyOrder {
         for (key, present) in changes {
             // Without an older pinned view, the change is the base state.
             if oldest.is_none_or(|oldest| oldest >= seq) {
+                ordered.changed.remove(&key);
                 if present {
-                    ordered.keys.insert(key, Presence::Live);
+                    ordered.live.insert(key);
                 } else {
-                    ordered.keys.remove(&key);
+                    ordered.live.remove(&key);
                 }
                 continue;
             }
-            match ordered.keys.get_mut(&key) {
-                Some(Presence::History(changes)) => match changes.last_mut() {
+            if let Some(changes) = ordered.changed.get_mut(&key) {
+                match changes.last_mut() {
                     Some(last) if last.0 == seq => last.1 = present,
                     _ => changes.push((seq, present)),
-                },
-                Some(presence @ Presence::Live) => {
-                    *presence = Presence::History(vec![(0, true), (seq, present)]);
                 }
-                None => {
-                    ordered
-                        .keys
-                        .insert(key.clone(), Presence::History(vec![(seq, present)]));
-                }
+            } else {
+                let changes = if ordered.live.remove(&key) {
+                    vec![(0, true), (seq, present)]
+                } else {
+                    vec![(seq, present)]
+                };
+                ordered.changed.insert(key.clone(), changes);
             }
             ordered.history.push_back((seq, key));
         }
@@ -348,7 +340,7 @@ impl Ordered {
     fn prune(&mut self, oldest: u64) {
         while self.history.front().is_some_and(|(seq, _)| *seq <= oldest) {
             let (_, key) = self.history.pop_front().unwrap();
-            let Some(Presence::History(changes)) = self.keys.get_mut(&key) else {
+            let Some(changes) = self.changed.get_mut(&key) else {
                 continue;
             };
             let Some(base) = changes.iter().rposition(|(seq, _)| *seq <= oldest) else {
@@ -358,12 +350,25 @@ impl Ordered {
             changes[0].0 = 0;
             if changes.len() == 1 {
                 if changes[0].1 {
-                    self.keys.insert(key, Presence::Live);
-                } else {
-                    self.keys.remove(&key);
+                    self.live.insert(key.clone());
                 }
+                self.changed.remove(&key);
             }
         }
+    }
+
+    /// The keys visible at `seq`, in order.
+    #[cfg(test)]
+    fn visible(&self, seq: u64) -> Vec<Arc<[u8]>> {
+        let mut keys: Vec<Arc<[u8]>> = self.live.iter().cloned().collect();
+        keys.extend(
+            self.changed
+                .iter()
+                .filter(|(_, changes)| visible(changes, seq))
+                .map(|(key, _)| key.clone()),
+        );
+        keys.sort_unstable();
+        keys
     }
 }
 
@@ -385,11 +390,12 @@ impl KeyPin {
             Bound::Excluded(end)
         };
         let ordered = self.order.keys.read().unwrap();
-        ordered
-            .keys
+        let changed = ordered
+            .changed
             .range::<[u8], _>((Bound::Included(begin), upper))
-            .filter(|(_, presence)| presence.visible(self.seq))
-            .count() as i64
+            .filter(|(_, changes)| visible(changes, self.seq))
+            .count();
+        (ordered.live.count(begin, upper) + changed) as i64
     }
 }
 
@@ -458,12 +464,7 @@ mod tests {
     }
 
     fn history_len(index: &KeyIndex) -> usize {
-        let ordered = index.order.keys.read().unwrap();
-        ordered
-            .keys
-            .values()
-            .filter(|presence| matches!(presence, Presence::History(_)))
-            .count()
+        index.order.keys.read().unwrap().changed.len()
     }
 
     #[test]
@@ -517,8 +518,78 @@ mod tests {
         delete(&mut index, b"f");
         index.commit(7);
         assert_eq!(history_len(&index), 0);
-        assert_eq!(index.order.keys.read().unwrap().keys.len(), 3);
+        assert_eq!(index.order.keys.read().unwrap().live.len(), 3);
         assert!(index.order.pins.lock().unwrap().is_empty());
+    }
+
+    /// Random creations, overwrites, and deletions with pins that come and go. Each pinned count
+    /// must equal a naive count over the key set of the pinned sequence, and history must fold
+    /// away once no pin needs it.
+    #[test]
+    fn pinned_counts_match_naive_snapshots() {
+        use counted::tests::{key, Rng};
+        use std::collections::BTreeSet;
+        for seed in 0..10 {
+            let mut rng = Rng(seed);
+            let alphabet = 3 + rng.below(10);
+            let mut index = KeyIndex::default();
+            let mut current = BTreeSet::<Vec<u8>>::new();
+            let mut snapshots = BTreeMap::from([(0, BTreeSet::new())]);
+            let mut pins: Vec<KeyPin> = vec![];
+            for seq in 1..=600u64 {
+                for _ in 0..rng.below(6) {
+                    let k = key(&mut rng, alphabet);
+                    if rng.below(3) == 0 {
+                        delete(&mut index, &k);
+                        current.remove(&k);
+                    } else {
+                        put(&mut index, &k);
+                        current.insert(k);
+                    }
+                }
+                index.commit(seq);
+                snapshots.insert(seq, current.clone());
+                // Reads pin the latest applied sequence. Some pins live long.
+                if rng.below(4) == 0 {
+                    pins.push(index.pin(seq));
+                }
+                if !pins.is_empty() && rng.below(if seq > 500 { 1 } else { 5 }) == 0 {
+                    pins.swap_remove(rng.below(pins.len() as u64) as usize);
+                }
+                for pin in &pins {
+                    let keys = &snapshots[&pin.seq];
+                    for _ in 0..3 {
+                        let begin = key(&mut rng, alphabet);
+                        let end = if rng.below(4) == 0 {
+                            vec![0]
+                        } else {
+                            key(&mut rng, alphabet)
+                        };
+                        let naive = if end == [0] {
+                            keys.range(begin.clone()..).count()
+                        } else if begin >= end {
+                            0
+                        } else {
+                            keys.range(begin.clone()..end.clone()).count()
+                        };
+                        assert_eq!(
+                            pin.count(&begin, &end),
+                            naive as i64,
+                            "seed {seed} seq {seq}"
+                        );
+                    }
+                }
+            }
+            drop(pins);
+            put(&mut index, b"z");
+            index.commit(601);
+            current.insert(b"z".to_vec());
+            assert_eq!(history_len(&index), 0, "seed {seed}");
+            let ordered = index.order.keys.read().unwrap();
+            assert!(ordered.history.is_empty());
+            let visible: Vec<Vec<u8>> = ordered.visible(601).iter().map(|k| k.to_vec()).collect();
+            assert_eq!(visible, current.into_iter().collect::<Vec<_>>());
+        }
     }
 
     /// The startup load reads rows from several SSTs and the memtable with read-ahead. It must
@@ -581,15 +652,7 @@ mod tests {
         assert_eq!(loaded.len(), expected.len());
         assert_eq!(loaded.pin(u64::MAX).count(b"", &[0]), loaded.len() as i64);
         // The ordered user keys, not only their number, match the visible keys.
-        let visible = |index: &KeyIndex| -> Vec<Arc<[u8]>> {
-            let ordered = index.order.keys.read().unwrap();
-            ordered
-                .keys
-                .iter()
-                .filter(|(_, presence)| presence.visible(u64::MAX))
-                .map(|(key, _)| key.clone())
-                .collect()
-        };
+        let visible = |index: &KeyIndex| index.order.keys.read().unwrap().visible(u64::MAX);
         assert_eq!(visible(&loaded), visible(&expected));
         assert_eq!(loaded.lease_keys(3), expected.lease_keys(3));
         db.close().await.unwrap();

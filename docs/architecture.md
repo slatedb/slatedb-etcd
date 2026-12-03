@@ -600,7 +600,9 @@ The journal scan decodes only the event keys, types, and revisions, and the Rang
 `limit + 1` old values.
 A page then costs about `limit` rows plus a key decode of the writes after its revision.
 It does not depend on the history size.
-The count also walks the in-memory key order of the interval, as a current-revision count does.
+The count also reads the in-memory key order, as a current-revision count does.
+The key order counts an interval in O(log n) from sorted key blocks with per-block counts.
+It also checks each key of the interval that was created or deleted after the oldest pinned view.
 Debug builds also read the history rows and check the result against them.
 
 The other historical Ranges read the history rows of their key interval.
