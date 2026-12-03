@@ -193,6 +193,8 @@ pub struct NodeOptions {
     /// The most learners that a member add can leave. Each proposal carries it, so apply uses
     /// the proposer's value on every member.
     pub max_learners: u32,
+    /// The most observers that an observer add can leave. See `--max-observers`.
+    pub max_observers: u32,
     /// This member is a read replica and stops if it is a voter. See `--replica`.
     pub replica: bool,
     pub join: bool,
@@ -1313,6 +1315,8 @@ impl Node {
                     crate::cluster::Command::List(_)
                         | crate::cluster::Command::Update(_)
                         | crate::cluster::Command::Publish { .. }
+                        | crate::cluster::Command::AddObserver { .. }
+                        | crate::cluster::Command::RemoveObserver(_)
                 ) =>
             {
                 Some(request.change())

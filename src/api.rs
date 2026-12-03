@@ -110,6 +110,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/status", get(status))
         .route("/debug/log-stats", get(log_stats))
         .route("/checkpoint", post(checkpoint))
+        .route("/members/observers", post(add_observer))
         .route("/debug/value", get(local_value));
     if state.fault_controls {
         router = router
@@ -335,6 +336,30 @@ async fn log_stats(State(state): State<ApiState>) -> Result<Json<Value>, ApiErro
 
 async fn checkpoint(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     dispatch(state, Event::Checkpoint).await
+}
+
+#[derive(Deserialize)]
+struct ObserverRequest {
+    peer_urls: Vec<String>,
+}
+
+/// Add an observer: a read replica outside the Raft configuration. etcd's MemberAdd has no
+/// field for it. The leader applies its `--max-observers`; a follower answers `not leader`.
+/// MemberRemove removes an observer.
+async fn add_observer(
+    State(state): State<ApiState>,
+    Json(request): Json<ObserverRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let member = crate::proto::etcdserverpb::Member {
+        id: (uuid::Uuid::new_v4().as_u128() as u64).max(1),
+        peer_ur_ls: request.peer_urls,
+        is_learner: true,
+        ..Default::default()
+    };
+    dispatch(state, |tx| {
+        Event::Cluster(crate::cluster::Command::AddObserver { member, max: 0 }, tx)
+    })
+    .await
 }
 
 #[derive(Deserialize)]

@@ -141,6 +141,18 @@ impl Node {
         credentials: crate::auth::Credentials,
         response: Response,
     ) -> Result<()> {
+        // An observer is not a Raft member: MemberRemove of an observer is a plain entry, and
+        // an observer add takes this leader's `--max-observers`.
+        let request = match request {
+            C::Remove(id) if self.state.members.observers.contains_key(&id) => {
+                C::RemoveObserver(id)
+            }
+            C::AddObserver { member, .. } => C::AddObserver {
+                member,
+                max: self.options.max_observers,
+            },
+            request => request,
+        };
         if matches!(request, C::List(_)) {
             let mut header = ResponseHeader {
                 revision: self.state.revision,
@@ -149,7 +161,7 @@ impl Node {
             self.fill_header(Some(&mut header));
             let _ = response.send(Ok(serde_json::to_value(Outcome {
                 result: Ok(json!({"header": header,
-                    "members": self.state.members.members.values().collect::<Vec<_>>()})),
+                    "members": self.state.members.listed()})),
             })?));
             return Ok(());
         }
@@ -252,7 +264,11 @@ impl Node {
                 C::Promote(_) => {
                     voters.iter().filter(|m| connected(m.id)).count() >= voters.len().div_ceil(2)
                 }
-                C::Update(_) | C::List(_) | C::Publish { .. } => true,
+                C::Update(_)
+                | C::List(_)
+                | C::Publish { .. }
+                | C::AddObserver { .. }
+                | C::RemoveObserver(_) => true,
             };
             if !healthy {
                 return Err(KvError::new(Code::Unavailable, "unhealthy cluster"));
@@ -648,5 +664,66 @@ mod tests {
         let node = new_shared_member(dir.path(), &[seed, put(1)]).await;
         assert_eq!((node.state.applied, node.state.revision), (3, 2));
         assert!(node.state.members_row.is_some());
+    }
+
+    /// Send `request` on the leader, commit it, and return the outcome.
+    async fn cluster(node: &mut Node, request: C) -> std::result::Result<Value, KvError> {
+        let (tx, mut rx) = oneshot::channel();
+        node.cluster_request(request, Default::default(), tx)
+            .unwrap();
+        commit_with_peer(node).await;
+        let value = rx.try_recv().expect("no reply").unwrap();
+        let outcome: Outcome<Value> = serde_json::from_value(value).unwrap();
+        outcome.result
+    }
+
+    /// An observer joins the member list as a learner, stays out of the Raft configuration,
+    /// cannot be promoted, and MemberRemove removes it.
+    #[tokio::test]
+    async fn an_observer_stays_out_of_the_raft_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        let conf = node.raw.raft.prs().conf().to_conf_state();
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let request = C::AddObserver {
+            member: observer.clone(),
+            max: 0,
+        };
+        let added = cluster(&mut node, request).await.unwrap();
+        assert_eq!(added["member"]["id"], 9, "{added}");
+        assert_eq!(added["member"]["is_learner"], true, "{added}");
+        assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
+        assert!(node.state.members.observers.contains_key(&9));
+        // The leader's --max-observers applies, not the request's.
+        let second = C::AddObserver {
+            member: crate::proto::etcdserverpb::Member {
+                id: 10,
+                peer_ur_ls: vec!["http://127.0.0.1:10".into()],
+                ..Default::default()
+            },
+            max: 5,
+        };
+        let refused = cluster(&mut node, second).await.unwrap_err();
+        assert_eq!(refused.code, Code::FailedPrecondition as i32);
+        let refused = cluster(&mut node, C::Promote(9)).await.unwrap_err();
+        assert_eq!(refused.code, Code::FailedPrecondition as i32);
+        let listed = cluster(&mut node, C::List(Default::default()))
+            .await
+            .unwrap();
+        let ids: Vec<_> = listed["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 9]);
+        cluster(&mut node, C::Remove(9)).await.unwrap();
+        assert!(node.state.members.observers.is_empty());
+        assert!(node.state.members.removed.contains(&9));
+        assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
     }
 }

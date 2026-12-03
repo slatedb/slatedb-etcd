@@ -87,9 +87,15 @@ impl StateMachine {
             .map(|()| {
                 members.apply(request);
                 let mut response = serde_json::json!({"header": mvcc::header(self.revision),
-                "members": members.members.values().collect::<Vec<_>>()});
-                if let crate::cluster::Command::Add(member) = request {
-                    response["member"] = serde_json::json!(member);
+                "members": members.listed()});
+                match request {
+                    crate::cluster::Command::Add(member) => {
+                        response["member"] = serde_json::json!(member);
+                    }
+                    crate::cluster::Command::AddObserver { member, .. } => {
+                        response["member"] = serde_json::json!(members.observers[&member.id]);
+                    }
+                    _ => {}
                 }
                 response
             });

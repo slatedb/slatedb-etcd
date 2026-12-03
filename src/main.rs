@@ -201,6 +201,10 @@ struct Args {
     /// The most learners that the membership can hold, as etcd's flag. The leader's value applies.
     #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_LEARNERS)]
     max_learners: u32,
+    /// The most observers (read replicas outside the Raft configuration) that the membership
+    /// can hold. 0, the default, turns observers off. The leader's value applies.
+    #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_OBSERVERS)]
+    max_observers: u32,
     /// Run as a read replica: a learner that serves reads and Watch and is never promoted. It
     /// fails the leader's write probe, so `member promote` refuses it.
     #[arg(long)]
@@ -308,6 +312,7 @@ async fn run(args: Args) -> Result<()> {
         auth_token: args.auth_token,
         strict_reconfiguration: args.strict_reconfig_check,
         max_learners: args.max_learners,
+        max_observers: args.max_observers,
         replica: args.replica,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
