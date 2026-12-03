@@ -654,6 +654,23 @@ async fn a_learner_that_cannot_delete_stays_a_learner_with_one_scratch_object() 
     cluster.shutdown().await;
 }
 
+/// A voter cannot run as a read replica. The same member runs without the flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_stops_as_a_read_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut config = shared_config(dir.path(), &faults);
+    config.replica = true;
+    let mut server = Server::start(config.clone()).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(20), server.wait()).await;
+    let error = format!("{:#}", stopped.expect("the voter runs").unwrap_err());
+    assert!(error.contains("cannot run as a read replica"), "{error}");
+    config.replica = false;
+    let server = Server::start(config).await.unwrap();
+    server.wait_ready(Duration::from_secs(20)).await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 /// A read replica (`--replica`) stays a learner although its store is writable: it answers
 /// the write probe with a refusal and writes no scratch object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

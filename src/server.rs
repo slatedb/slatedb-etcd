@@ -67,8 +67,8 @@ pub struct ServerConfig {
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
-    /// A read replica: this member refuses the write probe before a promotion, so it stays a
-    /// learner. See `--replica`.
+    /// A read replica: this member refuses the write probe before a promotion, and stops if it is
+    /// a voter. See `--replica`.
     pub replica: bool,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
@@ -364,6 +364,7 @@ impl Server {
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
+                replica: config.replica,
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,

@@ -16,6 +16,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+        replica: false,
         join: false,
         quota_bytes: 0,
         quota_warning_fraction: 0.0,

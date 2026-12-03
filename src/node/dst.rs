@@ -287,6 +287,7 @@ impl Simulation {
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
                 max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+                replica: false,
                 join: self.joining == Some(id),
                 quota_bytes: flag,
                 quota_warning_fraction: 0.0,

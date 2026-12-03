@@ -74,18 +74,21 @@ leader. It reads the checkpoint from S3 to rebuild its key index, which can fill
 
 ### Read replicas
 
-A read replica is a learner started with `--replica`. It serves reads and Watch like any learner
-and is never promoted: it answers the leader's write probe with a refusal, so `member promote`
-fails with `FailedPrecondition` whatever its S3 credentials allow. It needs only read access to
-the shared state. Add replicas as learners (raise `--max-learners` on the voters), start each
-with `--join --replica`, and remove one with `member remove` when it is no longer needed.
+A read replica is a learner started with `--replica`. It serves reads and Watch like any learner.
+While it runs with the flag, `member promote` fails with `FailedPrecondition` whatever its S3
+credentials allow. A voter started with the flag stops with an error. A replica needs only read
+access to the shared state.
+
+Add each replica as a learner and start it with `--join --replica`. Each one uses a learner slot.
+Set `--max-learners` on the voters to the number of replicas plus one, so that a new voter can still
+join as a learner. Remove a replica with `member remove`.
 
 What a client sees on a replica:
 
 - Linearizable reads use ReadIndex through the leader and wait for the replica to apply that
   index, so they are as fresh as on the leader.
 - Serializable reads and Watch use the replica's applied state, which can trail the leader. Its
-  lag is `etcd_server_proposals_committed_total - etcd_server_proposals_applied_total`.
+  lag is the leader's `etcd_server_proposals_applied_total` minus the replica's.
   Serializable reads that move between replicas are not monotonic.
 - Writes are forwarded to the leader. The reply waits until the replica has applied the write,
   so a later read on the same replica sees it.
