@@ -113,6 +113,7 @@ Canceled, also for the first create of a stream, where etcd returns Created and 
 This matters only to clients that pick their own watch IDs.
 See [Shared state](docs/shared-state.md).
 Downgrade returns Unimplemented after administrator authorization.
+With Auth on, Alarm needs the root role. etcd lets any client change alarms.
 Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd
 does not do. `--auto-tls` and `--peer-auto-tls` are supported.
 HashKV requires revision records from database creation; older databases return a format error.
