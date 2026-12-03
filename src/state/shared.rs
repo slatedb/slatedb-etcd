@@ -900,14 +900,18 @@ async fn open_announced(
     while let Some((id, covers)) = current {
         let mut backoff = OPEN_RETRY_MIN;
         loop {
+            let started = std::time::Instant::now();
             match source.open_base(id).await {
                 Ok(base) => {
+                    let open_ms = started.elapsed().as_millis();
                     if tokio::time::timeout(WARM_MAX, source.warm(&base))
                         .await
                         .is_err()
                     {
                         tracing::debug!(%id, "the cache warm of a base reached its time limit");
                     }
+                    tracing::info!(target: "s3r", covers, row = base.applied, open_ms,
+                        warm_ms = started.elapsed().as_millis() - open_ms, "base opened");
                     opened.offer(base, covers);
                     break;
                 }

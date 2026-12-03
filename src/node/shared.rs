@@ -433,8 +433,13 @@ async fn write_batches(
     for (seq, batch) in batches {
         // A writer of an ended term writes no batch. See `clock::Gate`.
         gate.admit().await;
+        let started = std::time::Instant::now();
         db.write_with_options(batch.to_storage(), &WriteOptions { seqnum: seq })
             .await?;
+        let ms = started.elapsed().as_millis();
+        if ms >= 50 {
+            tracing::info!(target: "s3r", seq, ms, "materializer write stalled");
+        }
         *next = seq;
         progress.wrote(owner, seq);
     }
@@ -646,9 +651,11 @@ impl Publication {
             name: Some(view_name(last)),
             ..Default::default()
         };
+        let created = std::time::Instant::now();
         let checkpoint = db
             .create_checkpoint(CheckpointScope::Durable, &options)
             .await?;
+        tracing::info!(target: "s3r", ms = created.elapsed().as_millis(), "create_checkpoint");
         health.progressed();
         self.published = last;
         // A pending L0 commit can land first, so `F` comes from the checkpoint itself.
@@ -734,10 +741,12 @@ async fn publish(
             through: requested,
             republish: false,
         };
+        let pass = std::time::Instant::now();
         if flush {
             health.due();
             db.flush().await?;
             health.progressed();
+            tracing::info!(target: "s3r", ms = pass.elapsed().as_millis(), "publisher flush");
         }
         // SlateDB also flushes a full memtable by itself. Each advance gets one checkpoint.
         let last = db.manifest().last_l0_seq();
@@ -778,11 +787,17 @@ async fn publish(
             continue;
         }
         health.due();
+        let checkpointed = std::time::Instant::now();
         let created = publication.checkpoint(&db, &admin, &source, &health, last);
         let Some((id, base)) = created.await? else {
             continue;
         };
+        let announcing = std::time::Instant::now();
         let announced = announce(&events, &source, id).await;
+        tracing::info!(target: "s3r", last, row = base.applied,
+            checkpoint_ms = (announcing - checkpointed).as_millis(),
+            announce_ms = announcing.elapsed().as_millis(),
+            pass_ms = pass.elapsed().as_millis(), "publisher checkpoint");
         drop(base);
         let Some(accepted) = announced else {
             return Ok(());
