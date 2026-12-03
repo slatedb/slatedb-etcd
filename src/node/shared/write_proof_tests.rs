@@ -498,6 +498,11 @@ impl Learner {
 
     /// Start the learner, as a read replica (`--replica`) when `replica`.
     async fn start_as(mode: u8, replica: bool) -> Self {
+        Self::start_with(mode, replica, true).await
+    }
+
+    /// Start the new member as a learner or, without `learner`, as a voter.
+    async fn start_with(mode: u8, replica: bool, learner: bool) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = tempfile::tempdir().unwrap();
         let mut peers = BTreeMap::from([(1, crate::server::test_port())]);
@@ -518,7 +523,7 @@ impl Learner {
         let added = ClusterClient::new(channel(&voter).await)
             .member_add(MemberAddRequest {
                 peer_ur_ls: vec![format!("http://{address}")],
-                is_learner: true,
+                is_learner: learner,
             })
             .await
             .unwrap()
@@ -672,5 +677,26 @@ async fn a_read_replica_is_never_promoted() {
             .any(|path| path.contains("/shared/state/.probe/")),
         "{written:?}"
     );
+    cluster.shutdown().await;
+}
+
+/// A plain `member add` on one member: the new voter joins and the cluster commits again (#279).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_added_to_one_member_joins() {
+    use crate::proto::etcdserverpb::{kv_client::KvClient, PutRequest};
+    let cluster = Learner::start_with(0, false, false).await;
+    let mut kv = KvClient::new(channel(&cluster.voter).await);
+    let request = PutRequest {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        ..Default::default()
+    };
+    let write = async {
+        while kv.put(request.clone()).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let written = tokio::time::timeout(20 * SECOND, write).await;
+    written.expect("no write commits with the new voter");
     cluster.shutdown().await;
 }

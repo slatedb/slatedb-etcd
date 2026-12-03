@@ -1053,6 +1053,9 @@ impl Node {
                         index: message.index,
                         reject: true,
                         reject_hint: 0,
+                        // The log of the leader can start at index 1. Raft then sends no snapshot
+                        // unless the new member asks for one.
+                        request_snapshot: message.commit,
                         ..Default::default()
                     }]);
                     let _ = response.send(Ok(json!({"accepted": false})));
