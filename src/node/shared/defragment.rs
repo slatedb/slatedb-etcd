@@ -44,6 +44,22 @@ impl std::error::Error for TermEnded {}
 /// The longest time that a Defragment waits for its compacted checkpoint.
 const DEFRAGMENT_WAIT: Duration = Duration::from_secs(20);
 
+/// The error of a Defragment step that failed while this member still leads. Stored data that does
+/// not decode is `DataLoss`, as for a read. Anything else is retryable: a store error, a refused
+/// ID time, and a compaction or manifest wait that did not end in time. A newer compaction job
+/// can stand above the writer clock; the writer then opens again above it. See
+/// `fault::id_time_refused`.
+fn failure(error: anyhow::Error) -> KvError {
+    if fault::id_time_refused(&error) {
+        KvError::new(
+            tonic::Code::Unavailable,
+            "a newer compaction job stands above the writer clock; retry",
+        )
+    } else {
+        KvError::read_failure(error)
+    }
+}
+
 impl Defragment {
     /// Flush, compact every SST into one sorted run, and wait until this member applied the
     /// announcement of a checkpoint at or beyond the completed compaction manifest. An
@@ -70,13 +86,8 @@ impl Defragment {
                       error: anyhow::Error| {
             if !leads(leadership) || error.chain().any(|cause| cause.is::<TermEnded>()) {
                 lost()
-            } else if fault::id_time_refused(&error) {
-                KvError::new(
-                    tonic::Code::Unavailable,
-                    "a newer compaction job stands above the writer clock; retry",
-                )
             } else {
-                KvError::storage(error)
+                failure(error)
             }
         };
         self.pause_at(DefragmentStep::Flush).await;
@@ -153,4 +164,34 @@ async fn checkpoint_covers_compaction(
         .await?
         .iter()
         .any(|listed| listed.id == checkpoint && listed.manifest_id >= compacted_manifest_id))
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    /// A compaction that does not finish in time is retryable, never corrupt data. Stored data
+    /// that does not decode stays `DataLoss`, and a store error stays retryable.
+    #[test]
+    fn a_timed_out_compaction_is_retryable() {
+        let timed_out = failure(anyhow::anyhow!(
+            crate::state::maintenance::DEFRAGMENT_TIMED_OUT
+        ));
+        assert_eq!(timed_out.code, tonic::Code::Unavailable as i32);
+        assert!(
+            timed_out.message.contains("timed out; retry"),
+            "{}",
+            timed_out.message
+        );
+        let corrupt = failure(crate::storage_fault::stored("invalid row"));
+        assert_eq!(corrupt.code, tonic::Code::DataLoss as i32);
+        let store = failure(
+            slatedb::object_store::Error::Generic {
+                store: "test",
+                source: "connection reset".into(),
+            }
+            .into(),
+        );
+        assert_eq!(store.code, tonic::Code::Unavailable as i32);
+    }
 }

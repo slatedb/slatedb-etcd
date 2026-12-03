@@ -364,7 +364,7 @@ pub(crate) async fn serve_until<S: ConnectionService>(
             let _permit = permit;
             let Some(tls) = tls else {
                 let (executor, streams) = local::executor();
-                let builder = hyper_util::server::conn::auto::Builder::new(executor);
+                let builder = connection_builder(executor);
                 let connection = builder.serve_connection_with_upgrades(
                     TokioIo::new(coalesce::Coalesce::new(stream)),
                     TowerToHyperService::new(app),
@@ -401,7 +401,7 @@ pub(crate) async fn serve_until<S: ConnectionService>(
                 app
             };
             let (executor, streams) = local::executor();
-            let builder = hyper_util::server::conn::auto::Builder::new(executor);
+            let builder = connection_builder(executor);
             let connection = builder.serve_connection_with_upgrades(
                 TokioIo::new(coalesce::Coalesce::new(stream)),
                 TowerToHyperService::new(app),
@@ -412,6 +412,22 @@ pub(crate) async fn serve_until<S: ConnectionService>(
     drop(listener);
     connections.shutdown().await;
     result
+}
+
+/// The HTTP/2 connection window. h2 closes a connection whose unread small DATA frames exceed a
+/// budget of half this window, about 216 bytes per frame. A Watch client may pipeline thousands
+/// of small requests on one stream; a stream reads them at once, but a burst can arrive before
+/// it runs. With 16 MiB, the largest window that grpc-go grows to, the budget covers about
+/// 38,000 small frames; hyper's 1 MiB default covered about 2,400. The window also bounds the
+/// unread request bytes that one connection can hold.
+const CONNECTION_WINDOW: u32 = 16 << 20;
+
+fn connection_builder<E>(executor: E) -> hyper_util::server::conn::auto::Builder<E> {
+    let mut builder = hyper_util::server::conn::auto::Builder::new(executor);
+    builder
+        .http2()
+        .initial_connection_window_size(CONNECTION_WINDOW);
+    builder
 }
 
 #[cfg(test)]
