@@ -147,9 +147,9 @@ const META_CACHE_MAX: u64 = 4 * 1024 * 1024 * 1024;
 ///
 /// SST metadata is about 1.5-2% of SST data. A point read that misses the metadata cache reads
 /// the whole index of its SST, about 1 MB for a 64 MiB SST, so a budget below the metadata makes
-/// cold reads expensive. The cache holds only the metadata of SSTs that exist, so its memory grows
-/// with the data, up to this bound. It also keeps the metadata of SSTs that compaction replaced
-/// until it evicts them. With 16 GiB, the bound is 1 GiB, enough for about 50 GiB of SST data.
+/// cold reads expensive. The cache fills as SSTs are written and read, and it keeps the metadata of
+/// SSTs that compaction replaced until it evicts them, so it can reach the bound even when the live
+/// data is small. With 16 GiB, the bound is 1 GiB, enough for about 50 GiB of SST data.
 pub fn auto_meta_cache_bytes() -> u64 {
     meta_cache_bytes_for(memory_limit())
 }
@@ -181,7 +181,8 @@ fn memory_limit() -> Option<u64> {
 
 /// The smallest finite memory limit on the path of this process's memory cgroup, from its own
 /// cgroup up to the root of the mount. `cgroup` is `/proc/self/cgroup` and `mounts` is
-/// `/proc/self/mountinfo`. A unified (v2) hierarchy wins over a v1 memory hierarchy.
+/// `/proc/self/mountinfo`. A hybrid host mounts both versions and can keep the memory controller
+/// on v1, so the smallest finite limit of both hierarchies counts.
 fn cgroup_memory_limit(
     cgroup: &str,
     mounts: &str,
@@ -220,6 +221,7 @@ fn cgroup_memory_limit(
             Some((*fields.get(3)?, *fields.get(4)?))
         })
     };
+    let mut smallest: Option<u64> = None;
     for (v2, file) in [(true, "memory.max"), (false, "memory.limit_in_bytes")] {
         let (Some(path), Some((root, point))) = (path_of(v2), mount_of(v2)) else {
             continue;
@@ -242,9 +244,12 @@ fn cgroup_memory_limit(
                 break;
             }
         }
-        return limit;
+        smallest = match (smallest, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
-    None
+    smallest
 }
 
 impl StateCache {
@@ -793,6 +798,20 @@ mod meta_cache_tests {
         let mounts = "600 590 0:31 / /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n";
         let read = files(&[("/sys/fs/cgroup/memory.max", "4294967296\n")]);
         assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(4 * GIB));
+    }
+
+    #[test]
+    fn a_hybrid_host_reads_the_v1_memory_limit() {
+        // Both versions are mounted, and the memory controller stays on v1.
+        let cgroup = "9:memory:/system.slice/etcd.service\n\
+                      0::/system.slice/etcd.service\n";
+        let mounts = "29 25 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n\
+                      30 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+        let read = files(&[(
+            "/sys/fs/cgroup/memory/system.slice/etcd.service/memory.limit_in_bytes",
+            "2147483648\n",
+        )]);
+        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(2 * GIB));
     }
 
     #[test]
