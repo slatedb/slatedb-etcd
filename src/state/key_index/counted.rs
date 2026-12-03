@@ -4,10 +4,13 @@
 //! over the block lengths gives the number of keys before a block in O(log blocks). The rank of a
 //! key is that prefix plus a binary search in its block, so `count` costs two ranks. An insertion
 //! or a removal moves at most `MAX` pointers in one block and updates the tree. A block split or
-//! merge rebuilds the tree in O(blocks), at most once per `MAX / 4` changes of that block.
+//! merge rebuilds the tree in O(blocks). Splits and merges are rare: a split leaves two half-full
+//! blocks, and a merge needs a block below `MIN` keys. So the rebuild cost is amortized over many
+//! changes, although a merge followed by an insert can split the merged block again.
 //!
-//! A key costs one 16-byte slot (the shared `Arc`), and blocks are 25 to 100 percent full, against
-//! about 40 bytes plus node overhead per key in a `BTreeMap<Arc<[u8]>, _>`.
+//! A key costs one 16-byte slot (the shared `Arc`), against about 40 bytes plus node overhead per
+//! key in a `BTreeMap<Arc<[u8]>, _>`. Most blocks are 25 to 100 percent full. A block whose
+//! neighbours are too full to merge with can hold fewer keys.
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -16,6 +19,9 @@ use std::sync::Arc;
 const MAX: usize = 512;
 /// A block below this size merges with a neighbour when they fit in one block.
 const MIN: usize = MAX / 4;
+/// Keys in each block that `from_sorted` builds. The free quarter takes the first creations after
+/// a startup load without a split.
+const LOAD: usize = MAX * 3 / 4;
 
 #[derive(Default)]
 pub(super) struct CountedKeys {
@@ -31,10 +37,10 @@ impl CountedKeys {
     pub(super) fn from_sorted(keys: Vec<Arc<[u8]>>) -> Self {
         debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         let len = keys.len();
-        let mut blocks = Vec::with_capacity(len.div_ceil(MAX));
+        let mut blocks = Vec::with_capacity(len.div_ceil(LOAD));
         let mut keys = keys.into_iter().peekable();
         while keys.peek().is_some() {
-            blocks.push(keys.by_ref().take(MAX).collect());
+            blocks.push(keys.by_ref().take(LOAD).collect());
         }
         let mut set = Self {
             blocks,
@@ -309,22 +315,27 @@ pub(super) mod tests {
         let keys = |range: std::ops::Range<u32>| -> Vec<Arc<[u8]>> {
             range.map(|i| i.to_be_bytes().as_slice().into()).collect()
         };
-        let mut set = CountedKeys::from_sorted(keys(0..MAX as u32 * 3));
+        let (load, max, min) = (LOAD as u32, MAX as u32, MIN as u32);
+        let mut set = CountedKeys::from_sorted(keys(0..load * 3));
         assert_eq!(set.blocks.len(), 3);
-        // Ascending inserts into the last block split it.
-        for key in keys(MAX as u32 * 3..MAX as u32 * 3 + 1) {
+        // The last block takes `MAX - LOAD` ascending inserts without a split.
+        let end = load * 3 + max - load;
+        for key in keys(load * 3..end) {
             assert!(set.insert(key));
         }
+        assert_eq!(set.blocks.len(), 3);
+        // One more insert splits it.
+        assert!(set.insert(keys(end..end + 1).pop().unwrap()));
         assert_eq!(set.blocks.len(), 4);
         set.check();
         // Removing most of the middle block merges it with a neighbour.
-        for key in keys(MAX as u32..MAX as u32 * 2 - MIN as u32 + 1) {
+        for key in keys(load..load * 2 - min + 1) {
             assert!(set.remove(&key));
         }
         set.check();
         assert_eq!(set.blocks.len(), 3);
         // Removing everything leaves no blocks.
-        for key in keys(0..MAX as u32 * 3 + 1) {
+        for key in keys(0..end + 1) {
             set.remove(&key);
         }
         set.check();
