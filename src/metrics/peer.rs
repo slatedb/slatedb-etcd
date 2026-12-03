@@ -77,7 +77,7 @@ pub(super) fn collect(
     for (name, help, metrics) in [
         (
             "etcd_network_peer_sent_bytes_total",
-            "Raft payload bytes accepted by the peer, or taken by its Flow stream.",
+            "Raft payload bytes accepted by the peer, or queued on its Flow stream.",
             sent,
         ),
         (

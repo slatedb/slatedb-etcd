@@ -1318,7 +1318,14 @@ async fn flow_each_receipt_restarts_the_progress_timeout() {
                 "the sender dropped a stream that made progress"
             );
         } else {
-            assert_eq!(network_result(&mut completed).await, (false, false));
+            // The sender fails near 3.2 s, before the receiver's own 5 s deadline.
+            let result = tokio::time::timeout(Duration::from_millis(1600), completed.recv())
+                .await
+                .expect("the sender kept a stream without its Receipt");
+            assert!(matches!(
+                result,
+                Some(Event::NetworkResult { success: false, .. })
+            ));
             drop(second);
         }
         drop(messages);
