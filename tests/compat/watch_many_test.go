@@ -31,13 +31,14 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 	require.NoError(t, err)
 	// Read while sending, so neither side waits on flow control.
 	responses := make(chan *pb.WatchResponse, 2*watchers)
-	var recvErr error
+	// The reader owns Recv. It publishes the status that ends the stream.
+	ended := make(chan error, 1)
 	go func() {
 		defer close(responses)
 		for {
 			response, err := stream.Recv()
 			if err != nil {
-				recvErr = err
+				ended <- err
 				return
 			}
 			responses <- response
@@ -47,7 +48,9 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 		t.Helper()
 		select {
 		case response, ok := <-responses:
-			require.True(t, ok, "watch stream ended: %v", recvErr)
+			if !ok {
+				t.Fatalf("watch stream ended: %v", <-ended)
+			}
 			return response
 		case <-ctx.Done():
 			t.Fatal("no watch response")
@@ -57,9 +60,10 @@ func checkManyWatchers(t *testing.T, api *clientv3.Client) {
 	send := func(r *pb.WatchRequest) {
 		t.Helper()
 		if err := stream.Send(r); err != nil {
-			// Send returns io.EOF when the stream ended; Recv holds the status.
-			_, recv := stream.Recv()
-			require.NoError(t, err, "stream status: %v", recv)
+			// Send returns io.EOF when the stream ended; the reader gets the status.
+			for range responses {
+			}
+			t.Fatalf("send: %v; stream status: %v", err, <-ended)
 		}
 	}
 	key := func(id int64) string { return fmt.Sprintf("%s%d", prefix, id) }

@@ -1227,7 +1227,8 @@ impl Service {
     }
 }
 
-/// Request bytes that the reader of a stream holds before the stream loop takes them.
+/// Bytes that the reader of a stream holds before the stream loop takes them: each request's
+/// encoded size plus the size of its queue entry.
 const READ_AHEAD_BYTES: usize = 1 << 20;
 
 type ReadAhead = (
@@ -1249,17 +1250,20 @@ impl Drop for Reader {
 /// buffers, where h2 would close the connection. At most `READ_AHEAD_BYTES` of requests wait
 /// for the loop, plus one; then the reader stops reading. Each request carries its share of the
 /// budget until the loop drops it.
-fn read_ahead(
-    mut input: tonic::Streaming<WatchRequest>,
-) -> (mpsc::UnboundedReceiver<ReadAhead>, Reader) {
+fn read_ahead<S>(mut input: S) -> (mpsc::UnboundedReceiver<ReadAhead>, Reader)
+where
+    S: tokio_stream::Stream<Item = Result<WatchRequest, Status>> + Send + Unpin + 'static,
+{
+    use tokio_stream::StreamExt;
     let budget = Arc::new(tokio::sync::Semaphore::new(READ_AHEAD_BYTES));
     let (requests, received) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         loop {
-            let message = input.message().await;
+            let message = input.next().await.transpose();
             let permit = match &message {
                 Ok(Some(request)) => {
-                    let size = request.encoded_len().clamp(1, READ_AHEAD_BYTES) as u32;
+                    let size = std::mem::size_of::<ReadAhead>() + request.encoded_len();
+                    let size = size.min(READ_AHEAD_BYTES) as u32;
                     match budget.clone().acquire_many_owned(size).await {
                         Ok(permit) => Some(permit),
                         Err(_) => return,
@@ -2307,6 +2311,28 @@ mod tests {
         assert!(f.stream.hold_create(request(5, &key, 0)).unwrap().is_none());
         assert!(f.stream.hold_create(request(6, &key, 0)).is_err());
         f.close().await;
+    }
+
+    /// The reader of a stream stops reading once the requests that wait for the loop fill its
+    /// budget, counting their queue entries, and reads on when the loop takes them.
+    #[tokio::test]
+    async fn the_request_reader_holds_a_bounded_queue() {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = read.clone();
+        let input = tokio_stream::iter(std::iter::repeat_with(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(progress_request())
+        }));
+        let (mut requests, _reader) = read_ahead(input);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let entry = std::mem::size_of::<ReadAhead>() + progress_request().encoded_len();
+        let held = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(held <= READ_AHEAD_BYTES / entry + 2, "{held} requests held");
+        for _ in 0..held / 2 {
+            requests.recv().await.unwrap().0.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(read.load(std::sync::atomic::Ordering::Relaxed) > held);
     }
 
     /// A client that pipelines thousands of creates gets them all. The stream reads them as
