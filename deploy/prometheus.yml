@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: slatedb-etcd
+    static_configs:
+      - targets:
+          - 127.0.0.1:2390
+          - 127.0.0.1:2391
+          - 127.0.0.1:2392
+        labels:
+          cluster: compose-demo

@@ -525,7 +525,9 @@ mod tests {
             .await
             .unwrap();
         configure(&mut node);
+        // With the default timing, the Raft tick and the member work run together.
         while node.raw.raft.state != StateRole::Leader {
+            node.tick_raft().unwrap();
             node.tick().unwrap();
         }
         let commands = node

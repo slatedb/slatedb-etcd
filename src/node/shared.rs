@@ -1188,8 +1188,8 @@ impl Node {
             .or_else(|| self.options.peers.get(&id))
     }
 
-    /// Return true when the overlay is over the soft limit. The leader then rejects client
-    /// proposals. `ViewCheckpoint` entries are exempt.
+    /// Return true when the overlay is over the soft limit. New client writes then wait, and
+    /// membership changes fail. `ViewCheckpoint` entries and lease expiry are exempt.
     pub(super) fn overlay_full(&self) -> bool {
         let (_, _, bytes) = self.state.view;
         bytes > self.options.overlay_max_bytes
@@ -1341,7 +1341,9 @@ impl Node {
     /// leader and its writer keeps retrying. See `Handoff::step`.
     pub(super) fn tick_writer_health(&mut self) {
         let leader = self.raw.raft.state == StateRole::Leader;
-        let wait = TICK * HANDOFF_TIMEOUTS * self.raw.raft.election_timeout() as u32;
+        let wait = self.options.raft_timing.tick()
+            * HANDOFF_TIMEOUTS
+            * self.raw.raft.election_timeout() as u32;
         let paused = self.worker.control.paused();
         let held = self.apply_held_at.is_some() || paused.is_some();
         let (term, transferee) = (self.raw.raft.term, self.raw.raft.lead_transferee);

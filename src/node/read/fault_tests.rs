@@ -709,18 +709,19 @@ async fn too_many_waiting_creates_end_the_stream() {
     assert!(reply(&mut stream).await.created);
     failed_read(&faults).await;
     requests.send(progress_request()).await.unwrap();
-    for id in 100..164 {
+    let last = 100 + crate::grpc::MAX_WAITING_CREATES as i64 - 1;
+    for id in 100..=last {
         requests.send(late_create(id, 0)).await.unwrap();
     }
-    let cancel = RequestUnion::CancelRequest(WatchCancelRequest { watch_id: 163 });
+    let cancel = RequestUnion::CancelRequest(WatchCancelRequest { watch_id: last });
     requests.send(watch_request(cancel)).await.unwrap();
     let canceled = reply(&mut stream).await;
     assert!(
-        canceled.canceled && canceled.watch_id == 163,
+        canceled.canceled && canceled.watch_id == last,
         "{canceled:?}"
     );
-    requests.send(late_create(163, 0)).await.unwrap();
-    requests.send(late_create(164, 0)).await.unwrap();
+    requests.send(late_create(last, 0)).await.unwrap();
+    requests.send(late_create(last + 1, 0)).await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(2), stream.message())
         .await
         .expect("the stream did not end");

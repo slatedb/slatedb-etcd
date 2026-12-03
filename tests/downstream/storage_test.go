@@ -1,6 +1,7 @@
 package downstream
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -108,7 +110,17 @@ func backend(t *testing.T, kind string, progress time.Duration) *clientv3.Client
 				require.NoError(t, err)
 				cmd.Stdout, cmd.Stderr = log, log
 				require.NoError(t, cmd.Start())
-				t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait(); log.Close() })
+				t.Cleanup(func() {
+					cmd.Process.Kill()
+					cmd.Wait()
+					log.Close()
+					if t.Failed() {
+						// The cluster serves later tests too, so the end of the log can miss the cause.
+						data, err := os.ReadFile(log.Name())
+						lines := regexp.MustCompile(`(?m)^.*(WARN|ERROR|panicked|Raft state changed).*$`).FindAll(data, -1)
+						t.Logf("%s (read error: %v):\n%s", log.Name(), err, bytes.Join(lines, []byte("\n")))
+					}
+				})
 			}
 		}
 	}

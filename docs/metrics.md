@@ -134,8 +134,8 @@ change when a backup starts or ends, and every 100 ms while one streams.
 - A clock lag that lasts means that the clock of the new leader is behind the stored writer
   time, as after a leader with a fast clock. Writes continue at the stored time. Check NTP on
   each host. See [Clocks](shared-state.md#clocks).
-- Overlay bytes near `--overlay-max-bytes` mean that checkpoints are slow. The leader then
-  rejects proposals.
+- Overlay bytes near `--overlay-max-bytes` mean that checkpoints are slow. New client writes then
+  wait, and fail with "too many requests" after 5 s.
 - Backup bytes near `--overlay-max-bytes` mean that a backup client reads slowly. New backups then
   fail, and the oldest one ends. See [backups](shared-state.md#backups).
 - A growing checkpoint count means growing storage. With the default `fenced`, a member pins
