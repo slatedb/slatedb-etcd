@@ -82,7 +82,8 @@ func TestAutoCompactionFlagsMatchEtcd(t *testing.T) {
 					"--peer", "1=" + listen, "--dir", filepath.Join(dir, "node")}, flags...)...)
 				// Another process can take a free port before the server binds it. Try new ports.
 				output := strings.ToLower(refOutput + ourOutput)
-				if attempt < 5 && strings.Contains(output, "address already in use") {
+				if strings.Contains(output, "address already in use") {
+					require.Less(t, attempt, 5, "no free port: %s", output)
 					continue
 				}
 				require.Equal(t, expected, actual, "etcd: %s\nservice: %s", refOutput, ourOutput)
