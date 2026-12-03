@@ -1043,6 +1043,8 @@ impl Node {
                 )?;
             }
             Event::Step(message, response) => {
+                // A leadership transfer can come before the tick after a membership change.
+                self.check_replica()?;
                 if self.options.join
                     && self.state.applied == 0
                     && self.raw.store().snapshot_index() == 0
