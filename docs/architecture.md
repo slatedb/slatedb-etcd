@@ -254,8 +254,11 @@ raft-rs starts a heartbeat round for each forwarded request, so with one batch i
 member the leader would send about `n * n` heartbeats per round of reads. The leader instead holds
 a forwarded request until it starts its next own round, then answers every request that the round
 carried with that round's index. The round starts after the request arrived, so the reply proves
-the same as raft-rs's own round. It holds at most 1,024 requests; more go to raft-rs. A held
-request ends with a term change or after five seconds, and the follower sends it again.
+the same as raft-rs's own round. It holds at most 1,024 requests; more go to raft-rs. A round
+without a proof after two ticks asks the quorum again with the same context, so a slow quorum
+still answers it. A held request ends with a term change or after five seconds. The follower sends
+its request again every two ticks while the read waits; a read that fails with a term change or
+its own five-second deadline returns an error, and the client can read again.
 The context includes a process nonce and a counter, so restart cannot reuse an old context.
 Pending reads share one frozen context per quorum round. Later reads wait for the next round.
 Raft confirms leadership through a quorum and returns the associated committed index.

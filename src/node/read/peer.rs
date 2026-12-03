@@ -100,21 +100,20 @@ impl PeerReads {
         reads.into_iter().filter(|read| read.term == term).collect()
     }
 
-    /// Count one tick for each round. A round without a proof after two ticks, for example one
-    /// that raft-rs dropped before the leader committed in its term, returns its requests to the
-    /// waiting list, so the next round carries them.
-    pub(in crate::node) fn tick(&mut self) {
-        let mut stalled = Vec::new();
+    /// Count one tick for each round, and return the rounds without a proof after two ticks. The
+    /// leader asks the quorum again with the same context: raft-rs drops a round before the leader
+    /// commits in its term and keeps one pending round per context. A round keeps its requests
+    /// until its proof, a term change, or their expiry, so a slow quorum still answers them.
+    pub(in crate::node) fn tick(&mut self) -> Vec<u64> {
+        let mut retry = Vec::new();
         for (round, (_, ticks)) in &mut self.riding {
             *ticks -= 1;
             if *ticks == 0 {
-                stalled.push(*round);
+                retry.push(*round);
+                *ticks = 2;
             }
         }
-        for round in stalled {
-            let (reads, _) = self.riding.remove(&round).unwrap();
-            self.waiting.extend(reads);
-        }
+        retry
     }
 
     /// Drop the requests of another term, the requests that are too old, and all of them when
@@ -162,14 +161,19 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_round_returns_its_requests_and_a_new_term_drops_them() {
+    fn a_slow_round_is_asked_again_and_its_late_proof_answers() {
         let mut reads = PeerReads::default();
         reads.add(2, b"a".to_vec(), 5);
         reads.board(10);
-        reads.tick();
+        assert!(reads.tick().is_empty());
+        assert_eq!(reads.tick(), vec![10], "the leader asks the quorum again");
         assert!(reads.in_flight() && !reads.has_waiting());
-        reads.tick();
-        assert!(!reads.in_flight() && reads.has_waiting());
+        assert!(reads.tick().is_empty());
+        // The proof comes three ticks after the round started.
+        let answered = reads.confirm(10, 5);
+        assert_eq!(answered.iter().map(|r| r.from).collect::<Vec<_>>(), vec![2]);
+        reads.add(3, b"b".to_vec(), 5);
+        reads.board(11);
         reads.expire(6, true);
         assert_eq!(reads.len(), 0);
         reads.add(2, b"a".to_vec(), 6);

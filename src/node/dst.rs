@@ -1845,6 +1845,7 @@ async fn a_lagging_follower_read_waits_for_the_writes_before_it() {
     }
     hold(&mut sim, &mut held);
     assert_eq!(sim.acknowledged.len(), acknowledged + 3);
+    let completed = sim.read_count;
     sim.read_on(lagging).await;
     for _ in 0..200 {
         hold(&mut sim, &mut held);
@@ -1865,9 +1866,10 @@ async fn a_lagging_follower_read_waits_for_the_writes_before_it() {
         }
         sim.deliver(false).await;
     }
-    assert!(
-        sim.reads.is_empty(),
-        "the read did not complete after the writes arrived"
+    assert_eq!(
+        sim.read_count,
+        completed + 1,
+        "the read did not succeed after the writes arrived"
     );
 }
 
@@ -1881,8 +1883,22 @@ async fn follower_reads_stay_linearizable_under_faults() {
             sim.settle(1).await;
         }
         sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
-        let mut completed = 0;
+        let mut leaders = std::collections::BTreeSet::new();
         for step in 0..300 {
+            if let Some(leader) = sim.leader() {
+                leaders.insert(leader);
+            }
+            // Move the leadership every 60 steps, also while it holds forwarded reads.
+            if step % 60 == 59 {
+                if let Some(leader) = sim.leader() {
+                    let target = 1 + (leader % 5);
+                    sim.nodes
+                        .get_mut(&leader)
+                        .unwrap()
+                        .raw
+                        .transfer_leader(target);
+                }
+            }
             match sim.choose(6) {
                 0 => sim.propose().await,
                 1 => {
@@ -1893,25 +1909,37 @@ async fn follower_reads_stay_linearizable_under_faults() {
                     let id = 1 + sim.choose(5) as u64;
                     sim.tick(id).await;
                 }
-                3 if step % 60 == 59 => {
-                    if let Some(leader) = sim.leader() {
-                        let target = 1 + (leader % 5);
-                        sim.nodes
-                            .get_mut(&leader)
-                            .unwrap()
-                            .raw
-                            .transfer_leader(target);
-                    }
-                }
                 _ => {
                     for _ in 0..5 {
                         sim.deliver(true).await;
                     }
                 }
             }
-            completed = sim.read_count;
         }
         sim.settle(4).await;
-        assert!(completed > 0, "seed {seed}: no follower read completed");
+        assert!(leaders.len() > 1, "seed {seed}: the leadership never moved");
+        // After the transfers, a follower of the current leader reads.
+        while sim.leader().is_none() {
+            sim.settle(1).await;
+        }
+        let leader = sim.leader().unwrap();
+        let follower = 1 + (leader % 5);
+        let before = sim.read_count;
+        sim.read_on(follower).await;
+        for _ in 0..400 {
+            if sim.read_count > before {
+                break;
+            }
+            sim.deliver(false).await;
+            if sim.messages.is_empty() {
+                sim.tick(leader).await;
+                sim.tick(follower).await;
+            }
+        }
+        assert_eq!(
+            sim.read_count,
+            before + 1,
+            "seed {seed}: the follower read failed"
+        );
     }
 }

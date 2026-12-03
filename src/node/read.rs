@@ -67,10 +67,12 @@ impl Node {
 
     pub(super) fn retry_reads(&mut self) {
         self.expire_reads();
-        for context in self.reads.retry() {
+        // A round that carries both local and forwarded requests is asked once.
+        let mut retry = self.reads.retry();
+        retry.extend(self.peer_reads.tick());
+        for context in retry {
             self.raw.read_index(self.reads.context(context));
         }
-        self.peer_reads.tick();
         self.retry_renewals();
     }
 
