@@ -354,9 +354,11 @@ impl Stream {
             while at < plan.len() {
                 let id = plan[at].0;
                 let stop = at + plan[at..].iter().take_while(|entry| entry.0 == id).count();
-                // The events of this watcher that are read but not yet added, from `pending`.
+                // The events of this watcher that are read but not yet added, from `pending`, and
+                // a bound of their encoded size: the sum of the per-revision responses.
                 let mut response: Option<Prepared> = None;
                 let mut pending = 0;
+                let mut size = 0;
                 for &(_, row) in &plan[at..stop] {
                     let (revision, journal) = &rows[row];
                     let watcher = &self.watchers[&id];
@@ -386,17 +388,19 @@ impl Stream {
                     };
                     // A response holds whole revisions within the byte budget, so it stays far
                     // below the gRPC message limit. One revision alone may exceed the budget.
-                    if let Some(full) = response.take_if(|response| {
-                        response.response.encoded_len() + more.response.encoded_len()
-                            > PREPARED_BYTES
-                    }) {
+                    let more_size = more.response.encoded_len();
+                    if let Some(full) = response.take_if(|_| size + more_size > PREPARED_BYTES) {
                         self.add_prepared(&mut prepared, &mut view, &mut credentials, id, full)
                             .await?;
                     }
                     match response.as_mut() {
-                        Some(response) => response.append(more),
+                        Some(response) => {
+                            size += more_size;
+                            response.append(more);
+                        }
                         None => {
                             pending = *revision;
+                            size = more_size;
                             response = Some(more);
                         }
                     }
@@ -415,15 +419,18 @@ impl Stream {
             self.storage_stopped();
         }
         self.send_all(prepared).await?;
-        if let Some(resume) = resume {
-            self.resume_group(previous, last, &resume);
-        }
-        // Pinned watchers that this group covers start after it.
-        for id in &self.pinned {
-            let start = self.watchers.get_mut(id).expect("pinned watcher");
-            let start = start.start.as_mut().expect("pinned start");
-            if *start > previous && *start <= last {
-                *start = last + 1;
+        match resume {
+            // Each watcher that the group covers resumes at its first missing revision.
+            Some(resume) => self.resume_group(previous, last, &resume),
+            // Pinned watchers that this group covers start after it.
+            None => {
+                for id in &self.pinned {
+                    let start = self.watchers.get_mut(id).expect("pinned watcher");
+                    let start = start.start.as_mut().expect("pinned start");
+                    if *start > previous && *start <= last {
+                        *start = last + 1;
+                    }
+                }
             }
         }
         self.position = self.position.max(last);
@@ -433,7 +440,7 @@ impl Stream {
 
     /// Add `response` of watcher `id` to the budget. A full budget goes out first, and the
     /// stream reads the next responses on a new view with fresh credentials: a slow client can
-    /// hold a send past a token expiry.
+    /// hold a send past a token expiry. A changed auth store rechecks every watcher.
     async fn add_prepared(
         &mut self,
         prepared: &mut Prepare,
@@ -449,8 +456,17 @@ impl Stream {
         drop(view.take());
         self.send_all(std::mem::take(prepared)).await?;
         let state = self.current(true)?;
-        self.check_all(&state)?;
         *credentials = self.credentials();
+        if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
+            self.check_all(&state)?;
+        } else {
+            // The permissions did not change, but time alone can expire a token.
+            state
+                .view
+                .auth
+                .authenticated(credentials)
+                .map_err(|e| e.status())?;
+        }
         let reads = state.view.read_state();
         *view = Some((state, reads));
         assert!(
@@ -1990,8 +2006,14 @@ mod tests {
         f.stream.settle().await.unwrap();
         let responses = f.responses();
         assert!(responses[0].created);
-        let events: Vec<_> = responses[1..].iter().flat_map(|r| &r.events).collect();
+        // One catch-up page gives the watcher one response; its header names the newest event.
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        let events: Vec<_> = responses[1].events.iter().collect();
         assert_eq!(events.len(), 2);
+        assert_eq!(
+            responses[1].header.unwrap().revision,
+            events[1].kv.as_ref().unwrap().mod_revision
+        );
         assert!(events[0].prev_kv.is_none());
         assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"1");
         assert!(events.iter().all(|e| e.r#type == 0));
