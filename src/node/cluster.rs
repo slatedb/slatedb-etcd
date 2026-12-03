@@ -726,4 +726,34 @@ mod tests {
         assert!(node.state.members.removed.contains(&9));
         assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
     }
+
+    /// A member that allows observers serves the entries it applied, the same at each index as
+    /// its log, with its leader and term. A member that does not has no tail.
+    #[tokio::test]
+    async fn a_member_serves_its_committed_entries_to_observers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        for n in 0..3 {
+            let (tx, _rx) = oneshot::channel();
+            node.propose(put(n), ClientResponse::Kv(tx)).unwrap();
+            commit_with_peer(&mut node).await;
+        }
+        let applied = node.state.applied;
+        let source = node.tail_source().unwrap();
+        let crate::node::Tail::Entries(entries) = source.read(1, usize::MAX) else {
+            panic!("the ring lost its first entries");
+        };
+        assert_eq!(entries.last().unwrap().index, applied);
+        let logged = node
+            .raw
+            .store()
+            .entries(1, applied + 1, None, raft::GetEntriesContext::empty(false))
+            .unwrap();
+        assert_eq!(entries, logged);
+        assert_eq!(source.leader(), (1, node.raw.raft.term));
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = leader_node_with(dir.path(), |_| {}).await;
+        assert!(node.tail_source().is_none());
+    }
 }

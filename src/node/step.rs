@@ -12,6 +12,9 @@ impl Node {
             self.hold_campaign();
         }
         self.raw.tick();
+        if let Some(tail) = &self.tail {
+            tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);
+        }
         self.propose_term_start()
     }
 

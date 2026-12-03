@@ -66,7 +66,12 @@ impl Node {
             let number = ready.number();
             // Apply only entries that Raft has delivered, even if disk commit is ahead.
             self.apply.deliver(ready.snapshot().get_metadata().index);
-            if let Some(entry) = ready.take_committed_entries().last() {
+            let committed = ready.take_committed_entries();
+            if let Some(tail) = &self.tail {
+                tail.append(&committed);
+                tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);
+            }
+            if let Some(entry) = committed.last() {
                 self.apply.deliver(entry.index);
             }
             // Cached entries must be readable before Raft can advance without disk completion.

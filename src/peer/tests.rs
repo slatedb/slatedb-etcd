@@ -50,6 +50,7 @@ async fn server_with(
         },
         refusals: std::sync::Arc::new(crate::api::Refusals::new(refused.clone())),
         prober: None,
+        tail: None,
         replica: false,
         fault_controls: false,
     });

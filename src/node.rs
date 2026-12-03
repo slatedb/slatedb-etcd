@@ -54,6 +54,8 @@ mod response;
 mod schedule;
 mod shared;
 mod step;
+mod tail;
+pub(crate) use tail::{Tail, TailSource, REPLY_BYTES as TAIL_REPLY_BYTES, TAIL_ROUTE};
 mod timing;
 mod watch;
 use apply::{AppliedState, Completion, Header, Job, Output, Query, Reply, Worker};
@@ -289,6 +291,9 @@ pub struct Node {
     read_executor: read::executor::Executor,
     /// The ReadIndex reads, the queued reads, and the revision waits. See `read::table`.
     reads: read::table::ReadIndexTable,
+    /// The committed entries that this member serves to observers. `None` unless
+    /// `--max-observers` allows observers. See `tail`.
+    tail: Option<std::sync::Arc<TailSource>>,
     state: AppliedState,
     worker: Worker,
     /// The submitted apply jobs, the delivered commit index, and the queued state reads. See
@@ -581,6 +586,8 @@ impl Node {
             log: ready::pipeline::LogPipeline::new(),
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
+            tail: (options.max_observers > 0)
+                .then(|| std::sync::Arc::new(TailSource::new(tail::DEFAULT_RING_BYTES))),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,
@@ -674,6 +681,11 @@ impl Node {
     }
 
     /// Shared mode: the write probes that this member runs for the leader.
+    /// The committed-entry tail that this member serves to observers, if it allows them.
+    pub(crate) fn tail_source(&self) -> Option<std::sync::Arc<TailSource>> {
+        self.tail.clone()
+    }
+
     pub(crate) fn write_prober(&self) -> Option<std::sync::Arc<Prober>> {
         self.writer.prober()
     }
