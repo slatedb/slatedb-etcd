@@ -811,6 +811,59 @@ async fn a_forwarded_read_does_not_wait_for_the_leaders_log_write() {
     node.drain_log().await.unwrap();
 }
 
+/// A forwarded request that arrives while a round is in flight starts the next round in the turn
+/// that proves the first one, without waiting for a tick or another event.
+#[tokio::test]
+async fn the_next_forwarded_round_starts_when_the_last_one_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
+    let forward = |node: &mut Node, context: &[u8]| {
+        let mut forwarded = Message::default();
+        forwarded.set_msg_type(MessageType::MsgReadIndex);
+        forwarded.from = 2;
+        forwarded.to = 1;
+        forwarded.entries = vec![Entry {
+            data: context.to_vec(),
+            ..Default::default()
+        }];
+        node.step_peer(forwarded).unwrap();
+    };
+    let round = |messages: &mut mpsc::Receiver<Message>| {
+        std::iter::from_fn(|| messages.try_recv().ok())
+            .filter(|m| m.get_msg_type() == MessageType::MsgHeartbeat && !m.context.is_empty())
+            .last()
+    };
+    forward(&mut node, b"a");
+    node.drive_ready().await.unwrap();
+    let first = round(&mut messages).expect("the leader started no round");
+    // Request b waits for the next round.
+    forward(&mut node, b"b");
+    node.drive_ready().await.unwrap();
+    assert!(round(&mut messages).is_none());
+    let mut response = Message::default();
+    response.set_msg_type(MessageType::MsgHeartbeatResponse);
+    response.from = 2;
+    response.to = 1;
+    response.term = node.raw.raft.term;
+    response.context = first.context.clone();
+    node.raw.step(response).unwrap();
+    node.drive_ready().await.unwrap();
+    let sent: Vec<Message> = std::iter::from_fn(|| messages.try_recv().ok()).collect();
+    assert!(sent
+        .iter()
+        .any(|m| m.get_msg_type() == MessageType::MsgReadIndexResp && m.entries[0].data == b"a"));
+    assert!(
+        sent.iter()
+            .any(|m| m.get_msg_type() == MessageType::MsgHeartbeat
+                && !m.context.is_empty()
+                && m.context != first.context),
+        "the next round waited for another event"
+    );
+    node.drain_log().await.unwrap();
+}
+
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
 async fn tick_leader(node: &mut Node, messages: &mut mpsc::Receiver<Message>) -> bool {
     node.tick_raft().unwrap();

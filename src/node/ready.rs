@@ -74,6 +74,11 @@ impl Node {
             }
             // Cached entries must be readable before Raft can advance without disk completion.
             self.raw.advance_append_async(ready);
+            // A proof above freed the round of forwarded requests. Requests that waited for it
+            // start the next round in this turn, not at the next owner event.
+            if self.peer_reads.has_waiting() && !self.peer_reads.in_flight() {
+                self.issue_reads();
+            }
             self.log.queue(job, Some(number), None, messages, reads);
             self.log.join_queued_ready()?;
             // raft-rs permits leader replication before local persistence.
