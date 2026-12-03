@@ -7,11 +7,23 @@ impl Node {
     /// from its applied index at a campaign. The log starts above that index, so the scan fails
     /// and Raft stops the process. The install is local, so the member waits for it.
     pub(super) fn tick_raft(&mut self) -> Result<()> {
+        self.check_replica()?;
         if self.installing() {
             self.hold_campaign();
         }
         self.raw.tick();
         self.propose_term_start()
+    }
+
+    /// Stop a read replica that the membership lists as a voter. It must not vote or lead.
+    pub(super) fn check_replica(&self) -> Result<()> {
+        ensure!(
+            !self.options.replica || !self.raw.raft.promotable(),
+            "member {} is a voter and cannot run as a read replica (--replica). Restart it without \
+             the flag",
+            self.options.id
+        );
+        Ok(())
     }
 
     /// Step a peer message. A member that waits for a snapshot install ignores a leadership

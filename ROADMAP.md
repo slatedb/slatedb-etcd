@@ -9,8 +9,8 @@ The [architecture](docs/architecture.md#limits) lists the current limits.
 - Container image, release binaries, and a `docker compose` demo.
 - Kubernetes: run k3s and kube-apiserver on slatedb-etcd, and close the gaps that their tests
   find. See [Kubernetes results](results/kubernetes/README.md).
-- Large-value Put throughput: 4 KiB to 64 KiB values run at 0.47x to 0.63x of etcd, and 64 KiB
-  Puts can return "too many pending requests".
+- Large-value Put throughput: 4 KiB to 64 KiB values run at 0.47x to 0.63x of etcd. 64 KiB Puts
+  wait while a base switch frees the overlay, and fail with "too many requests" after 5 s.
 
 ## Next: production limits
 

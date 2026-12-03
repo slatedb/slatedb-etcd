@@ -65,14 +65,17 @@ pub struct ServerConfig {
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
+    /// A read replica: this member refuses the write probe before a promotion, and stops if it is
+    /// a voter. See `--replica`.
+    pub replica: bool,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
     pub view_max_age: Duration,
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size, and apply
-    /// waits above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout, and apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: whether the leader deletes old view checkpoints. `Fenced` by default.
     pub view_retention: crate::state::ViewRetention,
@@ -139,6 +142,7 @@ impl ServerConfig {
             auth_token: "simple".into(),
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+            replica: false,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -350,6 +354,7 @@ impl Server {
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
+                replica: config.replica,
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,
@@ -384,6 +389,7 @@ impl Server {
             )),
             shared: node.shared_source(),
             prober: node.write_prober(),
+            replica: config.replica,
             fault_controls: config.fault_controls,
         });
         // Peer gRPC has no RPC metrics; diagnostics paths never collide with gRPC services.

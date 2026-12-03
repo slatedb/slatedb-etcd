@@ -764,7 +764,7 @@ pub(super) async fn apply_entries(
     header: Header,
 ) -> Result<Vec<AppliedCommand>> {
     let mut replies = vec![];
-    apply_into(state, entries, header, &mut replies).await?;
+    apply_into(state, &entries, header, &mut replies).await?;
     Ok(replies)
 }
 
@@ -772,11 +772,11 @@ pub(super) async fn apply_entries(
 /// replies of the entries that applied before it.
 async fn apply_into(
     state: &mut StateMachine,
-    entries: Vec<Entry>,
+    entries: &[Entry],
     header: Header,
     replies: &mut Vec<AppliedCommand>,
 ) -> Result<()> {
-    let mut entries = entries.into_iter().peekable();
+    let mut entries = entries.iter().peekable();
     while let Some(entry) = entries.next() {
         ensure!(
             entry.index == state.applied + 1,

@@ -1188,8 +1188,8 @@ impl Node {
             .or_else(|| self.options.peers.get(&id))
     }
 
-    /// Return true when the overlay is over the soft limit. The leader then rejects client
-    /// proposals. `ViewCheckpoint` entries are exempt.
+    /// Return true when the overlay is over the soft limit. New client writes then wait, and
+    /// membership changes fail. `ViewCheckpoint` entries and lease expiry are exempt.
     pub(super) fn overlay_full(&self) -> bool {
         let (_, _, bytes) = self.state.view;
         bytes > self.options.overlay_max_bytes
