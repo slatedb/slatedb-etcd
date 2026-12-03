@@ -113,8 +113,8 @@ func backend(t *testing.T, kind string, progress time.Duration) *clientv3.Client
 					cmd.Wait()
 					log.Close()
 					if t.Failed() {
-						data, _ := os.ReadFile(log.Name())
-						t.Logf("node %d: %s", i+1, data[max(0, len(data)-16000):])
+						data, err := os.ReadFile(log.Name())
+						t.Logf("%s (read error: %v): %s", log.Name(), err, data[max(0, len(data)-16000):])
 					}
 				})
 			}
