@@ -306,7 +306,16 @@ pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::st
     Ok(size)
 }
 
-/// Compact every L0 SST and sorted run into one sorted run, and wait up to 8 s for the end.
+/// The longest wait for the compaction of a Defragment. A Defragment RPC waits up to 60 s, and
+/// the publication of its checkpoint up to 20 s after this.
+const COMPACT_WAIT: Duration = Duration::from_secs(30);
+
+/// The error of a compaction that did not end in time. The job can still finish; a retry then
+/// finds less to compact.
+pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out; retry";
+
+/// Compact every L0 SST and sorted run into one sorted run, and wait up to `COMPACT_WAIT` for the
+/// end.
 /// The compactor of the database writer runs the job. Defragment uses this.
 /// Return the version of the manifest that shows compaction is complete.
 ///
@@ -316,7 +325,7 @@ pub(crate) async fn compact_all(
     admin: &slatedb::admin::Admin,
     allowed: &(dyn Fn() -> Result<()> + Send + Sync),
 ) -> Result<u64> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + COMPACT_WAIT;
     loop {
         let manifest = admin
             .read_manifest(None)
@@ -345,10 +354,7 @@ pub(crate) async fn compact_all(
             .submit_compaction(CompactionSpec::new(sources, destination))
             .await?;
         loop {
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "defragmentation timed out"
-            );
+            ensure!(tokio::time::Instant::now() < deadline, DEFRAGMENT_TIMED_OUT);
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Some(job) = admin.read_compaction(job.id(), None).await? {
                 match job.status() {
@@ -366,10 +372,7 @@ pub(crate) async fn compact_all(
                         {
                             return Ok(manifest.id());
                         }
-                        ensure!(
-                            tokio::time::Instant::now() < deadline,
-                            "defragmentation timed out"
-                        );
+                        ensure!(tokio::time::Instant::now() < deadline, DEFRAGMENT_TIMED_OUT);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     },
                     CompactionStatus::Failed => break,
