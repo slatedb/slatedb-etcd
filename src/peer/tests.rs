@@ -1287,6 +1287,47 @@ async fn flow_keeps_a_slow_link_that_makes_progress() {
     let _ = server.await;
 }
 
+/// Each Receipt gives the next outstanding one a full progress timeout: two probes that left
+/// together keep the stream when the node answers them 1.2 s apart, and the stream still fails
+/// when the second answer does not come.
+#[tokio::test]
+async fn flow_each_receipt_restarts_the_progress_timeout() {
+    for answer_second in [true, false] {
+        let (address, mut received, server) = server().await;
+        let (messages, queue) = mpsc::channel(256);
+        let (events, mut completed) = mpsc::channel(16);
+        let sender = flow_sender(address, queue, events);
+        messages.send(message(false)).await.unwrap();
+        let (_, reply) = batch(&mut received).await;
+        reply.send(Ok(())).unwrap();
+        assert_eq!(network_result(&mut completed).await, (false, true));
+        // Two 1 MiB appends: each batch asks for a Receipt.
+        messages.send(append(1024 * 1024)).await.unwrap();
+        messages.send(append(1024 * 1024)).await.unwrap();
+        let (_, first) = batch(&mut received).await;
+        let (_, second) = batch(&mut received).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        first.send(Ok(())).unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        if answer_second {
+            second.send(Ok(())).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1500), completed.recv())
+                    .await
+                    .is_err(),
+                "the sender dropped a stream that made progress"
+            );
+        } else {
+            assert_eq!(network_result(&mut completed).await, (false, false));
+            drop(second);
+        }
+        drop(messages);
+        let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+        server.abort();
+        let _ = server.await;
+    }
+}
+
 /// A message that does not fit a batch leaves in the next one, also when more messages follow
 /// and the first Receipt is late, and also on a quiet link after the first probe.
 #[tokio::test]

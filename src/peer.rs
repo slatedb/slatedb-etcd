@@ -588,6 +588,8 @@ async fn run_flow(
     // messages sent up to it.
     let mut confirms: VecDeque<(u64, Instant, usize)> = VecDeque::new();
     let mut last_probe = Instant::now() - PROBE_INTERVAL;
+    // When the sender took the last Receipt. The next one is due no earlier than from then.
+    let mut last_receipt = Instant::now();
     let mut healthy = false;
     // Messages sent, and messages up to the last Receipt. A failure counts the rest as lost.
     let (mut sent_messages, mut confirmed_messages) = (0_usize, 0_usize);
@@ -668,7 +670,9 @@ async fn run_flow(
             // The oldest Receipt is due from the time the stream took its batch. While that batch
             // waits behind others, each batch that the stream takes is progress. A full stream
             // that takes no batch fails too.
-            let receipt_since = confirms.front().map(|&(probe, sent, _)| taken.since(probe, sent));
+            let receipt_since = confirms
+                .front()
+                .map(|&(probe, sent, _)| taken.since(probe, sent).max(last_receipt));
             let since = match (receipt_since, &held) {
                 (Some(receipt), Some((_, at, _))) => Some(receipt.min(*at)),
                 (Some(receipt), None) => Some(receipt),
@@ -688,7 +692,8 @@ async fn run_flow(
                     let (expected, sent_at, covered) =
                         confirms.pop_front().context("unexpected peer receipt")?;
                     ensure!(receipt.sequence == expected, "peer receipt is out of order");
-                    traffic.observe_rtt(peer, Instant::now() - sent_at);
+                    last_receipt = Instant::now();
+                    traffic.observe_rtt(peer, last_receipt - sent_at);
                     confirmed_messages = covered;
                     if !healthy {
                         report(events, peer, false, true).await;

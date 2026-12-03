@@ -393,10 +393,12 @@ larger message travels alone, up to the frame limit. The receiver steps a frame 
 The sender queues at most 64 frames for the stream and holds one more. The receiver admits at most
 64 frames before the owner takes them, and targets 16 MiB, which one frame can cross. Raft needs no
 receipt for each message, so the sender asks for one only on the first batch, about once a second as
-a probe, and before a snapshot. A refused message ends the stream, so the sender reports the peer
-unreachable as before. A `Flow` request names the sender's protocol version in its `x-peer-protocol`
-metadata. A peer of an older version has no `Flow` and answers Unimplemented; the sender then uses
-the exchange above for that stream, and tries `Flow` again on its next dial.
+a probe, after each MiB of batches, and before a snapshot. Several requests can be outstanding; each
+Receipt gives the next one a full progress timeout, so a slow link that makes progress keeps its
+stream. A refused message ends the stream, so the sender reports the peer unreachable as before. A
+`Flow` request names the sender's protocol version in its `x-peer-protocol` metadata. A peer of an
+older version has no `Flow` and answers Unimplemented; the sender then uses the exchange above for
+that stream, and tries `Flow` again on its next dial.
 
 Snapshots retain the separate durable HTTP endpoint.
 The sender waits for earlier stream receipts before sending a snapshot. On `Flow`, it waits for
