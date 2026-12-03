@@ -288,6 +288,7 @@ impl Simulation {
                 max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
                 max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
                 replica: false,
+                observer: false,
                 join: self.joining == Some(id),
                 quota_bytes: flag,
                 quota_warning_fraction: 0.0,

@@ -209,6 +209,11 @@ struct Args {
     /// fails the leader's write probe, so `member promote` refuses it.
     #[arg(long)]
     replica: bool,
+    /// Run as an observer: a read replica outside the Raft configuration that follows the
+    /// committed log from the member at this peer URL. Add it first with
+    /// `POST /members/observers`, then start it with `--join` and the returned ID.
+    #[arg(long, requires = "join")]
+    observe_from: Option<String>,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -314,6 +319,7 @@ async fn run(args: Args) -> Result<()> {
         max_learners: args.max_learners,
         max_observers: args.max_observers,
         replica: args.replica,
+        observe_from: args.observe_from,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
         view_max_age: args.view_max_age,

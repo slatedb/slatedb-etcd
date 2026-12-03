@@ -110,6 +110,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/raft/view-ack", post(view_ack))
         .route(crate::node::WRITE_PROBE_ROUTE, post(write_probe))
         .route(crate::node::TAIL_ROUTE, get(tail))
+        .route(crate::observer::RECORD_ROUTE, get(observer_record))
+        .route(crate::observer::READ_INDEX_ROUTE, post(observer_read_index))
         .route("/status", get(status))
         .route("/debug/log-stats", get(log_stats))
         .route("/checkpoint", post(checkpoint))
@@ -389,6 +391,66 @@ async fn tail(
     (
         [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
         prost::Message::encode_to_vec(&message),
+    )
+        .into_response()
+}
+
+/// The snapshot record that an observer starts from, as a `MsgSnapshot` from the leader this
+/// member knows. 404 when the member has no record yet.
+async fn observer_record(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = admit(&state, &headers) {
+        return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    let (tx, rx) = oneshot::channel();
+    if state
+        .peer_events
+        .try_send(Event::ObserverRecord(tx))
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match rx.await {
+        Ok(Some(message)) => protobuf(&message),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Leader: the ReadIndex request of an observer. The reply is the `MsgReadIndexResp` of the
+/// round that confirmed it. 503 when no round confirms it within five seconds; the observer
+/// asks again.
+async fn observer_read_index(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(refusal) = admit(&state, &headers) {
+        return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    let Ok(message) = crate::peer::decode_message(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if message.get_msg_type() != raft::eraftpb::MessageType::MsgReadIndex {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (tx, rx) = oneshot::channel();
+    if state
+        .peer_events
+        .try_send(Event::ObserverReadIndex(message, tx))
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(reply)) => protobuf(&reply),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn protobuf(message: &raft::eraftpb::Message) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        prost::Message::encode_to_vec(message),
     )
         .into_response()
 }

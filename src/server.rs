@@ -70,6 +70,9 @@ pub struct ServerConfig {
     /// A read replica: this member refuses the write probe before a promotion, and stops if it is
     /// a voter. See `--replica`.
     pub replica: bool,
+    /// Run as an observer that follows the committed log from the member at this peer URL. See
+    /// `crate::observer`.
+    pub observe_from: Option<String>,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
@@ -146,6 +149,7 @@ impl ServerConfig {
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
             max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
             replica: false,
+            observe_from: None,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -359,6 +363,7 @@ impl Server {
                 max_learners: config.max_learners,
                 max_observers: config.max_observers,
                 replica: config.replica,
+                observer: config.observe_from.is_some(),
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,
@@ -367,7 +372,7 @@ impl Server {
                 overlay_max_bytes: config.overlay_max_bytes,
                 view_retention: config.view_retention,
                 restore,
-                transport,
+                transport: transport.clone(),
                 raft_timing: config.raft_timing,
             },
             events.clone(),
@@ -384,6 +389,21 @@ impl Server {
         };
         #[cfg(test)]
         let apply_hold = node.apply_hold();
+        let mut node = node;
+        let observer = match (&config.observe_from, node.observer_reads()) {
+            (Some(upstream), Some(reads)) => Some((
+                crate::observer::Observer {
+                    id: config.id,
+                    upstream: upstream.clone(),
+                    events: peer_events.clone(),
+                    shared: node.shared_source(),
+                    transport: transport.clone(),
+                    identity: node.identity(),
+                },
+                reads,
+            )),
+            _ => None,
+        };
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
@@ -446,6 +466,9 @@ impl Server {
             ));
         }
         tasks.spawn(node.run_until(receiver, peer_receiver, stopped(stop.subscribe())));
+        if let Some((observer, reads)) = observer {
+            tasks.spawn(observer.run(reads, stop.subscribe()));
+        }
         tasks.spawn(crate::tls::serve_until(
             listener,
             client_app,

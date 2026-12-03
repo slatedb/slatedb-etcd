@@ -17,6 +17,7 @@ mod metrics;
 pub mod mvcc;
 pub mod node;
 pub mod object;
+mod observer;
 mod peer;
 pub mod proto;
 #[cfg(test)]

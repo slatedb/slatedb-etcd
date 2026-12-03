@@ -1,0 +1,228 @@
+//! The observer task: a read replica outside the Raft configuration.
+//!
+//! An observer runs a normal node, but no member sends it Raft messages: the leader keeps no
+//! progress for it (see `cluster::Store::observers`). This task feeds its Raft instead:
+//!
+//! - **Bootstrap.** It asks the upstream member for its snapshot record
+//!   (`/raft/observer-record`), opens the named checkpoint, and steps the record into Raft as a
+//!   `MsgSnapshot` from the leader. The record's configuration gets this observer as a learner,
+//!   in the local copy only, so raft-rs accepts the snapshot; a learner never campaigns.
+//! - **Tail.** It asks the upstream for the committed entries above its last index
+//!   (`/raft/tail`) and steps them as a `MsgAppend` from the leader, with `commit` at the last
+//!   one. They are committed on the upstream, so they are the leader's entries at those indexes.
+//!   When the upstream no longer holds them, it bootstraps again from a newer record.
+//! - **ReadIndex.** The node sends no Raft message (`Node::send`), except that it hands each
+//!   `MsgReadIndex` to this task. The task posts it to the leader (`/raft/read-index`), which
+//!   answers after a Safe ReadIndex round that started after the request arrived, and steps the
+//!   reply into Raft. The node then serves the read once it applied that index, as on a learner.
+//!
+//! The observer never writes Raft messages to members, never votes, and never counts toward a
+//! quorum. Its log holds only committed entries.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use prost::Message as _;
+use raft::eraftpb::{Message, MessageType};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::node::{Event, ObserverPosition};
+
+/// The peer route of the snapshot record that an observer starts from.
+pub(crate) const RECORD_ROUTE: &str = "/raft/observer-record";
+/// The peer route of an observer ReadIndex request on the leader.
+pub(crate) const READ_INDEX_ROUTE: &str = "/raft/read-index";
+/// The wait after a failed request.
+const BACKOFF: Duration = Duration::from_millis(200);
+/// The longest wait for a reply. A tail request itself waits up to a second for new entries.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) struct Observer {
+    pub id: u64,
+    /// The peer URL of the member to follow.
+    pub upstream: String,
+    /// The node's peer event queue.
+    pub events: mpsc::Sender<Event>,
+    pub shared: Arc<crate::state::shared::Source>,
+    pub transport: crate::tls::Transport,
+    pub identity: crate::peer::Identity,
+}
+
+impl Observer {
+    /// Follow the upstream until `stop`. `reads` carries the node's ReadIndex requests.
+    pub(crate) async fn run(
+        self,
+        reads: mpsc::UnboundedReceiver<Message>,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let this = Arc::new(self);
+        let reading = tokio::spawn(this.clone().read_indexes(reads));
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                result = this.follow_once() => {
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "observer tail");
+                        tokio::time::sleep(BACKOFF).await;
+                    }
+                }
+            }
+        }
+        reading.abort();
+        Ok(())
+    }
+
+    /// One tail request, or a bootstrap when the observer has no log or the upstream no longer
+    /// holds the next entry.
+    async fn follow_once(&self) -> Result<()> {
+        let position = self.position().await?;
+        if position.last_index == 0 {
+            return self.bootstrap(&position).await;
+        }
+        let from = position.last_index + 1;
+        let url = format!(
+            "{}{}?from={from}",
+            crate::cluster::url(&self.upstream),
+            crate::node::TAIL_ROUTE
+        );
+        let response = self.get(&url).await?;
+        if response.status() == reqwest::StatusCode::GONE {
+            return self.bootstrap(&position).await;
+        }
+        let body = response.error_for_status()?.bytes().await?;
+        let mut message = Message::decode(body)?;
+        if message.entries.is_empty() {
+            return Ok(());
+        }
+        let Some(leader) = leader(&message, &position) else {
+            bail!("the upstream knows no leader yet");
+        };
+        message.from = leader;
+        message.to = self.id;
+        message.term = message.term.max(position.term);
+        message.index = position.last_index;
+        message.log_term = position.last_term;
+        self.step(message).await
+    }
+
+    /// Install the upstream's snapshot record.
+    async fn bootstrap(&self, position: &ObserverPosition) -> Result<()> {
+        let url = format!("{}{RECORD_ROUTE}", crate::cluster::url(&self.upstream));
+        let response = self.get(&url).await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("the upstream has no snapshot record yet");
+        }
+        let body = response.error_for_status()?.bytes().await?;
+        let mut message = Message::decode(body)?;
+        let Some(leader) = leader(&message, position) else {
+            bail!("the upstream knows no leader yet");
+        };
+        let snapshot = message
+            .snapshot
+            .as_mut()
+            .context("record without snapshot")?;
+        let metadata = snapshot.metadata.get_or_insert_with(Default::default);
+        if metadata.index <= position.last_index {
+            // The upstream has no newer record than this log. Wait for one.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return Ok(());
+        }
+        // Only in this local copy: raft-rs takes a snapshot only for a member it lists.
+        let conf = metadata.conf_state.get_or_insert_with(Default::default);
+        if !conf.learners.contains(&self.id) {
+            conf.learners.push(self.id);
+        }
+        let view = crate::state::transfer::ViewDescriptor::decode(&snapshot.data)?
+            .context("the record names no checkpoint")?;
+        self.shared.receive(view.checkpoint()?).await?;
+        message.from = leader;
+        message.to = self.id;
+        message.term = message.term.max(position.term).max(metadata.term);
+        tracing::info!(
+            index = metadata.index,
+            "observer installs a snapshot record"
+        );
+        self.step(message).await
+    }
+
+    /// Post each ReadIndex request of the node to the leader, and step the replies.
+    async fn read_indexes(self: Arc<Self>, mut reads: mpsc::UnboundedReceiver<Message>) {
+        while let Some(request) = reads.recv().await {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = this.read_index(request).await {
+                    // The node's read table asks again after two ticks.
+                    tracing::debug!(%error, "observer ReadIndex");
+                }
+            });
+        }
+    }
+
+    async fn read_index(&self, mut request: Message) -> Result<()> {
+        let position = self.position().await?;
+        let url = position
+            .leader_url
+            .clone()
+            .context("the observer knows no leader")?;
+        request.from = self.id;
+        request.to = position.leader;
+        let url = format!("{}{READ_INDEX_ROUTE}", crate::cluster::url(&url));
+        let http = self.transport.http().await;
+        let response = self
+            .identity
+            .headers(http.post(url))
+            .timeout(REQUEST_TIMEOUT)
+            .body(request.encode_to_vec())
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut reply = Message::decode(response.bytes().await?)?;
+        if reply.get_msg_type() != MessageType::MsgReadIndexResp {
+            bail!("unexpected ReadIndex reply {:?}", reply.get_msg_type());
+        }
+        // The reply only bounds the index that the read waits for, so the local term suffices.
+        let position = self.position().await?;
+        reply.from = position.leader;
+        reply.to = self.id;
+        reply.term = position.term;
+        self.step(reply).await
+    }
+
+    async fn position(&self) -> Result<ObserverPosition> {
+        let (tx, rx) = oneshot::channel();
+        self.events
+            .send(Event::ObserverPosition(tx))
+            .await
+            .context("node stopped")?;
+        Ok(rx.await?)
+    }
+
+    async fn step(&self, message: Message) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.events
+            .send(Event::Step(message, tx))
+            .await
+            .context("node stopped")?;
+        rx.await?
+            .map_err(|error| anyhow::anyhow!("{}", error.error))?;
+        Ok(())
+    }
+
+    async fn get(&self, url: &str) -> Result<reqwest::Response> {
+        let http = self.transport.http().await;
+        Ok(self
+            .identity
+            .headers(http.get(url))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await?)
+    }
+}
+
+/// The leader that a reply names, or the one the observer knows.
+fn leader(message: &Message, position: &ObserverPosition) -> Option<u64> {
+    [message.from, position.leader]
+        .into_iter()
+        .find(|&leader| leader != 0)
+}
