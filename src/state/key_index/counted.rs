@@ -316,8 +316,10 @@ pub(super) mod tests {
             range.map(|i| i.to_be_bytes().as_slice().into()).collect()
         };
         let (load, max, min) = (LOAD as u32, MAX as u32, MIN as u32);
+        assert_eq!((load, max, min), (384, 512, 128));
         let mut set = CountedKeys::from_sorted(keys(0..load * 3));
         assert_eq!(set.blocks.len(), 3);
+        assert!(set.blocks.iter().all(|block| block.len() == 384));
         // The last block takes `MAX - LOAD` ascending inserts without a split.
         let end = load * 3 + max - load;
         for key in keys(load * 3..end) {

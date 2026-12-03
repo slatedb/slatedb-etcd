@@ -251,8 +251,8 @@ impl KeyIndex {
 /// change the set. History older than every pinned view is folded into the base state.
 ///
 /// A count costs O(log n) for the keys without history, plus one visibility check for each key of
-/// the interval with history. Only creations and deletions after the oldest pinned view have
-/// history.
+/// the interval with history. Creations and deletions keep history while a view older than them
+/// is pinned. The next commit after such a pin drops folds that history.
 #[derive(Default)]
 pub(crate) struct KeyOrder {
     keys: RwLock<Ordered>,
