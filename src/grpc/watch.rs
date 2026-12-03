@@ -330,6 +330,7 @@ impl Stream {
         let mut prepared = Prepare::default();
         let mut ids = vec![];
         let mut resume: Option<Resume> = None;
+        let mut partial: Option<(i64, Prepared)> = None;
         // The rows go in chunks, so a plan holds at most about `MAX_PLAN` entries.
         let mut first = 0;
         'chunks: while first < rows.len() {
@@ -349,15 +350,13 @@ impl Stream {
                 end += 1;
             }
             plan.sort_by_key(|&(id, _)| id);
-            let next = rows.get(end).map_or(last + 1, |(revision, _)| *revision);
             let mut at = 0;
             while at < plan.len() {
                 let id = plan[at].0;
                 let stop = at + plan[at..].iter().take_while(|entry| entry.0 == id).count();
-                // The events of this watcher that are read but not yet added, from `pending`, and
-                // a bound of their encoded size: the sum of the per-revision responses.
+                // The events of this watcher that are read but not yet added, and a bound of their
+                // encoded size: the sum of the per-revision responses.
                 let mut response: Option<Prepared> = None;
-                let mut pending = 0;
                 let mut size = 0;
                 for &(_, row) in &plan[at..stop] {
                     let (revision, journal) = &rows[row];
@@ -369,17 +368,13 @@ impl Stream {
                         Ok(Some(more)) => more,
                         Ok(None) => continue,
                         Err(status) if retryable(&status) => {
+                            // The events that this watcher already read go out; it resumes at
+                            // the failed row.
+                            partial = response.take().map(|response| (id, response));
                             resume = Some(Resume {
-                                chunk: rows[first].0,
-                                next,
-                                watcher: (
-                                    id,
-                                    if response.is_some() {
-                                        pending
-                                    } else {
-                                        *revision
-                                    },
-                                ),
+                                chunk: first,
+                                next: end,
+                                watcher: (id, row),
                                 waiting: plan[stop..].iter().map(|&(id, _)| id).collect(),
                             });
                             break 'chunks;
@@ -399,7 +394,6 @@ impl Stream {
                             response.append(more);
                         }
                         None => {
-                            pending = *revision;
                             size = more_size;
                             response = Some(more);
                         }
@@ -419,9 +413,13 @@ impl Stream {
             self.storage_stopped();
         }
         self.send_all(prepared).await?;
+        if let Some((id, response)) = partial {
+            let watcher = self.watchers.get_mut(&id).expect("prepared watcher");
+            send_prepared(&self.tx, &self.meters, watcher, response).await?;
+        }
         match resume {
             // Each watcher that the group covers resumes at its first missing revision.
-            Some(resume) => self.resume_group(previous, last, &resume),
+            Some(resume) => self.resume_group(&rows, previous, last, &resume),
             // Pinned watchers that this group covers start after it.
             None => {
                 for id in &self.pinned {
@@ -476,26 +474,49 @@ impl Stream {
         Ok(())
     }
 
-    /// Set the starts of the watchers that a storage error stopped inside a group. Each resumes
-    /// at the first revision that it did not get, through storage catch-up.
-    fn resume_group(&mut self, previous: i64, last: i64, resume: &Resume) {
+    /// Set the starts of the watchers that a storage error stopped inside a group of `rows`.
+    /// Each resumes at the first revision from its floor whose events can match it: the failed
+    /// row for the stopped watcher, the chunk start for the watchers that the stream did not
+    /// reach, and the next chunk for the others. A watcher with no such revision follows the
+    /// feed after the group. So no watcher resumes below a revision that it already has, which
+    /// could be compacted.
+    fn resume_group(
+        &mut self,
+        rows: &[&(i64, crate::proto::state::Journal)],
+        previous: i64,
+        last: i64,
+        resume: &Resume,
+    ) {
         let next_start = self.position + 1;
         let waiting: HashSet<i64> = resume.waiting.iter().copied().collect();
-        for (&id, watcher) in &mut self.watchers {
+        let mut starts = vec![];
+        for (&id, watcher) in &self.watchers {
             let start = watcher.start.unwrap_or(next_start);
             if start <= previous || start > last {
                 continue;
             }
-            // The rows before the stopped chunk reached every watcher, and the stopped chunk
-            // reached the watchers that it finished.
-            let from = if id == resume.watcher.0 {
+            let floor = if id == resume.watcher.0 {
                 resume.watcher.1
             } else if waiting.contains(&id) {
                 resume.chunk
             } else {
                 resume.next
             };
-            watcher.start = Some(start.max(from));
+            let request = &watcher.request;
+            let from = rows[floor..]
+                .iter()
+                .find(|(revision, journal)| {
+                    *revision >= start
+                        && (!request.range_end.is_empty()
+                            || journal.events.iter().any(|event| {
+                                event.kv.as_ref().is_some_and(|kv| kv.key == request.key)
+                            }))
+                })
+                .map_or(last + 1, |(revision, _)| *revision);
+            starts.push((id, from));
+        }
+        for (id, from) in starts {
+            self.watchers.get_mut(&id).expect("covered watcher").start = Some(from);
             self.pinned.insert(id);
         }
     }
@@ -1147,12 +1168,12 @@ const MAX_PLAN: usize = 16;
 
 /// Where the watchers of a group resume after a storage error stopped it.
 struct Resume {
-    /// The first revision of the stopped chunk.
-    chunk: i64,
-    /// The first revision after the stopped chunk.
-    next: i64,
-    /// The stopped watcher and the first revision that it did not get.
-    watcher: (i64, i64),
+    /// The first row of the stopped chunk.
+    chunk: usize,
+    /// The first row after the stopped chunk.
+    next: usize,
+    /// The stopped watcher and the row that failed.
+    watcher: (i64, usize),
     /// The watchers of the stopped chunk that the stream did not reach.
     waiting: Vec<i64>,
 }
@@ -1411,13 +1432,19 @@ async fn send_events(
         return send(tx, response).await;
     }
     let events = std::mem::take(&mut response.events);
+    // The size of the fragment that `response` holds, kept as events enter it.
+    let base = response.encoded_len();
+    let mut size = base;
     for event in events {
-        if !response.events.is_empty() && response.encoded_len() + event.encoded_len() > 1024 * 1024
-        {
+        // `events` is field 11 of WatchResponse: a one-byte tag and a length prefix.
+        let added = prost::encoding::message::encoded_len(11, &event);
+        if !response.events.is_empty() && size + added > 1024 * 1024 {
             response.fragment = true;
             send(tx, response.clone()).await?;
             response.events.clear();
+            size = base;
         }
+        size += added;
         response.events.push(event);
     }
     response.fragment = false;
@@ -1849,6 +1876,49 @@ mod tests {
         for id in 1..=8 {
             assert_eq!(seen[&id], revisions, "watcher {id}");
         }
+        f.close().await;
+    }
+
+    /// After a storage stop inside a group, each watcher resumes at the first revision from its
+    /// floor whose events can match it, not at an earlier revision that it has or does not
+    /// need, which a compaction may have removed.
+    #[tokio::test]
+    async fn a_stopped_group_resumes_each_watcher_at_its_first_missing_revision() {
+        let mut f = Fixture::new().await;
+        f.watch(WatchCreateRequest {
+            watch_id: 1,
+            key: "n".into(),
+            range_end: "o".into(),
+            ..Default::default()
+        })
+        .await;
+        f.watch(request(2, "z", 0)).await;
+        f.watch(request(3, "q", 0)).await;
+        let batches = [
+            f.put("n1", "1").await,
+            f.put("x", "1").await,
+            f.put("n0", "2").await,
+            f.put("z", "1").await,
+        ];
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch.journals().unwrap())
+            .collect();
+        let revision = |row: usize| rows[row].0;
+        let (previous, last) = (batches[0].previous, batches[3].revision);
+        // Watcher 1 failed on row 2 after it got row 0. Watcher 2 waited in the stopped chunk.
+        let resume = Resume {
+            chunk: 0,
+            next: 4,
+            watcher: (1, 2),
+            waiting: vec![2],
+        };
+        f.stream.resume_group(&rows, previous, last, &resume);
+        let start = |f: &Fixture, id: i64| f.stream.watchers[&id].start;
+        assert_eq!(start(&f, 1), Some(revision(2)));
+        assert_eq!(start(&f, 2), Some(revision(3)));
+        // Watcher 3 has nothing in the group, so it starts after it.
+        assert_eq!(start(&f, 3), Some(last + 1));
         f.close().await;
     }
 

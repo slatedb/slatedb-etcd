@@ -419,15 +419,19 @@ async fn a_failed_feed_read_resumes_each_watcher_without_a_gap() {
             seen.push((reply.watch_id, event.kv.as_ref().unwrap().mod_revision));
         }
     }
-    let expected: Vec<(i64, i64)> = revisions
-        .iter()
-        .map(|&(key, revision)| (if key == "k0" { 1 } else { 2 }, revision))
-        .collect();
-    let mut sorted = seen.clone();
-    sorted.sort_by_key(|&(id, revision)| (id, revision));
-    let mut expected_sorted = expected.clone();
-    expected_sorted.sort();
-    assert_eq!(sorted, expected_sorted, "events {seen:?}");
+    // Each watcher gets its revisions once, in order. Watchers can interleave.
+    let mut expected: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    for &(key, revision) in &revisions {
+        expected
+            .entry(if key == "k0" { 1 } else { 2 })
+            .or_default()
+            .push(revision);
+    }
+    let mut got: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    for &(id, revision) in &seen {
+        got.entry(id).or_default().push(revision);
+    }
+    assert_eq!(got, expected, "events {seen:?}");
     server.shutdown().await.unwrap();
 }
 
