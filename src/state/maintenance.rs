@@ -323,7 +323,6 @@ pub(crate) const COMPACT_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out";
 
 /// A compaction of every SST that a Defragment submitted.
-#[derive(Clone)]
 pub(crate) struct Rewrite {
     job: slatedb::compactor::Compaction,
     /// SlateDB can reuse the destination run ID, so the input SST views identify the input.
@@ -331,7 +330,7 @@ pub(crate) struct Rewrite {
 }
 
 /// The rewrite that no Defragment has seen end yet.
-pub(crate) type LastRewrite = tokio::sync::Mutex<Option<Rewrite>>;
+pub(crate) type LastRewrite = tokio::sync::Mutex<Option<Arc<Rewrite>>>;
 
 /// Compact every L0 SST and sorted run into one sorted run, and poll for the end until `wait` has
 /// passed. A store call in progress at the deadline still finishes first.
@@ -377,7 +376,7 @@ pub(crate) async fn compact_all(
                 let job = admin
                     .submit_compaction(CompactionSpec::new(sources, destination))
                     .await?;
-                pending.insert(Rewrite { job, input }).clone()
+                pending.insert(Arc::new(Rewrite { job, input })).clone()
             }
         };
         drop(pending);
@@ -403,10 +402,7 @@ pub(crate) async fn compact_all(
             }
         };
         let mut pending = last.lock().await;
-        if pending
-            .as_ref()
-            .is_some_and(|p| p.job.id() == rewrite.job.id())
-        {
+        if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &rewrite)) {
             *pending = None;
         }
         if let Some(manifest) = done {
