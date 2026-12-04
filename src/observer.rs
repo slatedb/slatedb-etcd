@@ -40,13 +40,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Observer {
     pub id: u64,
-    /// The peer URL of the member to follow.
-    pub upstream: String,
+    /// The peer URLs of the members to follow. The observer follows one and moves to the next
+    /// after a failed request.
+    pub upstreams: Vec<String>,
     /// The node's peer event queue.
     pub events: mpsc::Sender<Event>,
     pub shared: Arc<crate::state::shared::Source>,
     pub transport: crate::tls::Transport,
     pub identity: crate::peer::Identity,
+    /// The index in `upstreams` of the member it follows now.
+    pub current: std::sync::atomic::AtomicUsize,
+    /// The highest index that a leader's ReadIndex reply named. An upstream that serves nothing
+    /// while a read waits for an index above the observer's log is behind (it can be cut off
+    /// from the cluster), so the observer moves to the next one.
+    pub wanted: std::sync::atomic::AtomicU64,
 }
 
 impl Observer {
@@ -63,7 +70,8 @@ impl Observer {
                 _ = stop.changed() => break,
                 result = this.follow_once() => {
                     if let Err(error) = result {
-                        tracing::debug!(%error, "observer tail");
+                        tracing::debug!(%error, upstream = this.upstream(), "observer tail");
+                        this.current.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(BACKOFF).await;
                     }
                 }
@@ -83,7 +91,7 @@ impl Observer {
         let from = position.last_index + 1;
         let url = format!(
             "{}{}?from={from}",
-            crate::cluster::url(&self.upstream),
+            crate::cluster::url(self.upstream()),
             crate::node::TAIL_ROUTE
         );
         let response = self.get(&url).await?;
@@ -93,6 +101,9 @@ impl Observer {
         let body = response.error_for_status()?.bytes().await?;
         let mut message = Message::decode(body)?;
         if message.entries.is_empty() {
+            if self.wanted.load(std::sync::atomic::Ordering::Relaxed) > position.last_index {
+                bail!("the upstream serves nothing while a read waits for a later index");
+            }
             return Ok(());
         }
         let Some(leader) = leader(&message, &position) else {
@@ -108,7 +119,7 @@ impl Observer {
 
     /// Install the upstream's snapshot record.
     async fn bootstrap(&self, position: &ObserverPosition) -> Result<()> {
-        let url = format!("{}{RECORD_ROUTE}", crate::cluster::url(&self.upstream));
+        let url = format!("{}{RECORD_ROUTE}", crate::cluster::url(self.upstream()));
         let response = self.get(&url).await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("the upstream has no snapshot record yet");
@@ -152,8 +163,12 @@ impl Observer {
             let this = self.clone();
             tokio::spawn(async move {
                 if let Err(error) = this.read_index(request).await {
-                    // The node's read table asks again after two ticks.
-                    tracing::debug!(%error, "observer ReadIndex");
+                    // The node's read table asks again after two ticks. The leader that the
+                    // upstream named may be cut off and still believe it leads, so follow the
+                    // next upstream, which can name the current leader.
+                    tracing::debug!(%error, upstream = this.upstream(), "observer ReadIndex");
+                    this.current
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
@@ -181,12 +196,20 @@ impl Observer {
         if reply.get_msg_type() != MessageType::MsgReadIndexResp {
             bail!("unexpected ReadIndex reply {:?}", reply.get_msg_type());
         }
+        self.wanted
+            .fetch_max(reply.index, std::sync::atomic::Ordering::Relaxed);
         // The reply only bounds the index that the read waits for, so the local term suffices.
         let position = self.position().await?;
         reply.from = position.leader;
         reply.to = self.id;
         reply.term = position.term;
         self.step(reply).await
+    }
+
+    /// The peer URL of the member that the observer follows now.
+    fn upstream(&self) -> &str {
+        let n = self.current.load(std::sync::atomic::Ordering::Relaxed);
+        &self.upstreams[n % self.upstreams.len()]
     }
 
     async fn position(&self) -> Result<ObserverPosition> {

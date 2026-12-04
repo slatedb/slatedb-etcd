@@ -210,7 +210,8 @@ struct Args {
     #[arg(long)]
     replica: bool,
     /// Run as an observer: a read replica outside the Raft configuration that follows the
-    /// committed log from the member at this peer URL. Add it first with
+    /// committed log from these members (comma-separated peer URLs; it moves to the next after a
+    /// failed request). Add it first with
     /// `POST /members/observers`, then start it with `--join` and the returned ID.
     #[arg(long, requires = "join")]
     observe_from: Option<String>,

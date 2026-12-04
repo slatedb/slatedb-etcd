@@ -394,7 +394,13 @@ impl Server {
             (Some(upstream), Some(reads)) => Some((
                 crate::observer::Observer {
                     id: config.id,
-                    upstream: upstream.clone(),
+                    upstreams: upstream
+                        .split(',')
+                        .map(|url| url.trim().to_owned())
+                        .filter(|url| !url.is_empty())
+                        .collect(),
+                    current: Default::default(),
+                    wanted: Default::default(),
                     events: peer_events.clone(),
                     shared: node.shared_source(),
                     transport: transport.clone(),
