@@ -16,6 +16,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
         max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
+        observer_tail_bytes: crate::node::DEFAULT_OBSERVER_TAIL_BYTES,
         replica: false,
         observer: false,
         join: false,

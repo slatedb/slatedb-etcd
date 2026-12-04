@@ -18,12 +18,21 @@ use slatedb::object_store::ObjectStore;
 struct Pool {
     voters: Vec<Server>,
     observer: Server,
+    /// The observer's configuration, to start it again.
+    observer_config: crate::server::ServerConfig,
+    /// The observer's view of the object store.
+    observer_faults: Arc<FaultStore>,
     id: u64,
     _dir: tempfile::TempDir,
 }
 
 impl Pool {
     async fn start(voters: u64) -> Self {
+        Self::start_with(voters, |_| {}).await
+    }
+
+    /// Start with `tweak` applied to each voter's configuration.
+    async fn start_with(voters: u64, tweak: impl Fn(&mut crate::server::ServerConfig)) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = tempfile::tempdir().unwrap();
         let mut peers: BTreeMap<u64, String> = (1..=voters)
@@ -41,6 +50,7 @@ impl Pool {
             config.listen = peers[&id].parse().unwrap();
             config.peers = peers.clone();
             config.client_peers = peers.clone();
+            tweak(&mut config);
             servers.push(Server::start(config).await.unwrap());
         }
         for server in &servers {
@@ -81,10 +91,12 @@ impl Pool {
         config.client_peers = peers;
         config.join = true;
         config.observe_from = Some(upstreams.join(","));
-        let observer = Server::start(config).await.unwrap();
+        let observer = Server::start(config.clone()).await.unwrap();
         Self {
             voters: servers,
             observer,
+            observer_config: config,
+            observer_faults: faults,
             id,
             _dir: dir,
         }
@@ -168,6 +180,29 @@ impl Pool {
         }
         let status = status(&self.observer).await;
         assert_eq!(status["role"], "Follower", "{status}");
+    }
+
+    /// Stop the observer, run `meanwhile`, and start it again on its data directory.
+    async fn restart_observer(&mut self, meanwhile: impl AsyncFnOnce(&Self)) {
+        let config = self.observer_config.clone();
+        let stopped = std::mem::replace(
+            &mut self.observer,
+            // A placeholder that `meanwhile` must not use.
+            Server::start(crate::server::ServerConfig::single_node(
+                self._dir.path().join("placeholder"),
+                crate::object::Config::Test(
+                    Arc::new(FaultStore::new(Arc::new(InMemory::new()))),
+                    "placeholder".into(),
+                ),
+            ))
+            .await
+            .unwrap(),
+        );
+        stopped.shutdown().await.unwrap();
+        meanwhile(self).await;
+        let placeholder =
+            std::mem::replace(&mut self.observer, Server::start(config).await.unwrap());
+        placeholder.shutdown().await.unwrap();
     }
 
     async fn shutdown(self) {
@@ -389,6 +424,78 @@ async fn a_deposed_leader_cannot_answer_an_observer_read() {
         partition(pool.voter(id), &[]).await;
     }
     pool.check_reads("k", 3).await;
+    pool.assert_outside().await;
+    pool.shutdown().await;
+}
+
+/// A restarted observer keeps serving linearizable reads, also after writes beyond its
+/// upstreams' tail while it was down (it opens the newest checkpoint at start).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_observer_catches_up() {
+    let mut pool = Pool::start_with(3, |config| config.observer_tail_bytes = 4096).await;
+    pool.check_reads("k", 3).await;
+    pool.restart_observer(async |_| {}).await;
+    pool.check_reads("k", 3).await;
+    pool.restart_observer(async |pool| {
+        for n in 0..200 {
+            pool.put(&format!("fill-{n}"), &"x".repeat(100)).await;
+        }
+    })
+    .await;
+    pool.check_reads("k", 5).await;
+    assert_eq!(
+        pool.read("fill-199").await.unwrap(),
+        Some("x".repeat(100).into_bytes())
+    );
+    pool.assert_outside().await;
+    pool.shutdown().await;
+}
+
+/// A running observer that falls further behind than its upstreams keep (a paused tail and a
+/// 4 KiB tail on the voters) gets 410 for its next entry, installs a newer checkpoint record
+/// without copying data, and then serves linearizable reads of the newest writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_behind_the_tail_starts_again_from_a_checkpoint() {
+    let pool = Pool::start_with(3, |config| config.observer_tail_bytes = 4096).await;
+    pool.check_reads("k", 3).await;
+    let installed = status(&pool.observer).await["installed_snapshots"].as_u64();
+    let paused = pool.observer_config.observer_paused.clone();
+    paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    for n in 0..200 {
+        pool.put(&format!("fill-{n}"), &"x".repeat(100)).await;
+    }
+    paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    pool.check_reads("k", 5).await;
+    let after = status(&pool.observer).await["installed_snapshots"].as_u64();
+    assert!(after > installed, "{installed:?} -> {after:?}");
+    assert_eq!(
+        pool.read("fill-199").await.unwrap(),
+        Some("x".repeat(100).into_bytes())
+    );
+    pool.assert_outside().await;
+    pool.shutdown().await;
+}
+
+/// While the observer cannot read the object store, its reads fail or return the newest write;
+/// after the store recovers it catches up and serves linearizable reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_recovers_from_an_object_store_outage() {
+    let pool = Pool::start(3).await;
+    pool.check_reads("k", 3).await;
+    pool.observer_faults.set(crate::object::faults::FAIL_GET);
+    for n in 0..20 {
+        let value = format!("outage-{n}");
+        pool.put("k", &value).await;
+        if let Ok(read) = pool.read("k").await {
+            assert_eq!(
+                read,
+                Some(value.into_bytes()),
+                "a stale read during the outage"
+            );
+        }
+    }
+    pool.observer_faults.set(0);
+    pool.check_reads("k", 5).await;
     pool.assert_outside().await;
     pool.shutdown().await;
 }

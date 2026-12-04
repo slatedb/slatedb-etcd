@@ -67,6 +67,8 @@ pub struct ServerConfig {
     pub max_learners: u32,
     /// The most observers that an observer add can leave. The leader's value applies.
     pub max_observers: u32,
+    /// The bytes of committed entries that this member keeps for observers.
+    pub observer_tail_bytes: usize,
     /// A read replica: this member refuses the write probe before a promotion, and stops if it is
     /// a voter. See `--replica`.
     pub replica: bool,
@@ -94,6 +96,9 @@ pub struct ServerConfig {
     /// Tests: the shared writer compacts only the jobs that a test submits.
     #[cfg(test)]
     pub(crate) manual_compaction: bool,
+    /// Tests: while set, the observer does not tail. See `crate::observer`.
+    #[cfg(test)]
+    pub(crate) observer_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -148,6 +153,7 @@ impl ServerConfig {
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
             max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
+            observer_tail_bytes: crate::node::DEFAULT_OBSERVER_TAIL_BYTES,
             replica: false,
             observe_from: None,
             join: false,
@@ -162,6 +168,8 @@ impl ServerConfig {
             now_ms: None,
             #[cfg(test)]
             manual_compaction: false,
+            #[cfg(test)]
+            observer_paused: Default::default(),
         }
     }
 }
@@ -362,6 +370,7 @@ impl Server {
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
                 max_observers: config.max_observers,
+                observer_tail_bytes: config.observer_tail_bytes,
                 replica: config.replica,
                 observer: config.observe_from.is_some(),
                 join: config.join,
@@ -401,6 +410,8 @@ impl Server {
                         .collect(),
                     current: Default::default(),
                     wanted: Default::default(),
+                    #[cfg(test)]
+                    paused: config.observer_paused.clone(),
                     events: peer_events.clone(),
                     shared: node.shared_source(),
                     transport: transport.clone(),

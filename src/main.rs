@@ -205,6 +205,10 @@ struct Args {
     /// can hold. 0, the default, turns observers off. The leader's value applies.
     #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_OBSERVERS)]
     max_observers: u32,
+    /// The bytes of recent committed entries that this member keeps for observers to tail. An
+    /// observer further behind starts again from a checkpoint.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_OBSERVER_TAIL_BYTES)]
+    observer_tail_bytes: usize,
     /// Run as a read replica: a learner that serves reads and Watch and is never promoted. It
     /// fails the leader's write probe, so `member promote` refuses it.
     #[arg(long)]
@@ -319,6 +323,7 @@ async fn run(args: Args) -> Result<()> {
         strict_reconfiguration: args.strict_reconfig_check,
         max_learners: args.max_learners,
         max_observers: args.max_observers,
+        observer_tail_bytes: args.observer_tail_bytes,
         replica: args.replica,
         observe_from: args.observe_from,
         join: args.join,

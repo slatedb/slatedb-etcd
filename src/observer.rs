@@ -54,6 +54,9 @@ pub(crate) struct Observer {
     /// while a read waits for an index above the observer's log is behind (it can be cut off
     /// from the cluster), so the observer moves to the next one.
     pub wanted: std::sync::atomic::AtomicU64,
+    /// Tests: while set, the observer does not tail, so it falls behind.
+    #[cfg(test)]
+    pub paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Observer {
@@ -84,6 +87,11 @@ impl Observer {
     /// One tail request, or a bootstrap when the observer has no log or the upstream no longer
     /// holds the next entry.
     async fn follow_once(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.paused.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Ok(());
+        }
         let position = self.position().await?;
         if position.last_index == 0 {
             return self.bootstrap(&position).await;

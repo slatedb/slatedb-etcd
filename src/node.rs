@@ -55,6 +55,7 @@ mod schedule;
 mod shared;
 mod step;
 mod tail;
+pub use tail::DEFAULT_RING_BYTES as DEFAULT_OBSERVER_TAIL_BYTES;
 pub(crate) use tail::{Tail, TailSource, REPLY_BYTES as TAIL_REPLY_BYTES, TAIL_ROUTE};
 mod timing;
 mod watch;
@@ -216,6 +217,8 @@ pub struct NodeOptions {
     pub max_learners: u32,
     /// The most observers that an observer add can leave. See `--max-observers`.
     pub max_observers: u32,
+    /// The bytes of committed entries that this member keeps for observers. See `tail`.
+    pub observer_tail_bytes: usize,
     /// This member is a read replica and stops if it is a voter. See `--replica`.
     pub replica: bool,
     /// This member is an observer: not in the Raft configuration, it follows the committed log
@@ -617,7 +620,7 @@ impl Node {
             observer_reads: None,
             observer_read_replies: HashMap::new(),
             tail: (options.max_observers > 0)
-                .then(|| std::sync::Arc::new(TailSource::new(tail::DEFAULT_RING_BYTES))),
+                .then(|| std::sync::Arc::new(TailSource::new(options.observer_tail_bytes))),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,

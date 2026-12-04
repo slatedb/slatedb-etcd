@@ -25,7 +25,7 @@ pub(crate) const TAIL_ROUTE: &str = "/raft/tail";
 /// The most entry bytes in one tail reply.
 pub(crate) const REPLY_BYTES: usize = 4 << 20;
 /// The default size of the ring.
-pub(crate) const DEFAULT_RING_BYTES: usize = 64 << 20;
+pub const DEFAULT_RING_BYTES: usize = 64 << 20;
 
 /// The reply to a tail request.
 #[derive(Debug, PartialEq)]
