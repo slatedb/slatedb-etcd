@@ -202,12 +202,24 @@ fn block_cache_policy() -> slatedb::BlockCachePolicy {
     slatedb::BlockCachePolicy::default().with_flush_targets(&flush_targets())
 }
 
+/// Retries of each object store call of a reader. A base read fails soon, and apply retries it
+/// with its own backoff.
+const READER_STORE_RETRIES: u32 = 3;
+
+/// Retries of each object store call of the shared writer, its compactor, and its collector.
+/// SlateDB waits from 100 ms up to 1 s between them and adds up to 100% jitter, so they take
+/// about 28 to 55 s plus the time of the calls. A writer thus outlives a store outage of some
+/// seconds and keeps its memtables. A failed background task closes the `Db`, and a new writer
+/// must write the overlay batches again. The step watchdog still ends a writer whose due work
+/// makes no progress for `STALL` (30 s), whichever comes first.
+pub(crate) const WRITER_STORE_RETRIES: u32 = 30;
+
 /// SlateDB settings for the state machine.
 pub(crate) fn slatedb_settings() -> Settings {
     let mut settings = Settings {
         wal_enabled: false,
         flush_interval: None,
-        object_store_max_retries: Some(3),
+        object_store_max_retries: Some(READER_STORE_RETRIES),
         manifest_poll_interval: Duration::from_millis(100),
         ..Settings::default()
     };

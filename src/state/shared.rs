@@ -83,6 +83,12 @@ pub(crate) struct Source {
     /// every replay.
     #[cfg(test)]
     pub(crate) manual_compaction: std::sync::atomic::AtomicBool,
+    /// Tests: the retries of each store call of the writer, in place of `WRITER_STORE_RETRIES`.
+    #[cfg(test)]
+    pub(crate) writer_retries: Mutex<Option<u32>>,
+    /// Tests: the next this many base opens fail with a storage error, as in a store outage.
+    #[cfg(test)]
+    pub(crate) unavailable_opens: std::sync::atomic::AtomicU32,
 }
 
 /// The checkpoints that this member uses, and the ones that retention deletes.
@@ -180,6 +186,18 @@ impl Source {
             !self.fail_opens.load(std::sync::atomic::Ordering::Relaxed),
             "an injected open failure"
         );
+        #[cfg(test)]
+        if self
+            .unavailable_opens
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(slatedb::Error::unavailable("an injected outage".into()).into());
+        }
         let opening = self.reserve_open(id)?;
         let base = Base::open(
             self.store.clone(),
@@ -350,8 +368,12 @@ impl Source {
         if let Some(error) = *self.fail_writers.lock().unwrap() {
             return Err(error());
         }
-        #[cfg(test)]
         let mut settings = settings;
+        settings.object_store_max_retries = Some(WRITER_STORE_RETRIES);
+        #[cfg(test)]
+        if let Some(retries) = *self.writer_retries.lock().unwrap() {
+            settings.object_store_max_retries = Some(retries);
+        }
         #[cfg(test)]
         if self
             .manual_compaction
@@ -669,6 +691,10 @@ pub(crate) fn offline_source(
         fail_writers: Default::default(),
         #[cfg(test)]
         manual_compaction: Default::default(),
+        #[cfg(test)]
+        writer_retries: Default::default(),
+        #[cfg(test)]
+        unavailable_opens: Default::default(),
     }))
 }
 
@@ -1270,6 +1296,10 @@ impl StateMachine {
             fail_writers: Default::default(),
             #[cfg(test)]
             manual_compaction: Default::default(),
+            #[cfg(test)]
+            writer_retries: Default::default(),
+            #[cfg(test)]
+            unavailable_opens: Default::default(),
         });
         ensure!(
             state_root == source.state(),
