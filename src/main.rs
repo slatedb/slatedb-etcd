@@ -69,7 +69,7 @@ struct Args {
     #[arg(long)]
     runtime_workers: Option<std::num::NonZeroUsize>,
     /// Persistent member ID. Keep it with its data directory.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_member_id)]
     id: u64,
     #[command(flatten)]
     object_store: slatedb_etcd::object::Args,
@@ -270,8 +270,8 @@ async fn run(args: Args) -> Result<()> {
         peer_listen: args.peer_listen,
         listen_metrics_urls: args.listen_metrics_urls,
         metrics: args.metrics,
-        peers: parse_peers(args.peers)?,
-        client_peers: parse_peers(args.client_peers)?,
+        peers: parse_peers("--peer", args.peers)?,
+        client_peers: parse_peers("--client-peer", args.client_peers)?,
         allow_remote: args.allow_remote,
         client_tls: slatedb_etcd::tls::Options {
             auto_tls: args.auto_tls.then_some(args.self_signed_cert_validity),
@@ -334,14 +334,89 @@ async fn run(args: Args) -> Result<()> {
     }
 }
 
-fn parse_peers(peers: Vec<String>) -> Result<BTreeMap<u64, String>> {
+fn parse_member_id(value: &str) -> std::result::Result<u64, String> {
+    let parsed = if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        value.parse::<u64>()
+    };
+    let id = parsed.map_err(|_| {
+        format!("invalid member ID '{value}': expected decimal or 0x-prefixed hexadecimal")
+    })?;
+    if id == 0 {
+        return Err(format!("member ID '{value}' must be nonzero"));
+    }
+    Ok(id)
+}
+
+fn parse_peers(flag: &str, peers: Vec<String>) -> Result<BTreeMap<u64, String>> {
     let mut result = BTreeMap::new();
     for peer in peers {
-        let (id, address) = peer.split_once('=').context("peer must be ID=URL")?;
+        let (id_text, address) = peer
+            .split_once('=')
+            .with_context(|| format!("{flag} value '{peer}' must be ID=URL"))?;
+        let id = parse_member_id(id_text)
+            .map_err(|error| anyhow::anyhow!("{flag} value '{peer}': {error}"))?;
         ensure!(
-            result.insert(id.parse()?, address.to_owned()).is_none(),
-            "duplicate peer id"
+            result.insert(id, address.to_owned()).is_none(),
+            "duplicate member ID '{id_text}' in {flag} (value '{peer}')"
         );
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_member_id, parse_peers};
+
+    #[test]
+    fn member_ids_accept_decimal_and_prefixed_hexadecimal() {
+        assert_eq!(parse_member_id("16").unwrap(), 16);
+        assert_eq!(parse_member_id("0x10").unwrap(), 16);
+        assert_eq!(parse_member_id("0X10").unwrap(), 16);
+    }
+
+    #[test]
+    fn member_ids_reject_zero_and_unprefixed_hexadecimal() {
+        assert!(parse_member_id("0").unwrap_err().contains("nonzero"));
+        assert!(parse_member_id("deadbeef").unwrap_err().contains("0x-prefixed"));
+    }
+
+    #[test]
+    fn peer_maps_accept_hexadecimal_ids() {
+        let peers = parse_peers(
+            "--peer",
+            vec![
+                "1=127.0.0.1:7001".to_owned(),
+                "0x10=127.0.0.1:7016".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(peers.get(&1).map(String::as_str), Some("127.0.0.1:7001"));
+        assert_eq!(peers.get(&16).map(String::as_str), Some("127.0.0.1:7016"));
+    }
+
+    #[test]
+    fn peer_errors_name_the_flag_and_bad_value() {
+        let error = parse_peers("--peer", vec!["x=127.0.0.1:1".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--peer"));
+        assert!(error.contains("x"));
+    }
+
+    #[test]
+    fn duplicate_peer_ids_name_the_flag_and_second_value() {
+        let error = parse_peers(
+            "--client-peer",
+            vec![
+                "16=http://127.0.0.1:7016".to_owned(),
+                "0x10=http://127.0.0.1:8016".to_owned(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--client-peer"));
+        assert!(error.contains("0x10"));
+    }
 }
