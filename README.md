@@ -68,6 +68,14 @@ docker compose start member-3
 docker compose exec member-3 etcdctl get still
 ```
 
+If you are upgrading a demo created with an older root-running image, recreate its volumes once
+so the member data directories inherit the new ownership. This deletes the demo data:
+
+```sh
+docker compose down -v
+docker compose up -d --build
+```
+
 Remove the cluster and its data with `docker compose down -v`.
 The demo has no TLS or authentication and runs on one host.
 

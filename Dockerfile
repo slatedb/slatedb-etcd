@@ -17,8 +17,13 @@ FROM gcr.io/etcd-development/etcd:v3.6.5 AS etcd
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 slatedb \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin slatedb \
+    && mkdir -p /data \
+    && chown slatedb:slatedb /data
 COPY --from=build /usr/local/bin/slatedb-etcd /usr/local/bin/slatedb-etcd
 COPY --from=etcd /usr/local/bin/etcdctl /usr/local/bin/etcdctl
+USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/slatedb-etcd"]
