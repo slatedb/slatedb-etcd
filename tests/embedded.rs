@@ -7,7 +7,8 @@ use slatedb_etcd::proto::etcdserverpb::{
     auth_client::AuthClient, kv_client::KvClient, lease_client::LeaseClient,
     maintenance_client::MaintenanceClient, watch_client::WatchClient, watch_request,
     AuthEnableRequest, AuthRoleAddRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
-    LeaseGrantRequest, PutRequest, RangeRequest, StatusRequest, WatchCreateRequest, WatchRequest,
+    AuthenticateRequest, LeaseGrantRequest, PutRequest, RangeRequest, StatusRequest,
+    WatchCreateRequest, WatchRequest,
 };
 use slatedb_etcd::server::{Server, ServerConfig};
 use tokio::net::TcpListener;
@@ -560,4 +561,74 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
         .into_inner();
     assert_eq!((reply.count, reply.kvs.len(), reply.more), (72, 72, false));
     assert!(reply.kvs.iter().all(|kv| kv.value == value));
+}
+
+/// With auth enabled, adding an observer over HTTP takes an administrator's token in the
+/// `token` header, as etcd clients send it on gRPC: no token and a user without the root role
+/// are refused, root is accepted, and MemberList shows the observer with its client URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observer_add_takes_an_administrator_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::single_node(dir.path());
+    config.max_observers = 1;
+    let server = Server::start(config).await.unwrap();
+    ready(&server).await;
+    let mut auth = AuthClient::connect(server.client_url()).await.unwrap();
+    for user in ["root", "u"] {
+        auth.user_add(AuthUserAddRequest {
+            name: user.into(),
+            password: "test-only".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    auth.role_add(AuthRoleAddRequest {
+        name: "root".into(),
+    })
+    .await
+    .unwrap();
+    auth.user_grant_role(AuthUserGrantRoleRequest {
+        user: "root".into(),
+        role: "root".into(),
+    })
+    .await
+    .unwrap();
+    auth.auth_enable(AuthEnableRequest {}).await.unwrap();
+    ready(&server).await;
+    let token = async |user: &str| {
+        AuthClient::connect(server.client_url())
+            .await
+            .unwrap()
+            .authenticate(AuthenticateRequest {
+                name: user.into(),
+                password: "test-only".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .token
+    };
+    let add = async |token: Option<String>| {
+        let mut request = reqwest::Client::new()
+            .post(format!("http://{}/members/observers", server.client_addr()))
+            .json(&serde_json::json!({
+                "peer_urls": ["http://127.0.0.1:9"],
+                "client_urls": ["http://127.0.0.1:8"],
+            }));
+        if let Some(token) = token {
+            request = request.header("token", token);
+        }
+        let reply: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+        reply
+    };
+    let refused = add(None).await;
+    assert!(refused["result"]["Err"].is_object(), "{refused}");
+    let refused = add(Some(token("u").await)).await;
+    assert!(refused["result"]["Err"].is_object(), "{refused}");
+    let added = add(Some(token("root").await)).await;
+    let member = &added["result"]["Ok"]["member"];
+    assert_eq!(member["client_ur_ls"][0], "http://127.0.0.1:8", "{added}");
+    assert_eq!(member["is_learner"], true, "{added}");
+    server.shutdown().await.unwrap();
 }

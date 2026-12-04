@@ -178,7 +178,7 @@ impl Node {
             .and_then(|()| {
                 self.state
                     .members
-                    .validate(&request, self.options.max_learners)
+                    .validate_proposal(&request, self.options.max_learners)
             })
             .and_then(|()| self.check_membership(&request))
             .and_then(|()| self.check_write_proof(&request));
@@ -202,7 +202,7 @@ impl Node {
 
     fn check_membership(&self, request: &C) -> std::result::Result<(), KvError> {
         let urls = match request {
-            C::Add(member) => &member.peer_ur_ls[..],
+            C::Add(member) | C::AddObserver { member, .. } => &member.peer_ur_ls[..],
             C::Update(member) => &member.peer_ur_ls[..],
             _ => &[],
         };
@@ -698,6 +698,26 @@ mod tests {
         assert_eq!(added["member"]["is_learner"], true, "{added}");
         assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
         assert!(node.state.members.observers.contains_key(&9));
+        // The observer lives in its own row; the members row has no trace of it.
+        let state = node.worker.state();
+        let members = state
+            .applied_state()
+            .get(crate::cluster::KEY)
+            .await
+            .unwrap();
+        let members = String::from_utf8(members.unwrap().to_vec()).unwrap();
+        assert!(
+            !members.contains("observer") && !members.contains("127.0.0.1:9"),
+            "{members}"
+        );
+        let observers = state
+            .applied_state()
+            .get(crate::cluster::OBSERVERS_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let row: crate::cluster::ObserversRow = serde_json::from_slice(&observers).unwrap();
+        assert!(row.observers.contains_key(&9));
         // The leader's --max-observers applies, not the request's.
         let second = C::AddObserver {
             member: crate::proto::etcdserverpb::Member {
@@ -723,7 +743,9 @@ mod tests {
         assert_eq!(ids, [1, 2, 3, 9]);
         cluster(&mut node, C::Remove(9)).await.unwrap();
         assert!(node.state.members.observers.is_empty());
-        assert!(node.state.members.removed.contains(&9));
+        assert!(node.state.members.removed_observers.contains(&9));
+        // The members row never changed: observers have their own row.
+        assert!(!node.state.members.removed.contains(&9));
         assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
     }
 
@@ -740,7 +762,7 @@ mod tests {
         }
         let applied = node.state.applied;
         let source = node.tail_source().unwrap();
-        let crate::node::Tail::Entries(entries) = source.read(1, usize::MAX) else {
+        let crate::node::Tail::Entries { entries, .. } = source.read(1, usize::MAX) else {
             panic!("the ring lost its first entries");
         };
         assert_eq!(entries.last().unwrap().index, applied);
@@ -755,5 +777,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let node = leader_node_with(dir.path(), |_| {}).await;
         assert!(node.tail_source().is_none());
+    }
+
+    /// A leader that requires peer TLS refuses an observer at a plaintext peer URL before it
+    /// proposes anything, as it does for a member add.
+    #[tokio::test]
+    async fn a_remote_cluster_refuses_a_plaintext_observer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        // Opening with it needs a TLS transport; the check under test reads only the option.
+        node.options.require_peer_tls = true;
+        let applied = node.state.applied;
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec!["http://10.0.0.9:2380".into()],
+            ..Default::default()
+        };
+        let refused = cluster(
+            &mut node,
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, Code::InvalidArgument as i32);
+        assert!(node.state.members.observers.is_empty());
+        // No cluster entry was proposed.
+        assert_eq!(node.raw.raft.raft_log.last_index(), applied);
+        // The same observer at an HTTPS URL passes the check.
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec!["https://10.0.0.9:2380".into()],
+            ..Default::default()
+        };
+        cluster(
+            &mut node,
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+        )
+        .await
+        .unwrap();
     }
 }

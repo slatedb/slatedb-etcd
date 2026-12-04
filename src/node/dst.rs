@@ -1927,7 +1927,6 @@ impl Simulation {
         let upstream = upstreams[self.choose(upstreams.len())];
         let raft = &self.nodes[&id].raw.raft;
         let last = raft.raft_log.last_index();
-        let last_term = raft.raft_log.term(last).unwrap_or(0);
         let (term, known) = (raft.term, raft.leader_id);
         let source = self.nodes[&upstream].tail_source().unwrap();
         let (leader, upstream_term) = source.leader();
@@ -1969,13 +1968,15 @@ impl Simulation {
                 ));
                 self.step_observer(message).await;
             }
-            Tail::Entries(entries) if !entries.is_empty() => {
+            Tail::Entries { prev_term, entries } if !entries.is_empty() => {
+                // The upstream's term at `last`: Raft's prefix check compares it with the
+                // observer's own.
                 let mut message = Message {
                     from: leader,
                     to: id,
                     term: upstream_term.max(term),
                     index: last,
-                    log_term: last_term,
+                    log_term: prev_term,
                     commit: entries.last().unwrap().index,
                     entries,
                     ..Default::default()
@@ -1985,7 +1986,7 @@ impl Simulation {
                     .push(format!("observer tail {} from {upstream}", last + 1));
                 self.step_observer(message).await;
             }
-            Tail::Entries(_) => {}
+            Tail::Entries { .. } => {}
         }
         if self.choose(4) == 0 {
             self.tick(id).await;

@@ -68,6 +68,11 @@ impl Node {
             self.apply.deliver(ready.snapshot().get_metadata().index);
             let committed = ready.take_committed_entries();
             if let Some(tail) = &self.tail {
+                // Entries at or below an installed snapshot never reach the ring.
+                let metadata = ready.snapshot().get_metadata();
+                if metadata.index > 0 {
+                    tail.snapshot(metadata.index, metadata.term);
+                }
                 tail.append(&committed);
                 tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);
             }
