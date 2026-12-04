@@ -253,6 +253,8 @@ A follower sends the request through Raft to its known leader.
 The context includes a process nonce and a counter, so restart cannot reuse an old context.
 Pending reads share one frozen context per quorum round. Later reads wait for the next round.
 Raft confirms leadership through a quorum and returns the associated committed index.
+Only voter acknowledgements count toward that quorum, so the leader sends a round's heartbeats to
+voters only. Each learner gets one heartbeat per tick, without a read context, and the log.
 It also requires a committed entry in the leader's current term.
 
 The owner waits for local application through that index before scheduling the state read.

@@ -175,10 +175,14 @@ struct Args {
     /// State cache budget for SST indexes, filters, and stats, in bytes.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     state_meta_cache_bytes: u64,
-    /// Budget for SST parts cached on local disk under `<data-dir>/sst-cache`, in bytes. New SSTs
-    /// go to the cache when they are written. Zero disables the disk cache.
+    /// Budget for SST parts cached on local disk under `sst-cache`, in bytes. New SSTs go to the
+    /// cache when they are written. Zero disables the disk cache.
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
     state_disk_cache_bytes: u64,
+    /// Directory for the SST disk cache, which uses its `sst-cache` subdirectory. The default is
+    /// the data directory. Another filesystem keeps cache writes away from the Raft log syncs.
+    #[arg(long)]
+    state_disk_cache_dir: Option<PathBuf>,
     /// Logical quota in bytes. Zero selects 2 GiB. A negative value disables the quota.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     quota_backend_bytes: i64,
@@ -299,6 +303,7 @@ async fn run(args: Args) -> Result<()> {
             meta_bytes: args.state_meta_cache_bytes,
             disk_bytes: args.state_disk_cache_bytes,
         },
+        state_disk_cache_dir: args.state_disk_cache_dir,
         quota_bytes: args.quota_backend_bytes,
         quota_warning_fraction: args.quota_warning_fraction,
         auto_compaction: slatedb_etcd::compactor::Retention::parse(
