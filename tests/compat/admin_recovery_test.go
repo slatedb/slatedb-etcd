@@ -2,6 +2,7 @@ package compat
 
 import (
 	"context"
+	"fmt"
 	"crypto/sha256"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -246,6 +247,11 @@ func TestMaintenanceAlarmDifferential(t *testing.T) {
 					MemberID: written.Header.MemberId, Alarm: alarm}
 				_, err = maintenance.Alarm(ctx, request)
 				require.NoError(t, err)
+				status, err := api.Status(ctx, api.Endpoints()[0])
+				require.NoError(t, err)
+				require.Equal(t, []string{
+					fmt.Sprintf("memberID:%d alarm:%s", written.Header.MemberId, alarm.String()),
+				}, status.Errors)
 				expected := rpctypes.ErrNoSpace
 				if alarm == pb.AlarmType_CORRUPT {
 					expected = rpctypes.ErrCorrupt

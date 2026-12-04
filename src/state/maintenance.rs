@@ -8,6 +8,16 @@ use serde_json::{json, Value};
 use slatedb::compactor::{CompactionSpec, CompactionStatus, SourceId};
 use tonic::Code;
 
+
+fn alarm_text(alarm: &AlarmMember) -> String {
+    let name = match alarm.alarm {
+        1 => "NOSPACE",
+        2 => "CORRUPT",
+        other => return format!("memberID:{} alarm:{other}", alarm.member_id),
+    };
+    format!("memberID:{} alarm:{name}", alarm.member_id)
+}
+
 impl StateMachine {
     pub fn logical_size(&self) -> u64 {
         self.logical_bytes.total()
@@ -34,11 +44,7 @@ impl StateMachine {
                 status.db_size_in_use = size as i64;
                 status.db_size = self.physical_size().await?.max(size) as i64;
                 status.raft_applied_index = self.applied;
-                status.errors = self
-                    .alarms
-                    .iter()
-                    .map(|a| format!("alarm:{}", a.alarm))
-                    .collect();
+                status.errors = self.alarms.iter().map(alarm_text).collect();
                 Ok(serde_json::to_value(status)?)
             }
             Command::Hash(revision) => self.hash_kv(*revision).await,
