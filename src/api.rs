@@ -394,25 +394,57 @@ async fn tail(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ObserverRequest {
     peer_urls: Vec<String>,
+    /// The client URLs that MemberList shows for the observer.
+    #[serde(default)]
+    client_urls: Vec<String>,
+    #[serde(default)]
+    name: String,
 }
 
 /// Add an observer: a read replica outside the Raft configuration. etcd's MemberAdd has no
 /// field for it. The leader applies its `--max-observers`; a follower answers `not leader`.
-/// MemberRemove removes an observer.
+/// MemberRemove removes an observer. With auth enabled, the request carries the token of an
+/// administrator in the `token` header, as etcd clients send it on gRPC.
 async fn add_observer(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Json(request): Json<ObserverRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let id = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
     let member = crate::proto::etcdserverpb::Member {
-        id: (uuid::Uuid::new_v4().as_u128() as u64).max(1),
+        id,
+        name: if request.name.is_empty() {
+            format!("observer-{id:x}")
+        } else {
+            request.name
+        },
         peer_ur_ls: request.peer_urls,
+        client_ur_ls: request.client_urls,
         is_learner: true,
-        ..Default::default()
+    };
+    let credentials = crate::auth::Credentials {
+        user: None,
+        token: headers
+            .get("token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
+        time: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
     };
     dispatch(state, |tx| {
-        Event::Cluster(crate::cluster::Command::AddObserver { member, max: 0 }, tx)
+        Event::Authenticated(
+            credentials,
+            Box::new(Event::Cluster(
+                crate::cluster::Command::AddObserver { member, max: 0 },
+                tx,
+            )),
+        )
     })
     .await
 }
