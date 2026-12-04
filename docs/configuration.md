@@ -154,14 +154,9 @@ shared disk the Raft log syncs wait behind those bursts, which raises write tail
 etcd recommends a dedicated disk for its WAL. `--state-disk-cache-dir` puts the cache on another
 disk or filesystem. Give each member its own directory. While its cache is enabled, a member
 locks the `sst-cache` directory and refuses to start when another member holds it, whatever path
-or link names it. The cache evicts any file under `sst-cache`, so a member refuses a cache that
-holds its data directory or its Raft log, also through another path to the same directory, and a
-`--state-disk-cache-dir` inside the data directory other than the data directory itself; the check
-runs before anything is created. It cannot see every mount layout, so reserve the whole cache tree,
-on every mount, for the cache. A default `sst-cache` that is a link to another disk keeps working;
-if the link target is gone, the member creates it again as an empty cache. The cache is only a
-copy of the object store, so the directory can be empty or lost at a restart. Moving the cache
-does not delete the files in the old location.
+or link names it. The cache evicts any file under `sst-cache`, so keep the data directory and other
+files out of that tree. The cache is only a copy of the object store, so the directory can be
+empty or lost at a restart. Moving the cache does not delete the files in the old location.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.

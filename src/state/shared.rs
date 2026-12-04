@@ -1171,92 +1171,24 @@ pub(crate) const DISK_CACHE: &str = "sst-cache";
 /// Create the SST disk cache directory, `sst-cache` in `dir` or in the data directory `data`,
 /// and lock it for as long as the node holds the returned file. The lock is on the directory
 /// itself, so a second member fails here whatever path names the same cache.
-///
-/// The cache scans and evicts every file under `sst-cache`, so its tree must not hold the data
-/// directory or the Raft log, by any path or mount. A configured `dir` is checked before anything
-/// is created; inside the data directory it may only be the data directory itself, which means the
-/// default place. A default `sst-cache` that is a link keeps working wherever it points, and a
-/// link whose target is gone gets the target created again, as an empty cache.
 pub(crate) fn lock_disk_cache(
     dir: Option<&std::path::Path>,
     data: &std::path::Path,
 ) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
-    let data = data.canonicalize()?;
-    let raft = data.join("raft").canonicalize()?;
-    let overlap = |cache: &std::path::Path| {
-        anyhow::anyhow!(
-            "the disk cache {} overlaps the data directory {}",
-            cache.display(),
-            data.display()
-        )
-    };
-    let dir = match dir {
-        Some(dir) if resolve(dir)? != data => Some(dir),
-        _ => None,
-    };
-    let cache = match dir {
-        Some(dir) => dir.join(DISK_CACHE),
-        None => data.join(DISK_CACHE),
-    };
-    // Where the cache will be: through a link at `cache` even if its target is gone.
-    let target = match std::fs::read_link(&cache) {
-        Ok(link) => resolve(&cache.parent().unwrap_or(&data).join(link))?,
-        Err(_) => resolve(&cache)?,
-    };
-    if data.starts_with(&target)
-        || raft.starts_with(&target)
-        || target.starts_with(&raft)
-        || (dir.is_some() && target.starts_with(&data))
-    {
-        return Err(overlap(&target));
-    }
-    std::fs::create_dir_all(&target)
-        .with_context(|| format!("create the disk cache directory {}", target.display()))?;
-    // Another mount of the same volume has another path, so compare the directories themselves.
-    if contains(&target, &data) || contains(&target, &raft) || contains(&raft, &target) {
-        return Err(overlap(&target));
-    }
+    let cache = dir.unwrap_or(data).join(DISK_CACHE);
+    std::fs::create_dir_all(&cache)
+        .with_context(|| format!("create the disk cache directory {}", cache.display()))?;
     let file = std::fs::File::open(&cache).with_context(|| format!("open {}", cache.display()))?;
     // SAFETY: the descriptor belongs to `file` for the whole call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         bail!(
             "the disk cache {} is in use by another member: {error}",
-            target.display()
+            cache.display()
         );
     }
     Ok(file)
-}
-
-/// Return true if directory `outer` is `inner` or one of its ancestors, by device and inode, so
-/// that another path or mount of the same directory counts.
-pub(crate) fn contains(outer: &std::path::Path, inner: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(outer) = std::fs::metadata(outer) else {
-        return false;
-    };
-    inner.ancestors().any(|path| {
-        std::fs::metadata(path).is_ok_and(|m| m.dev() == outer.dev() && m.ino() == outer.ino())
-    })
-}
-
-/// The absolute form of `path` without creating it: its nearest existing ancestor resolved, then
-/// the remaining components. A `..` in the remainder is refused, since its meaning depends on
-/// links that do not exist yet.
-fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
-    let path = std::path::absolute(path)?;
-    let mut base = path.as_path();
-    let mut rest = vec![];
-    while !base.exists() {
-        rest.push(base.file_name().context("no existing ancestor")?);
-        base = base.parent().context("no existing ancestor")?;
-    }
-    let mut resolved = base.canonicalize()?;
-    for part in rest.into_iter().rev() {
-        resolved.push(part);
-    }
-    Ok(resolved)
 }
 
 impl StateMachine {
