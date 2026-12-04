@@ -59,16 +59,19 @@ func putRetrying(ctx context.Context, api *clientv3.Client, key, value string) (
 	}
 }
 
-// defragmentRetrying runs Defragment until it succeeds. On a busy host the compaction of a large
-// state can outlast the server's wait, and the server then returns Unavailable.
+// defragmentRetrying runs Defragment until it succeeds, at most 10 times. On a busy host the
+// compaction of a large state can outlast the server's wait, and the server then returns
+// Unavailable. A retry submits a new compaction of the whole state.
 func defragmentRetrying(ctx context.Context, api *clientv3.Client, endpoint string) error {
-	for {
-		_, err := api.Defragment(ctx, endpoint)
+	var err error
+	for attempt := 0; attempt < 10; attempt++ {
+		_, err = api.Defragment(ctx, endpoint)
 		if status.Code(err) != codes.Unavailable {
 			return err
 		}
 		time.Sleep(time.Second)
 	}
+	return fmt.Errorf("Defragment kept failing: %w", err)
 }
 
 // TestNativeSnapshotStreamsLargeState saves more than the former 64 MiB limit through the
@@ -107,7 +110,7 @@ func TestNativeSnapshotStreamsLargeState(t *testing.T) {
 
 	// Flush the loaded rows first. The save would otherwise also pay for that memtable flush.
 	// On a busy host the checkpoint can outlast its wait and return 503; it is retryable.
-	for {
+	for attempt := 0; attempt < 10; attempt++ {
 		_, err = source.http(1, "/checkpoint", map[string]any{})
 		if err == nil || !strings.HasPrefix(err.Error(), "HTTP 503") || ctx.Err() != nil {
 			break

@@ -929,9 +929,13 @@ async fn a_defragment_gets_the_open_writer_with_its_clock() {
         panic!("the published writer has no slot");
     };
     db.flush().await.unwrap();
-    crate::state::maintenance::compact_all(&admin, &|| Ok(()))
-        .await
-        .unwrap();
+    crate::state::maintenance::compact_all(
+        &admin,
+        &|| Ok(()),
+        crate::state::maintenance::COMPACT_WAIT,
+    )
+    .await
+    .unwrap();
     leader.writer().hold_open(None);
     resume.notify_one();
     leader.close().await;
@@ -1238,6 +1242,40 @@ async fn a_refused_defragment_job_is_retryable() {
         error.message,
         "etcdserver: a newer compaction job stands above the writer clock; retry"
     );
+    leader.close().await;
+}
+
+/// A Defragment whose compaction outlasts its wait fails with a retryable `Unavailable`, not
+/// `DataLoss` for corrupt data. Held SST reads keep the compaction from finishing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_defragment_whose_compaction_outlasts_its_wait_is_retryable() {
+    use crate::object::faults::{FaultStore, HOLD_SST_GET};
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let clock = clock();
+    clock.lead(2);
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock.clone()).await;
+    leader.lead(2);
+    leader.covered(1, Duration::from_secs(10)).await;
+    leader.put("before").await;
+    leader.covered(2, Duration::from_secs(10)).await;
+    faults.set(HOLD_SST_GET);
+    let defragment = Defragment {
+        compact_wait: Duration::from_millis(500),
+        ..leader.writer().defragment(2).unwrap()
+    };
+    // A Defragment that ignored its wait would hold the reads forever.
+    let result = tokio::time::timeout(Duration::from_secs(5), defragment.run()).await;
+    faults.set(0);
+    let error = result
+        .expect("the Defragment ignored its wait")
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        tonic::Code::Unavailable as i32,
+        "{}",
+        error.message
+    );
+    assert_eq!(error.message, "etcdserver: defragmentation timed out");
     leader.close().await;
 }
 
