@@ -452,6 +452,252 @@ async fn a_failed_watch_page_runs_again_without_a_gap() {
     server.shutdown().await.unwrap();
 }
 
+/// A storage error while the feed reads `prev_kv` stops a group of feed batches. Each watcher
+/// resumes at the first revision that it did not get, through catch-up, and after the store
+/// recovers it gets each event once, before a progress reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_feed_read_resumes_each_watcher_without_a_gap() {
+    use crate::proto::etcdserverpb::{watch_request::RequestUnion, WatchCreateRequest};
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed(dir.path(), &faults).await;
+    let (requests, input) = tokio::sync::mpsc::channel(4);
+    let mut stream = watch_stream(&server, input).await;
+    for (id, key) in [(1, "k0"), (2, "k1")] {
+        requests
+            .send(watch_request(RequestUnion::CreateRequest(
+                WatchCreateRequest {
+                    watch_id: id,
+                    key: key.into(),
+                    prev_kv: true,
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        assert!(reply(&mut stream).await.created);
+    }
+    // The previous values are in SSTs, so the feed reads the store for `prev_kv`.
+    faults.set(FAIL_SST_GET);
+    let mut revisions = vec![];
+    for key in ["k0", "k1", "k0"] {
+        let put = kv
+            .put(PutRequest {
+                key: key.into(),
+                value: b"new".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        revisions.push((key, put.into_inner().header.unwrap().revision));
+    }
+    failed_read(&faults).await;
+    faults.set(0);
+    // A linearizable read waits until this member applied the last Put, so the progress goal
+    // covers it.
+    let last = revisions.last().unwrap().1;
+    let read = kv.range(range("k0", "", false)).await.unwrap().into_inner();
+    assert!(read.header.unwrap().revision >= last);
+    requests
+        .send(watch_request(RequestUnion::ProgressRequest(
+            Default::default(),
+        )))
+        .await
+        .unwrap();
+    let mut seen: Vec<(i64, i64)> = vec![];
+    loop {
+        let reply = tokio::time::timeout(Duration::from_secs(10), stream.message())
+            .await
+            .expect("the watch timed out")
+            .expect("the watch failed")
+            .expect("the watch ended");
+        if reply.watch_id == -1 {
+            assert!(
+                reply.header.unwrap().revision >= last,
+                "an early progress reply"
+            );
+            break;
+        }
+        for event in &reply.events {
+            assert!(event.prev_kv.is_some(), "an event without prev_kv");
+            seen.push((reply.watch_id, event.kv.as_ref().unwrap().mod_revision));
+        }
+    }
+    // Each watcher gets its revisions once, in order. Watchers can interleave.
+    let mut expected: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    for &(key, revision) in &revisions {
+        expected
+            .entry(if key == "k0" { 1 } else { 2 })
+            .or_default()
+            .push(revision);
+    }
+    let mut got: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    for &(id, revision) in &seen {
+        got.entry(id).or_default().push(revision);
+    }
+    assert_eq!(got, expected, "events {seen:?}");
+    server.shutdown().await.unwrap();
+}
+
+/// A storage error on one watcher's `prev_kv` read stops only that watcher. It still gets the
+/// events that it read before the error, and the failed one once after recovery. Another
+/// watcher gets its event during the fault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_feed_read_stops_only_its_watcher() {
+    use crate::proto::etcdserverpb::{watch_request::RequestUnion, WatchCreateRequest};
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed(dir.path(), &faults).await;
+    let (requests, input) = tokio::sync::mpsc::channel(4);
+    let mut stream = watch_stream(&server, input).await;
+    let creates = [
+        WatchCreateRequest {
+            watch_id: 1,
+            key: b"k".to_vec(),
+            range_end: b"l".to_vec(),
+            prev_kv: true,
+            ..Default::default()
+        },
+        WatchCreateRequest {
+            watch_id: 2,
+            key: b"y".to_vec(),
+            ..Default::default()
+        },
+    ];
+    for create in creates {
+        requests
+            .send(watch_request(RequestUnion::CreateRequest(create)))
+            .await
+            .unwrap();
+        assert!(reply(&mut stream).await.created);
+    }
+    faults.set(FAIL_SST_GET);
+    let mut put = async |key: &str| {
+        let reply = kv
+            .put(PutRequest {
+                key: key.into(),
+                value: b"new".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        reply.into_inner().header.unwrap().revision
+    };
+    // A new key needs no stored previous value; the overwrite of a flushed key does.
+    let fresh = put("kz").await;
+    let other = put("y").await;
+    let overwrite = put("k0").await;
+    // The feed read of the overwrite's previous value fails before the fault clears.
+    failed_read(&faults).await;
+    let mut seen: Vec<(i64, i64)> = vec![];
+    while !(seen.contains(&(1, fresh)) && seen.contains(&(2, other))) {
+        let reply = reply(&mut stream).await;
+        for event in &reply.events {
+            seen.push((reply.watch_id, event.kv.as_ref().unwrap().mod_revision));
+        }
+    }
+    assert!(
+        !seen.contains(&(1, overwrite)),
+        "an event read during the fault"
+    );
+    faults.set(0);
+    let read = kv.range(range("k0", "", false)).await.unwrap().into_inner();
+    assert!(read.header.unwrap().revision >= overwrite);
+    requests
+        .send(watch_request(RequestUnion::ProgressRequest(
+            Default::default(),
+        )))
+        .await
+        .unwrap();
+    loop {
+        let reply = tokio::time::timeout(Duration::from_secs(10), stream.message())
+            .await
+            .expect("the watch timed out")
+            .expect("the watch failed")
+            .expect("the watch ended");
+        if reply.watch_id == -1 {
+            assert!(reply.header.unwrap().revision >= overwrite);
+            break;
+        }
+        for event in &reply.events {
+            seen.push((reply.watch_id, event.kv.as_ref().unwrap().mod_revision));
+        }
+    }
+    let of = |id: i64| -> Vec<i64> {
+        seen.iter()
+            .filter(|&&(watch, _)| watch == id)
+            .map(|&(_, revision)| revision)
+            .collect()
+    };
+    assert_eq!(of(1), [fresh, overwrite]);
+    assert_eq!(of(2), [other]);
+    server.shutdown().await.unwrap();
+}
+
+/// A failed `prev_kv` read in a transaction stops only the watchers that need that stored
+/// value. A watcher of a key that the same transaction creates gets its event during the fault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_feed_read_spares_a_new_key_of_the_same_revision() {
+    use crate::proto::etcdserverpb::{
+        request_op, watch_request::RequestUnion, RequestOp, TxnRequest, WatchCreateRequest,
+    };
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed(dir.path(), &faults).await;
+    let (requests, input) = tokio::sync::mpsc::channel(4);
+    let mut stream = watch_stream(&server, input).await;
+    for (id, key) in [(1, "k0"), (2, "b")] {
+        requests
+            .send(watch_request(RequestUnion::CreateRequest(
+                WatchCreateRequest {
+                    watch_id: id,
+                    key: key.into(),
+                    prev_kv: true,
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        assert!(reply(&mut stream).await.created);
+    }
+    faults.set(FAIL_SST_GET);
+    let put = |key: &str| RequestOp {
+        request: Some(request_op::Request::RequestPut(PutRequest {
+            key: key.into(),
+            value: b"new".to_vec(),
+            ..Default::default()
+        })),
+    };
+    let txn = kv
+        .txn(TxnRequest {
+            success: vec![put("k0"), put("b")],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let revision = txn.header.unwrap().revision;
+    failed_read(&faults).await;
+    // Watcher 2 gets its event while the store still fails.
+    let reply = loop {
+        let reply = reply(&mut stream).await;
+        if !reply.events.is_empty() {
+            break reply;
+        }
+    };
+    assert_eq!(reply.watch_id, 2);
+    assert_eq!(reply.events[0].kv.as_ref().unwrap().mod_revision, revision);
+    faults.set(0);
+    let reply = tokio::time::timeout(Duration::from_secs(10), stream.message())
+        .await
+        .expect("the watch timed out")
+        .expect("the watch failed")
+        .expect("the watch ended");
+    assert_eq!(reply.watch_id, 1);
+    assert_eq!(reply.events[0].kv.as_ref().unwrap().mod_revision, revision);
+    server.shutdown().await.unwrap();
+}
+
 /// A Watch stream on a member whose store fails, with requests from `requests`.
 async fn watch_stream(
     server: &Server,

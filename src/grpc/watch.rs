@@ -83,6 +83,10 @@ struct Stream {
     /// Creates and progress requests that arrived while a progress reply waited, in request
     /// order. See `Stream::hold_create`.
     waiting: VecDeque<Waiting>,
+    /// A group of feed batches whose delivery goes on in later turns of the stream loop.
+    carry: Option<Carry>,
+    /// A received batch or feed error that waits for the carried group to end.
+    next: Option<Result<Arc<Batch>, broadcast::error::RecvError>>,
     /// Creates that wait for the apply barrier of the stream loop, in request order. One
     /// barrier serves every create that the stream read before it started.
     barrier: Vec<Create>,
@@ -151,6 +155,8 @@ impl Stream {
             retry_at: tokio::time::Instant::now(),
             progress: None,
             waiting: VecDeque::new(),
+            carry: None,
+            next: None,
             barrier: vec![],
             held_ids: HashSet::new(),
             waiting_creates: 0,
@@ -305,107 +311,376 @@ impl Stream {
     }
 
     /// Deliver one feed batch to the synced watchers that it covers.
-    async fn batch(&mut self, batch: &Batch) -> Result<(), Status> {
+    #[cfg(test)]
+    async fn batch(&mut self, batch: &Arc<Batch>) -> Result<(), Status> {
+        self.deliver(vec![batch.clone()]).await
+    }
+
+    /// Deliver a group of feed batches to the end. See `Stream::begin`.
+    async fn deliver(&mut self, group: Vec<Arc<Batch>>) -> Result<(), Status> {
+        self.begin(group)?;
+        self.finish_carry().await
+    }
+
+    /// Run the carried group to its end.
+    async fn finish_carry(&mut self) -> Result<(), Status> {
+        while self.carry.is_some() {
+            self.turn().await?;
+        }
+        Ok(())
+    }
+
+    /// Start the delivery of contiguous feed batches to the synced watchers that they cover.
+    /// Every batch of a group of more than one is complete. `Stream::turn` delivers it.
+    ///
+    /// Each watcher gets its events of the group in revision order, in responses of whole
+    /// revisions up to `MERGE_BYTES`, as etcd sends to a watcher that catches up. A turn sends
+    /// at most `MAX_DELIVER_BYTES`; the rest stays in `Stream::carry` for later turns of the
+    /// stream loop, which serve Cancels and the other work in between. The carry refers only to
+    /// the group's batches, which the feed holds in memory anyway: at most `MAX_GROUP` batches
+    /// of at most `FEED_BATCH_BYTES` of journals each. Only a storage error sends a watcher to
+    /// catch-up.
+    #[allow(clippy::result_large_err)]
+    fn begin(&mut self, group: Vec<Arc<Batch>>) -> Result<(), Status> {
+        debug_assert!(self.carry.is_none());
+        let previous = group[0].previous;
+        let last = group[group.len() - 1].revision;
         let state = self.current(true)?;
         if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
             self.check_all(&state)?;
         }
-        let journals = batch.journals();
+        let complete = group[0].journals().is_some();
         // Following watchers start at `position + 1`. If this batch does not deliver that
         // revision, they must keep it as a pinned start and catch up from storage.
-        let follows = batch.revision <= self.position
-            || (journals.is_some() && batch.previous <= self.position);
+        let follows = last <= self.position || (complete && previous <= self.position);
         if !follows {
             self.pin_all();
         }
         // A missing or incomplete batch leaves the covered watchers for storage catch-up.
-        if let Some(journals) = journals {
-            let credentials = self.credentials();
-            let reads = state.view.read_state();
-            // Read every response of the batch on the view first.
-            let mut ids = vec![];
-            let mut prepared = vec![];
-            let mut bytes = 0;
-            let mut stopped = None;
-            let mut storage = false;
-            'rows: for (revision, journal) in journals {
+        if !complete {
+            self.position = self.position.max(last);
+            self.unpin();
+            return Ok(());
+        }
+        self.carry = Some(Carry {
+            group,
+            previous,
+            last,
+            cursor: Cursor {
+                first: 0,
+                end: None,
+                at: (i64::MIN, 0),
+            },
+            stopped: HashMap::new(),
+            failed: HashSet::new(),
+            storage: false,
+        });
+        Ok(())
+    }
+
+    /// Deliver the carried group from its cursor until it ends or a turn sent
+    /// `MAX_DELIVER_BYTES`. The responses read on a view go out after the view is gone, so a
+    /// slow client holds no pin. A new view after a send still holds the history of these
+    /// revisions unless a compaction removed it; `select` then omits `prev_kv` at or below the
+    /// compact revision, as etcd does.
+    async fn turn(&mut self) -> Result<(), Status> {
+        let mut carry = self.carry.take().expect("a carried group");
+        let mut rows = vec![];
+        for batch in &carry.group {
+            rows.extend(batch.journals().expect("complete batch"));
+        }
+        let state = self.current(true)?;
+        if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
+            self.check_all(&state)?;
+        }
+        let mut credentials = self.credentials();
+        let reads = state.view.read_state();
+        // The view and its reads. Sends run with neither, so a slow client holds no pin.
+        let mut view = Some((state, reads));
+        let mut prepared = Prepare::default();
+        let mut ids = vec![];
+        let mut sent = 0;
+        let previous = carry.previous;
+        'chunks: while carry.cursor.first < rows.len() {
+            let first = carry.cursor.first;
+            // `(watcher, row)` for each row that the watcher's events can match, sorted by watcher
+            // and then row. A stable sort keeps each watcher's rows in order. A chunk keeps the
+            // end row that it first had, so a Cancel between turns cannot move it.
+            let mut plan: Vec<(i64, usize)> = vec![];
+            let mut end = first;
+            while end < rows.len()
+                && carry.cursor.end.is_none_or(|fixed| end < fixed)
+                && (end == first || plan.len() < MAX_PLAN || carry.cursor.end.is_some())
+            {
+                let (revision, journal) = &rows[end];
                 self.candidates(journal, &mut ids);
-                let mut sent = vec![];
                 for id in &ids {
-                    let watcher = &self.watchers[id];
-                    let start = self.start(watcher);
-                    if start > batch.previous && start <= *revision {
-                        let response =
-                            prepare(&state, &reads, &credentials, watcher, *revision, journal)
-                                .await;
-                        match response {
-                            Ok(Some(response)) => {
-                                // A full batch stops before this response, and the watcher resumes
-                                // at this revision on a new view. The first response always fits,
-                                // so the watchers make progress.
-                                let size = response.response.encoded_len();
-                                if !prepared.is_empty() && bytes + size > PREPARED_BYTES {
-                                    stopped = Some((*revision, sent));
-                                    break 'rows;
-                                }
-                                bytes += size;
-                                prepared.push((*id, response));
-                                sent.push(*id);
+                    let start = self.start(&self.watchers[id]);
+                    if start > previous && start <= *revision && !carry.stopped.contains_key(id) {
+                        plan.push((*id, end));
+                    }
+                }
+                end += 1;
+            }
+            carry.cursor.end = Some(end);
+            plan.sort_by_key(|&(id, _)| id);
+            // Skip what earlier turns delivered.
+            let mut at = plan.partition_point(|&entry| entry < carry.cursor.at);
+            while at < plan.len() {
+                let id = plan[at].0;
+                let stop = at + plan[at..].iter().take_while(|entry| entry.0 == id).count();
+                // The events of this watcher that are read but not yet added, and a bound of their
+                // encoded size: the sum of the per-revision responses.
+                let mut response: Option<Prepared> = None;
+                let mut size = 0;
+                for &(_, row) in &plan[at..stop] {
+                    let (revision, journal) = &rows[row];
+                    // A turn ends at a revision once it sent `MAX_DELIVER_BYTES`. Nothing is held
+                    // at a turn's first revision, so each turn makes progress.
+                    if sent + prepared.bytes + size >= MAX_DELIVER_BYTES {
+                        if let Some(response) = response {
+                            self.add_prepared(
+                                &mut prepared,
+                                &mut view,
+                                &mut credentials,
+                                id,
+                                response,
+                            )
+                            .await?;
+                        }
+                        carry.cursor.at = (id, row);
+                        break 'chunks;
+                    }
+                    let watcher = &self.watchers[&id];
+                    // Above the compact revision the event needs its stored previous value; at
+                    // or below it, `select` omits `prev_kv` and reads nothing.
+                    let compacted = view
+                        .as_ref()
+                        .is_some_and(|(state, _)| *revision <= state.view.compact_revision);
+                    if watcher.request.prev_kv
+                        && !compacted
+                        && !carry.failed.is_empty()
+                        && journal.events.iter().any(|event| {
+                            takes(&watcher.request, event)
+                                && event
+                                    .kv
+                                    .as_ref()
+                                    .is_some_and(|kv| carry.failed.contains(&(row, kv.key.clone())))
+                        })
+                    {
+                        carry.stopped.insert(id, *revision);
+                        break;
+                    }
+                    let (state, reads) = view.as_ref().expect("a view");
+                    let read =
+                        prepare(state, reads, &credentials, watcher, *revision, journal).await;
+                    let more = match read {
+                        Ok(Some(more)) => more,
+                        Ok(None) => continue,
+                        Err(status) if retryable(&status) => {
+                            // The events that this watcher already read go out below; it
+                            // resumes at the failed row through catch-up.
+                            carry.storage = true;
+                            // When this watcher read one stored previous value in the row, that
+                            // read failed, and later watchers that need it stop without it. With
+                            // several, the failed one is unknown, and each watcher reads its own.
+                            let stored: Vec<&[u8]> = journal
+                                .events
+                                .iter()
+                                .enumerate()
+                                .filter(|&(position, event)| {
+                                    journal
+                                        .prev_revisions
+                                        .get(position)
+                                        .is_some_and(|&previous| previous > 0)
+                                        && takes(&watcher.request, event)
+                                })
+                                .filter_map(|(_, event)| event.kv.as_ref())
+                                .map(|kv| kv.key.as_slice())
+                                .collect();
+                            if let [key] = stored[..] {
+                                carry.failed.insert((row, key.to_vec()));
                             }
-                            Ok(None) => sent.push(*id),
-                            Err(status) if retryable(&status) => {
-                                storage = true;
-                                stopped = Some((*revision, sent));
-                                break 'rows;
-                            }
-                            Err(status) => return Err(status),
+                            carry.stopped.insert(id, *revision);
+                            break;
+                        }
+                        Err(status) => return Err(status),
+                    };
+                    // A response holds whole revisions up to `MERGE_BYTES`. One revision alone
+                    // may exceed it.
+                    let more_size = more.response.encoded_len();
+                    if let Some(merged) = response.take_if(|_| size + more_size > MERGE_BYTES) {
+                        sent += self
+                            .add_prepared(&mut prepared, &mut view, &mut credentials, id, merged)
+                            .await?;
+                        size = 0;
+                    }
+                    match response.as_mut() {
+                        Some(response) => {
+                            size += more_size;
+                            response.append(more);
+                        }
+                        None => {
+                            size = more_size;
+                            response = Some(more);
                         }
                     }
                 }
-            }
-            // Release the view before any send. A slow client cannot hold the pin.
-            drop((reads, state));
-            if storage {
-                self.storage_stopped();
-            }
-            record_batch(bytes, prepared.len());
-            for (id, response) in prepared {
-                let watcher = self.watchers.get_mut(&id).expect("prepared watcher");
-                send_prepared(&self.tx, &self.meters, watcher, response).await?;
-            }
-            if let Some((revision, sent)) = stopped {
-                // Each watcher that this batch covers resumes from its own next revision on a
-                // new view, through storage catch-up.
-                let next = self.position + 1;
-                for (&id, watcher) in &mut self.watchers {
-                    let start = watcher.start.unwrap_or(next);
-                    if start > batch.previous && start <= revision {
-                        // `sent` is in ID order.
-                        let resume = if sent.binary_search(&id).is_ok() {
-                            revision + 1
-                        } else {
-                            revision
-                        };
-                        watcher.start = Some(resume);
-                        self.pinned.insert(id);
-                    }
+                if let Some(response) = response {
+                    sent += self
+                        .add_prepared(&mut prepared, &mut view, &mut credentials, id, response)
+                        .await?;
                 }
-                self.position = self.position.max(batch.revision);
-                self.unpin();
-                return Ok(());
+                at = stop;
             }
-            // Pinned watchers that this batch covers start after it.
-            for id in &self.pinned {
-                let start = self.watchers.get_mut(id).expect("pinned watcher");
-                let start = start.start.as_mut().expect("pinned start");
-                if *start > batch.previous && *start <= batch.revision {
-                    *start = batch.revision + 1;
-                }
+            carry.cursor = Cursor {
+                first: end,
+                end: None,
+                at: (i64::MIN, 0),
+            };
+        }
+        // Release the view before any send. A slow client cannot hold the pin.
+        drop(view);
+        self.send_all(prepared).await?;
+        if carry.cursor.first < rows.len() {
+            self.carry = Some(carry);
+            return Ok(());
+        }
+        if carry.storage {
+            self.storage_stopped();
+        }
+        // Pinned watchers that this group covers start after it.
+        let last = carry.last;
+        for id in &self.pinned {
+            let start = self.watchers.get_mut(id).expect("pinned watcher");
+            let start = start.start.as_mut().expect("pinned start");
+            if *start > previous && *start <= last {
+                *start = last + 1;
             }
         }
-        self.position = self.position.max(batch.revision);
+        // A stopped watcher has every event before its failed row, and resumes there. A
+        // Cancel may have ended it.
+        for (id, revision) in carry.stopped {
+            if let Some(watcher) = self.watchers.get_mut(&id) {
+                watcher.start = Some(revision);
+                self.pinned.insert(id);
+            }
+        }
+        self.position = self.position.max(last);
         self.unpin();
         Ok(())
+    }
+
+    /// Add `response` of watcher `id` to the budget, and return the bytes that it sent. A full
+    /// budget goes out first, and the
+    /// stream reads the next responses on a new view with fresh credentials: a slow client can
+    /// hold a send past a token expiry. A changed auth store rechecks every watcher.
+    async fn add_prepared(
+        &mut self,
+        prepared: &mut Prepare,
+        view: &mut Option<(FeedState, crate::state::view::StateView)>,
+        credentials: &mut crate::auth::Credentials,
+        id: i64,
+        response: Prepared,
+    ) -> Result<usize, Status> {
+        let Err(response) = prepared.push(id, response) else {
+            return Ok(0);
+        };
+        // Release the view before the sends.
+        drop(view.take());
+        let sent = prepared.bytes;
+        self.send_all(std::mem::take(prepared)).await?;
+        let state = self.current(true)?;
+        *credentials = self.credentials();
+        if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
+            self.check_all(&state)?;
+        } else {
+            // The permissions did not change, but time alone can expire a token.
+            state
+                .view
+                .auth
+                .authenticated(credentials)
+                .map_err(|e| e.status())?;
+        }
+        let reads = state.view.read_state();
+        *view = Some((state, reads));
+        assert!(
+            prepared.push(id, response).is_ok(),
+            "the first response fits"
+        );
+        Ok(sent)
+    }
+
+    async fn send_all(&mut self, prepared: Prepare) -> Result<(), Status> {
+        for (id, response) in prepared.finish() {
+            let watcher = self.watchers.get_mut(&id).expect("prepared watcher");
+            send_prepared(&self.tx, &self.meters, watcher, response).await?;
+        }
+        Ok(())
+    }
+
+    /// Start a group with `received` and the complete batches that already wait behind it, and
+    /// run its first turn. A batch that cannot join waits in `Stream::next`.
+    async fn receive_queued(
+        &mut self,
+        received: Result<Arc<Batch>, broadcast::error::RecvError>,
+        events: &mut broadcast::Receiver<Arc<Batch>>,
+    ) -> Result<(), Status> {
+        let first = match received {
+            Ok(batch) => batch,
+            received => return self.receive(received).await,
+        };
+        let mut group = VecDeque::from([first]);
+        Self::group_queued(&mut group, &mut self.next, events);
+        self.begin(group.into())?;
+        if self.carry.is_some() {
+            self.turn().await?;
+        }
+        Ok(())
+    }
+
+    /// Run the next piece of feed work: a turn of the carried group, or the batch that waits.
+    async fn carry_on(
+        &mut self,
+        events: &mut broadcast::Receiver<Arc<Batch>>,
+    ) -> Result<(), Status> {
+        if self.carry.is_some() {
+            return self.turn().await;
+        }
+        match self.next.take() {
+            Some(received) => self.receive_queued(received, events).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Add the complete batches that already wait in `events` and follow `group`, up to
+    /// `MAX_GROUP`. A batch or an error that cannot join goes to `next`.
+    fn group_queued(
+        group: &mut VecDeque<Arc<Batch>>,
+        next: &mut Option<Result<Arc<Batch>, broadcast::error::RecvError>>,
+        events: &mut broadcast::Receiver<Arc<Batch>>,
+    ) {
+        while group.len() < MAX_GROUP {
+            let last = group.back().expect("a batch");
+            if last.journals().is_none() {
+                return;
+            }
+            *next = match events.try_recv() {
+                Ok(batch) if batch.previous == last.revision && batch.journals().is_some() => {
+                    group.push_back(batch);
+                    continue;
+                }
+                Ok(batch) => Some(Ok(batch)),
+                Err(broadcast::error::TryRecvError::Empty) => None,
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    Some(Err(broadcast::error::RecvError::Lagged(n)))
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    Some(Err(broadcast::error::RecvError::Closed))
+                }
+            };
+            return;
+        }
     }
 
     async fn receive(
@@ -413,7 +688,7 @@ impl Stream {
         received: Result<Arc<Batch>, broadcast::error::RecvError>,
     ) -> Result<(), Status> {
         match received {
-            Ok(batch) => self.batch(&batch).await,
+            Ok(batch) => self.deliver(vec![batch]).await,
             // The next batch starts after a gap. Watchers before it read storage.
             Err(broadcast::error::RecvError::Lagged(_)) => Ok(()),
             Err(broadcast::error::RecvError::Closed) => Err(unavailable()),
@@ -422,7 +697,16 @@ impl Stream {
 
     /// Consume the batches that the node has already published.
     async fn drain(&mut self, events: &mut broadcast::Receiver<Arc<Batch>>) -> Result<(), Status> {
-        loop {
+        // Through the revision published before the request: later writes go through the loop,
+        // so they cannot keep the request waiting. A lag report advances nothing, so the drain
+        // goes on to the batches after the gap.
+        let boundary = self.state.borrow().view.revision;
+        self.finish_carry().await?;
+        if let Some(received) = self.next.take() {
+            self.receive_queued(received, events).await?;
+            self.finish_carry().await?;
+        }
+        while self.position < boundary {
             let received = match events.try_recv() {
                 Ok(batch) => Ok(batch),
                 Err(broadcast::error::TryRecvError::Empty) => return Ok(()),
@@ -433,14 +717,25 @@ impl Stream {
                     Err(broadcast::error::RecvError::Closed)
                 }
             };
-            self.receive(received).await?;
+            self.receive_queued(received, events).await?;
+            self.finish_carry().await?;
+            if let Some(received) = self.next.take() {
+                self.receive_queued(received, events).await?;
+                self.finish_carry().await?;
+            }
         }
+        Ok(())
     }
 
     /// Read one journal page from the newest pinned view.
     /// `None` serves unsynced watchers. `Some(goal)` serves every watcher at or below `goal`.
     /// Returns true while those watchers still need more pages.
     async fn catch_up(&mut self, through: Option<i64>) -> Result<bool, Status> {
+        // A carried group plans each chunk once. Catch-up must not move a watcher into a chunk
+        // that a turn already passed, so it waits for the group's end.
+        if through.is_none() && self.carry.is_some() {
+            return Ok(true);
+        }
         let more = self.catch_up_page(through).await;
         self.unpin();
         more
@@ -536,10 +831,10 @@ impl Stream {
             return Ok(true);
         }
         let reads = state.view.read_state();
-        // Read every response of the page on the view first.
+        // Read every response of the page on the view first. Each watcher gets one response
+        // with its events of the page.
         let mut ids = vec![];
-        let mut prepared = vec![];
-        let mut bytes = 0;
+        let mut prepared = Prepare::default();
         let mut stopped = None;
         let mut storage = false;
         'rows: for (revision, journal) in &rows {
@@ -558,13 +853,10 @@ impl Stream {
                             // A full batch stops before this response, and the watcher resumes
                             // at this revision on a new view. The first response always fits,
                             // so the watchers make progress.
-                            let size = response.response.encoded_len();
-                            if !prepared.is_empty() && bytes + size > PREPARED_BYTES {
+                            if prepared.add(*id, response).is_err() {
                                 stopped = Some((*revision, sent));
                                 break 'rows;
                             }
-                            bytes += size;
-                            prepared.push((*id, response));
                             sent.push(*id);
                         }
                         Ok(None) => sent.push(*id),
@@ -594,8 +886,7 @@ impl Stream {
         } else {
             self.storage_stops = 0;
         }
-        record_batch(bytes, prepared.len());
-        for (id, response) in prepared {
+        for (id, response) in prepared.finish() {
             let watcher = self.watchers.get_mut(&id).expect("prepared watcher");
             send_prepared(&self.tx, &self.meters, watcher, response).await?;
         }
@@ -799,6 +1090,12 @@ impl Stream {
         let header = state.header(self.position);
         // Release the state before any send. A slow client cannot hold the view.
         drop(state);
+        // A carried group may have sent a watcher events above `position`. A progress reply at
+        // `position` would then move the client's resume revision back, so none goes out until
+        // the group ends.
+        if self.carry.is_some() {
+            return Ok(());
+        }
         let next = self.position + 1;
         let due: Vec<_> = self
             .watchers
@@ -922,7 +1219,13 @@ impl Stream {
             },
         };
         if canceled {
-            let header = self.current(false)?.header(self.position);
+            // A carried group may have sent this watcher events above `position`; the header
+            // covers them.
+            let revision = self
+                .carry
+                .as_ref()
+                .map_or(self.position, |carry| self.position.max(carry.last));
+            let header = self.current(false)?.header(revision);
             send(
                 &self.tx,
                 WatchResponse {
@@ -1028,10 +1331,130 @@ fn record_batch(_bytes: usize, _responses: usize) {
     }
 }
 
+/// A group of feed batches whose delivery goes on across turns of the stream loop.
+struct Carry {
+    group: Vec<Arc<Batch>>,
+    previous: i64,
+    last: i64,
+    cursor: Cursor,
+    /// Watchers that a storage error stopped, and the revision where each resumes. A stopped
+    /// watcher takes no later row of the group; the other watchers go on.
+    stopped: HashMap<i64, i64>,
+    /// `(row, key)` of the stored previous values that a failed `prev_kv` read may have
+    /// needed. A later watcher that needs one stops there without the same read again.
+    failed: HashSet<(usize, Vec<u8>)>,
+    storage: bool,
+}
+
+/// Where the next turn of a carried group starts.
+struct Cursor {
+    /// The first row of the current chunk.
+    first: usize,
+    /// The end row of the current chunk, once a turn planned it.
+    end: Option<usize>,
+    /// The first `(watcher, row)` plan entry that no turn delivered yet.
+    at: (i64, usize),
+}
+
+/// Return true when watch `request` takes `event`, by key range and event type, as
+/// `watch::select` decides.
+fn takes(request: &WatchCreateRequest, event: &crate::proto::mvccpb::Event) -> bool {
+    event
+        .kv
+        .as_ref()
+        .is_some_and(|kv| crate::mvcc::contains(&kv.key, &request.key, &request.range_end))
+        && !request.filters.contains(&event.r#type)
+}
+
 /// One response that a page or a batch read on its view. The send runs after the view is gone.
 struct Prepared {
     response: WatchResponse,
     events: usize,
+}
+
+impl Prepared {
+    /// Add the events of a later revision. The header names the newest revision.
+    fn append(&mut self, later: Prepared) {
+        self.events += later.events;
+        self.response.events.extend(later.response.events);
+        self.response.header = later.response.header;
+    }
+}
+
+/// Feed batches that one delivery takes from the queue of a stream. A stream that falls behind
+/// then sends one response per watcher for the group, not one per revision.
+const MAX_GROUP: usize = 64;
+
+/// Response bytes that one turn of a group delivery sends before the stream loop serves its
+/// other work: four times the byte budget.
+const MAX_DELIVER_BYTES: usize = 4 * PREPARED_BYTES;
+
+/// The estimated bytes up to which one response takes the events of later revisions. The
+/// output channel holds 32 responses, so it keeps about 4 MiB, as with one response per revision
+/// of up to 128 KiB. A single revision may exceed it, as before.
+const MERGE_BYTES: usize = 128 << 10;
+
+/// Plan entries, one per watcher and row whose events can match, that one chunk of a group
+/// holds. A chunk ends after the row that reaches it. Tests use a small value, so groups go in
+/// several chunks.
+#[cfg(not(test))]
+const MAX_PLAN: usize = 1 << 16;
+#[cfg(test)]
+const MAX_PLAN: usize = 16;
+
+/// The responses of one page or batch, one per watcher, in the order of their first event.
+#[derive(Default)]
+struct Prepare {
+    responses: Vec<(i64, Prepared)>,
+    /// The index in `responses` of each watcher's latest response, and its estimated bytes.
+    slots: HashMap<i64, (usize, usize)>,
+    /// The estimated bytes of `responses`.
+    bytes: usize,
+}
+
+impl Prepare {
+    /// Add the response of watcher `id`, or of a later revision of it. Return the response when
+    /// it does not fit in the byte budget. The first response always fits.
+    fn add(&mut self, id: i64, prepared: Prepared) -> Result<(), Prepared> {
+        let size = prepared.response.encoded_len();
+        if !self.responses.is_empty() && self.bytes + size > PREPARED_BYTES {
+            return Err(prepared);
+        }
+        self.bytes += size;
+        match self.slots.get_mut(&id) {
+            Some((at, merged)) if *merged + size <= MERGE_BYTES => {
+                *merged += size;
+                self.responses[*at].1.append(prepared);
+            }
+            _ => {
+                self.slots.insert(id, (self.responses.len(), size));
+                self.responses.push((id, prepared));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.responses.is_empty()
+    }
+
+    /// Add the response of a watcher that has no response yet. Return it when it does not fit
+    /// in the byte budget. The first response always fits.
+    fn push(&mut self, id: i64, prepared: Prepared) -> Result<(), Prepared> {
+        let size = prepared.response.encoded_len();
+        if !self.responses.is_empty() && self.bytes + size > PREPARED_BYTES {
+            return Err(prepared);
+        }
+        self.bytes += size;
+        self.responses.push((id, prepared));
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<(i64, Prepared)> {
+        record_batch(self.bytes, self.responses.len());
+        self.responses
+    }
 }
 
 /// Read the events of one revision for one watcher. `None` means that no event matches.
@@ -1170,9 +1593,16 @@ impl Service {
             // A waiting progress request holds the feed, so no later event goes before its
             // answer. Requests then observe no new batch either.
             let progress = stream.progress.is_some();
+            let feeding = stream.carry.is_some() || stream.next.is_some();
             tokio::select! {
                 _ = tx.closed() => return Ok(()),
-                received = events.recv(), if !progress => stream.receive(received).await?,
+                received = events.recv(), if !progress && !feeding => {
+                    stream.receive_queued(received, &mut events).await?;
+                }
+                // A carried group goes on, one turn at a time, between the other work.
+                _ = std::future::ready(()), if !progress && feeding => {
+                    stream.carry_on(&mut events).await?;
+                }
                 changed = changes.changed() => {
                     changed.map_err(|_| unavailable())?;
                     stream.state_changed()?;
@@ -1181,7 +1611,7 @@ impl Service {
                 _ = tokio::time::sleep_until(stream.retry_at), if progress => {
                     stream.progress_page().await?;
                 }
-                _ = tokio::time::sleep_until(stream.retry_at), if unsynced && !progress => {
+                _ = tokio::time::sleep_until(stream.retry_at), if unsynced && !progress && stream.carry.is_none() => {
                     stream.catch_up(None).await?;
                 }
                 applied = async { pending.as_mut().expect("waiting").as_mut().await }, if waiting => {
@@ -1218,9 +1648,8 @@ impl Service {
                             }
                         }
                         Some(RequestUnion::CancelRequest(request)) => {
-                            if !progress {
-                                stream.drain(&mut events).await?;
-                            }
+                            // A Cancel needs no drain: it ends the watcher, and a carried group
+                            // skips a watcher that is gone.
                             stream.cancel(request.watch_id).await?;
                             // A Cancel of the last create of a batch ends its barrier, so the
                             // requests behind it do not wait for an unused barrier.
@@ -1313,13 +1742,19 @@ async fn send_events(
         return send(tx, response).await;
     }
     let events = std::mem::take(&mut response.events);
+    // The size of the fragment that `response` holds, kept as events enter it.
+    let base = response.encoded_len();
+    let mut size = base;
     for event in events {
-        if !response.events.is_empty() && response.encoded_len() + event.encoded_len() > 1024 * 1024
-        {
+        // `events` is field 11 of WatchResponse: a one-byte tag and a length prefix.
+        let added = prost::encoding::message::encoded_len(11, &event);
+        if !response.events.is_empty() && size + added > 1024 * 1024 {
             response.fragment = true;
             send(tx, response.clone()).await?;
             response.events.clear();
+            size = base;
         }
+        size += added;
         response.events.push(event);
     }
     response.fragment = false;
@@ -1451,25 +1886,72 @@ mod tests {
             assert!(created.created && !created.canceled);
         }
 
+        /// Return the sent responses. A response with events of more than one revision stays
+        /// within `MERGE_BYTES`.
         fn responses(&mut self) -> Vec<WatchResponse> {
             let mut responses = vec![];
             while let Ok(response) = self.output.try_recv() {
-                responses.push(response.unwrap());
+                let response = response.unwrap();
+                let revisions: BTreeSet<i64> = response
+                    .events
+                    .iter()
+                    .map(|e| e.kv.as_ref().unwrap().mod_revision)
+                    .collect();
+                assert!(
+                    revisions.len() <= 1 || response.encoded_len() <= MERGE_BYTES,
+                    "{} bytes for {} revisions in one response",
+                    response.encoded_len(),
+                    revisions.len()
+                );
+                responses.push(response);
             }
             responses
         }
 
-        /// Return `(watch_id, revision, event type)` for every delivered event.
+        /// Deliver `first` and the batches behind it in `receiver`, with every carried turn.
+        async fn feed_all(
+            &mut self,
+            first: Result<Arc<Batch>, broadcast::error::RecvError>,
+            receiver: &mut broadcast::Receiver<Arc<Batch>>,
+        ) {
+            self.stream.receive_queued(first, receiver).await.unwrap();
+            while self.stream.carry.is_some() || self.stream.next.is_some() {
+                self.stream.carry_on(receiver).await.unwrap();
+            }
+        }
+
+        /// Return `(watch_id, revision, event type)` for every delivered event. A response can
+        /// hold events of several revisions. Its header names the newest one. No watcher gets a
+        /// revision before an earlier one.
         fn events(&mut self) -> Vec<(i64, i64, i32)> {
-            self.responses()
+            let events = self
+                .responses()
                 .into_iter()
                 .flat_map(|r| {
-                    let revision = r.header.unwrap().revision;
+                    let header = r.header.unwrap().revision;
+                    let revisions: Vec<i64> = r
+                        .events
+                        .iter()
+                        .map(|e| e.kv.as_ref().unwrap().mod_revision)
+                        .collect();
+                    assert!(revisions.is_sorted(), "{revisions:?}");
+                    if !r.fragment {
+                        assert_eq!(revisions.last().copied().unwrap_or(header), header);
+                    }
                     r.events
                         .into_iter()
-                        .map(move |e| (r.watch_id, revision, e.r#type))
+                        .map(move |e| (r.watch_id, e.kv.unwrap().mod_revision, e.r#type))
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            let mut newest: HashMap<i64, i64> = HashMap::new();
+            for &(id, revision, _) in &events {
+                let before = newest.insert(id, revision).unwrap_or(i64::MIN);
+                assert!(
+                    before <= revision,
+                    "watcher {id} got {revision} after {before}"
+                );
+            }
+            events
         }
 
         async fn close(self) {
@@ -1637,8 +2119,383 @@ mod tests {
         f.close().await;
     }
 
+    /// Batches that already wait in the queue of a stream go out as one group: each watcher gets
+    /// one response with its events of all of them. An incomplete batch ends the group, and the
+    /// watchers read its revisions from storage.
+    #[tokio::test]
+    async fn queued_batches_share_one_response_per_watcher() {
+        let mut f = Fixture::new().await;
+        f.watch(request(1, "a", 0)).await;
+        f.watch(WatchCreateRequest {
+            watch_id: 2,
+            key: "a".into(),
+            range_end: "c".into(),
+            ..Default::default()
+        })
+        .await;
+        let (sender, mut receiver) = broadcast::channel(16);
+        for (key, value) in [("a", "1"), ("b", "1"), ("a", "2")] {
+            let batch = f.put(key, value).await;
+            sender.send(batch).unwrap();
+        }
+        let first = receiver.recv().await;
+        f.feed_all(first, &mut receiver).await;
+        let responses = f.responses();
+        let shape: Vec<_> = responses
+            .iter()
+            .map(|r| (r.watch_id, r.events.len(), r.header.unwrap().revision))
+            .collect();
+        assert_eq!(shape, [(1, 2, 4), (2, 3, 4)]);
+        // An incomplete batch after a complete one ends the group.
+        let small = f.put("a", "3").await;
+        let large = "x".repeat(crate::watch::FEED_BATCH_BYTES + 1);
+        let gap = f.put("b", &large).await;
+        assert!(gap.journals().is_none());
+        sender.send(small).unwrap();
+        sender.send(gap).unwrap();
+        let first = receiver.recv().await;
+        f.feed_all(first, &mut receiver).await;
+        assert_eq!(f.events(), [(1, 5, 0), (2, 5, 0)]);
+        assert!(f.stream.unsynced());
+        f.stream.settle().await.unwrap();
+        assert_eq!(f.events(), [(2, 6, 0)]);
+        f.close().await;
+    }
+
+    /// Queued batches whose responses fill more than the byte budget still go out from the
+    /// feed: each watcher gets one response with all of its events, and the stream sends a
+    /// full budget before it reads the next watchers on a new view.
+    #[tokio::test]
+    async fn a_full_budget_sends_and_goes_on_from_the_feed() {
+        let mut f = Fixture::new().await;
+        for id in 1..=4 {
+            f.watch(request(id, "k", 0)).await;
+        }
+        let (sender, mut receiver) = broadcast::channel(16);
+        // Each batch gives four responses of 40 KiB, and the three exceed the test budget.
+        let large = "x".repeat(40 << 10);
+        let mut revisions = vec![];
+        for _ in 0..3 {
+            let batch = f.put("k", &large).await;
+            revisions.push(batch.revision);
+            sender.send(batch).unwrap();
+        }
+        let first = receiver.recv().await;
+        f.feed_all(first, &mut receiver).await;
+        assert!(!f.stream.unsynced() && f.stream.pinned.is_empty());
+        let responses = f.responses();
+        assert_eq!(responses.len(), 4, "one response per watcher");
+        for response in responses {
+            let got: Vec<i64> = response
+                .events
+                .into_iter()
+                .map(|event| event.kv.unwrap().mod_revision)
+                .collect();
+            assert_eq!(got, revisions, "watcher {}", response.watch_id);
+        }
+        let largest = LARGEST_BATCH.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(largest <= PREPARED_BYTES, "{largest} bytes in one send");
+        f.close().await;
+    }
+
+    /// A group whose plan exceeds `MAX_PLAN` goes in chunks of rows. Each watcher gets every
+    /// revision once, in order, and no watcher falls back to storage.
+    #[tokio::test]
+    async fn a_large_plan_goes_in_chunks() {
+        let mut f = Fixture::new().await;
+        for id in 1..=8 {
+            f.watch(request(id, "k", 0)).await;
+        }
+        let (sender, mut receiver) = broadcast::channel(16);
+        let mut revisions = vec![];
+        for n in 0..4 {
+            let batch = f.put("k", &n.to_string()).await;
+            revisions.push(batch.revision);
+            sender.send(batch).unwrap();
+        }
+        let first = receiver.recv().await;
+        f.feed_all(first, &mut receiver).await;
+        assert!(!f.stream.unsynced() && f.stream.pinned.is_empty());
+        let mut seen: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (id, revision, _) in f.events() {
+            seen.entry(id).or_default().push(revision);
+        }
+        for id in 1..=8 {
+            assert_eq!(seen[&id], revisions, "watcher {id}");
+        }
+        f.close().await;
+    }
+
+    /// A turn of a group delivery sends at most `MAX_DELIVER_BYTES`. The rest of the group
+    /// stays in the carry for later turns, and every watcher still gets its event from the
+    /// feed, once; none falls back to storage.
+    #[tokio::test]
+    async fn a_turn_stops_at_its_byte_limit_and_the_carry_finishes() {
+        let mut f = Fixture::new().await;
+        for id in 1..=16 {
+            f.watch(request(id, "k", 0)).await;
+        }
+        let (sender, mut receiver) = broadcast::channel(16);
+        // 16 responses of 100 KiB exceed the 1 MiB that one turn sends in tests.
+        let large = "x".repeat(100 << 10);
+        let batch = f.put("k", &large).await;
+        let revision = batch.revision;
+        sender.send(batch).unwrap();
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        let turn = f.events();
+        assert!(turn.len() < 16, "one turn sent every response");
+        assert!(f.stream.carry.is_some() && !f.stream.unsynced());
+        // A Cancel of a watcher that got the first turn has a header at or above its event.
+        let (served, _, _) = turn[0];
+        f.stream.cancel(served).await.unwrap();
+        let canceled = f.responses();
+        assert!(canceled[0].canceled);
+        assert!(canceled[0].header.unwrap().revision >= revision);
+        while f.stream.carry.is_some() {
+            f.stream.carry_on(&mut receiver).await.unwrap();
+            assert!(!f.stream.unsynced());
+        }
+        let mut ids: Vec<i64> = turn
+            .into_iter()
+            .chain(f.events())
+            .map(|(id, r, _)| {
+                assert_eq!(r, revision);
+                id
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, (1..=16).collect::<Vec<_>>());
+        f.close().await;
+    }
+
+    /// One watcher with events of many large revisions stops at the turn limit at a revision
+    /// boundary, and gets the rest in later turns, each once and in order.
+    #[tokio::test]
+    async fn one_watcher_spans_turns_in_order() {
+        let mut f = Fixture::new().await;
+        f.watch(request(1, "k", 0)).await;
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        let mut revisions = vec![];
+        for _ in 0..14 {
+            let batch = f.put("k", &large).await;
+            revisions.push(batch.revision);
+            sender.send(batch).unwrap();
+        }
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        let responses = f.responses();
+        let bytes: usize = responses.iter().map(|r| r.encoded_len()).sum();
+        assert!(
+            bytes <= MAX_DELIVER_BYTES + (101 << 10),
+            "{bytes} bytes in one turn"
+        );
+        assert!(f.stream.carry.is_some());
+        let mut got: Vec<i64> = responses
+            .iter()
+            .flat_map(|r| r.events.iter().map(|e| e.kv.as_ref().unwrap().mod_revision))
+            .collect();
+        while f.stream.carry.is_some() {
+            f.stream.carry_on(&mut receiver).await.unwrap();
+        }
+        got.extend(f.events().into_iter().map(|(_, r, _)| r));
+        assert_eq!(got, revisions);
+        assert!(!f.stream.unsynced());
+        f.close().await;
+    }
+
+    /// A compaction never cancels a watcher whose next event is still in the feed: a large
+    /// fan-out on a later revision fills the turn, the group carries over, and the watcher of an
+    /// earlier revision below the compaction still gets its event.
+    #[tokio::test]
+    async fn a_compaction_does_not_cancel_a_watcher_whose_event_is_in_the_feed() {
+        let mut f = Fixture::new().await;
+        for id in 1..=16 {
+            f.watch(request(id, "k", 0)).await;
+        }
+        f.watch(request(99, "a", 0)).await;
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        let mut revisions = vec![];
+        for (key, value) in [("a", "1"), ("x", "1"), ("k", large.as_str())] {
+            let batch = f.put(key, value).await;
+            revisions.push(batch.revision);
+            sender.send(batch).unwrap();
+        }
+        // Compact through the revision after the event of watcher 99.
+        let index = f.state.applied + 1;
+        f.state
+            .apply_compaction(
+                index,
+                &CompactionRequest {
+                    revision: revisions[1],
+                    physical: false,
+                },
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        f.feed.send_replace(feed_state(&f.state));
+        let first = receiver.recv().await;
+        f.feed_all(first, &mut receiver).await;
+        let responses = f.responses();
+        assert!(
+            responses.iter().all(|r| !r.canceled),
+            "a watch was canceled"
+        );
+        let got: Vec<i64> = responses
+            .iter()
+            .filter(|r| r.watch_id == 99)
+            .flat_map(|r| r.events.iter().map(|e| e.kv.as_ref().unwrap().mod_revision))
+            .collect();
+        assert_eq!(got, [revisions[0]]);
+        assert!(f.stream.watchers.contains_key(&99));
+        f.close().await;
+    }
+
+    /// The carry holds at most `MAX_GROUP` feed batches, and one more batch waits beside it,
+    /// however far the stream falls behind: the rest stay in the feed's own buffer.
+    #[tokio::test]
+    async fn the_carry_holds_a_bounded_group() {
+        let mut f = Fixture::new().await;
+        for id in 1..=16 {
+            f.watch(request(id, "k", 0)).await;
+        }
+        let (sender, mut receiver) = broadcast::channel(256);
+        let large = "x".repeat(20 << 10);
+        for _ in 0..100 {
+            sender.send(f.put("k", &large).await).unwrap();
+        }
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        let carry = f.stream.carry.as_ref().expect("a carried group");
+        assert!(carry.group.len() <= MAX_GROUP);
+        assert!(f.stream.next.is_none() || carry.group.len() == MAX_GROUP);
+        assert!(receiver.len() >= 100 - MAX_GROUP - 1);
+        f.close().await;
+    }
+
+    /// Catch-up waits while a group is carried. A historical watcher with a low ID that
+    /// catches up between turns would otherwise join a chunk that a turn already passed, and
+    /// lose that revision.
+    #[tokio::test]
+    async fn catch_up_waits_for_a_carried_group() {
+        let mut f = Fixture::new().await;
+        for n in 0..3 {
+            let batch = f.put("h", &n.to_string()).await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        // Watcher 1 reads history; watchers 2 to 17 follow `k` and fill a turn.
+        f.stream.create(request(1, "h", 2)).await.unwrap();
+        for id in 2..=17 {
+            f.stream.create(request(id, "k", 0)).await.unwrap();
+        }
+        f.responses();
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        let batch = f.put("k", &large).await;
+        let both = f.put("h", "3").await;
+        sender.send(batch).unwrap();
+        sender.send(both.clone()).unwrap();
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        assert!(f.stream.carry.is_some());
+        // The stream loop runs no catch-up now; a direct call waits too.
+        assert!(f.stream.catch_up(None).await.unwrap());
+        while f.stream.carry.is_some() {
+            f.stream.carry_on(&mut receiver).await.unwrap();
+        }
+        f.stream.settle().await.unwrap();
+        let got: Vec<i64> = f
+            .events()
+            .into_iter()
+            .filter(|&(id, _, _)| id == 1)
+            .map(|(_, revision, _)| revision)
+            .collect();
+        assert_eq!(
+            got.iter().filter(|&&r| r == both.revision).count(),
+            1,
+            "{got:?}"
+        );
+        f.close().await;
+    }
+
+    /// No automatic progress reply goes out while a group is carried: it would report the
+    /// stream position, below events that the group already sent.
+    #[tokio::test]
+    async fn no_automatic_progress_while_a_group_is_carried() {
+        let mut f = Fixture::new().await;
+        f.stream.progress_interval = Duration::ZERO;
+        for id in 1..=16 {
+            f.watch(WatchCreateRequest {
+                progress_notify: true,
+                ..request(id, "k", 0)
+            })
+            .await;
+        }
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        sender.send(f.put("k", &large).await).unwrap();
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        assert!(f.stream.carry.is_some());
+        f.responses();
+        f.stream.check().await.unwrap();
+        assert!(
+            f.responses().is_empty(),
+            "a progress reply during a carried group"
+        );
+        while f.stream.carry.is_some() {
+            f.stream.carry_on(&mut receiver).await.unwrap();
+        }
+        f.responses();
+        f.stream.check().await.unwrap();
+        assert_eq!(f.responses().len(), 16);
+        f.close().await;
+    }
+
+    /// One watcher's events of a group go out in several responses when together they exceed
+    /// the byte budget. Each response holds whole revisions, in order.
+    #[tokio::test]
+    async fn a_watcher_response_stays_in_the_byte_budget() {
+        let mut f = Fixture::new().await;
+        f.watch(request(1, "k", 0)).await;
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        let mut revisions = vec![];
+        for _ in 0..5 {
+            let batch = f.put("k", &large).await;
+            revisions.push(batch.revision);
+            sender.send(batch).unwrap();
+        }
+        let first = receiver.recv().await;
+        f.feed_all(first, &mut receiver).await;
+        assert!(!f.stream.unsynced());
+        let responses = f.responses();
+        assert!(responses.len() > 1, "one response held every revision");
+        let mut got = vec![];
+        for response in &responses {
+            assert!(
+                response.events.len() == 1 || response.encoded_len() <= MERGE_BYTES,
+                "{} bytes in one response",
+                response.encoded_len()
+            );
+            got.extend(
+                response
+                    .events
+                    .iter()
+                    .map(|e| e.kv.as_ref().unwrap().mod_revision),
+            );
+        }
+        assert_eq!(got, revisions);
+        f.close().await;
+    }
+
     /// Eight following and eight historical watchers receive large values. Each revision has
-    /// more response bytes than the budget, so the feed and catch-up stop inside a revision.
+    /// more response bytes than the budget. The feed sends a full budget and goes on with the
+    /// next watchers on a new view; catch-up stops inside a revision.
     #[tokio::test]
     async fn prepared_batches_stay_in_the_byte_budget_and_deliver_each_revision_once() {
         let mut f = Fixture::new().await;
@@ -1652,10 +2509,8 @@ mod tests {
             assert!(batch.journals().is_some());
             revisions.push(batch.revision);
             f.stream.batch(&batch).await.unwrap();
-            // The feed stops inside the revision. The other watchers read storage.
-            assert!(f.stream.unsynced());
-            f.stream.settle().await.unwrap();
-            assert!(!f.stream.unsynced());
+            // The feed delivers the revision to every watcher, in more than one send.
+            assert!(!f.stream.unsynced() && f.stream.pinned.is_empty());
         }
         let mut events = f.events();
         // A historical watcher catches up when the stream creates it.
@@ -1755,8 +2610,14 @@ mod tests {
         f.stream.settle().await.unwrap();
         let responses = f.responses();
         assert!(responses[0].created);
-        let events: Vec<_> = responses[1..].iter().flat_map(|r| &r.events).collect();
+        // One catch-up page gives the watcher one response; its header names the newest event.
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        let events: Vec<_> = responses[1].events.iter().collect();
         assert_eq!(events.len(), 2);
+        assert_eq!(
+            responses[1].header.unwrap().revision,
+            events[1].kv.as_ref().unwrap().mod_revision
+        );
         assert!(events[0].prev_kv.is_none());
         assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"1");
         assert!(events.iter().all(|e| e.r#type == 0));

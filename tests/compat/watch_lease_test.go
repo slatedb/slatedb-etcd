@@ -511,11 +511,15 @@ func TestWatchCatchupProgressAndFragmentation(t *testing.T) {
 	require.True(t, created.Created)
 	require.NoError(t, stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_ProgressRequest{
 		ProgressRequest: &pb.WatchProgressRequest{}}}))
-	for n := int64(2); n <= revision; n++ {
+	// A response can hold the events of several revisions.
+	for n := int64(2); n <= revision; {
 		r, err := stream.Recv()
 		require.NoError(t, err)
-		require.Len(t, r.Events, 1, "progress overtook history")
-		require.Equal(t, n, r.Events[0].Kv.ModRevision)
+		require.NotEmpty(t, r.Events, "progress overtook history")
+		for _, event := range r.Events {
+			require.Equal(t, n, event.Kv.ModRevision)
+			n++
+		}
 	}
 	progress, err := stream.Recv()
 	require.NoError(t, err)
