@@ -147,6 +147,11 @@ The budget is per member, on the volume of the data directory. Leave space for t
 beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
 it does not delete the files that are already in `sst-cache`.
 
+The cache writes each part without a sync, and the kernel would write it back in large bursts.
+A Raft log sync on the same disk then waits behind such a burst. So after each store call that
+can write parts, one background thread writes that object's parts back one file at a time with
+`sync_file_range`. Nothing waits for it, and the cache content does not change.
+
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.
 Small writes therefore keep more log between truncations, and each synced flush covers about one
