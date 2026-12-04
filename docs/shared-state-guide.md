@@ -270,7 +270,7 @@ members.
 | The old leader is partitioned | Its writer is fenced. It cannot change the manifest |
 | S3 is slow or down | New writes wait up to 5 s at the overlay limit. Apply pauses at 2x |
 | One member cannot write to S3 | Its writer retries. The lead moves once to a healthy voter |
-| No member can write to S3 | Each writer retries after at most 30 s. Reads continue |
+| No member can write to S3 | Each writer retries after at most 5 s. Reads continue |
 | The writer cannot use the data | The writer halts and retries after at most 5 minutes |
 | A writer step hangs for 30 s | The lead moves, or the writer drops the step and opens again |
 | A checkpoint open fails | The member tries again with a backoff from 100 ms to 2 s |

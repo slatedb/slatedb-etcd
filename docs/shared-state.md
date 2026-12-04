@@ -917,7 +917,13 @@ The leader classifies each writer error. The outer SlateDB error kind decides.
 
 - **Fence or lost manifest race:** the writer opens again at once.
 - **Storage fault:** SlateDB `Unavailable`, or an object store error from a call outside SlateDB.
-  The writer opens again after 1 s. The wait doubles up to 30 s.
+  The writer opens again after 1 s. The wait doubles up to 5 s. Before the fault, the writer
+  retried the failed store call 30 times, with waits from 100 ms up to 1 s plus jitter. A short
+  outage thus causes no fault. The memtables and uploads of the writer stay, and it flushes them
+  when the store recovers. The step watchdog below is a separate limit: due work with no
+  progress for 30 s is a fault, also while the call retries. The publisher retries the reads of
+  a checkpoint that it created under the same watchdog. Other readers retry each store call
+  three times, so a base read fails soon.
 - **Data fault:** any other SlateDB kind, also a `Data` error with a missing object below it. A
   stored object of the shared state that does not decode is a data fault too: an applied row, a
   bootstrap claim, or a bootstrap marker. Each later leader can meet it. The writer halts, and
