@@ -17,20 +17,20 @@ jobs:
       matrix:
         suite: [unit, integration, proxy-integration, go-bench, fuzz]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: etcd-io/etcd
           ref: a0614505aff9b8ff469e9c59c2d979a5936d13f4
           path: reference/etcd
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
           cache-dependency-path: reference/etcd/tests/go.sum
       - run: make -C reference/etcd build
       - run: python3 scripts/check-upstream-go.py "${{ matrix.suite }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: reference-${{ matrix.suite }}
@@ -44,7 +44,7 @@ jobs:
       matrix:
         suite: [alerts, images, assets]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: etcd-io/etcd
           ref: a0614505aff9b8ff469e9c59c2d979a5936d13f4
@@ -95,14 +95,14 @@ jobs:
         suite: [common, e2e, proxy-e2e, robustness]
         shard: [0, 1]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: etcd-io/etcd
           ref: a0614505aff9b8ff469e9c59c2d979a5936d13f4
           path: reference/etcd
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
           cache-dependency-path: reference/etcd/tests/go.sum
@@ -149,7 +149,7 @@ jobs:
         run: |
           python3 scripts/check-upstream-go.py "${{ matrix.suite }}" --target "${{ matrix.target }}" \
             --shards 2 --shard-index "${{ matrix.shard }}" --timeout 20m --require-complete
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: process-${{ matrix.target }}-${{ matrix.suite }}-${{ matrix.shard }}
@@ -163,14 +163,14 @@ jobs:
       matrix:
         members: [1, 3]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: etcd-io/etcd
           ref: a0614505aff9b8ff469e9c59c2d979a5936d13f4
           path: reference/etcd
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
           cache-dependency-path: reference/etcd/tests/go.sum
@@ -181,7 +181,7 @@ jobs:
       - uses: ./.github/actions/rustfs
         if: matrix.members == 3
       - run: python3 scripts/benchmark-upstream.py --profile stress --members ${{ matrix.members }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: load-${{ matrix.members }}
