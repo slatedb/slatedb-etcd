@@ -772,32 +772,38 @@ impl Node {
         self.campaign_alone()?;
         loop {
             let mut step_responses = vec![];
-            let iteration = Instant::now();
-            let mut branch = "none";
+            let iteration;
+            let branch;
             tokio::select! {
                 _ = tokio::time::sleep_until(
                     self.compact_ready_at.unwrap_or_else(Instant::now).into()
-                ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
-                _ = raft_ticks.tick() => { branch = "raft_tick"; self.tick_raft()? }
-                _ = ticks.tick() => { branch = "tick"; self.tick()? }
-                persisted = self.log_worker.next() => { branch = "log"; self.complete_log(persisted?)?; }
-                _ = self.compact_plan.changed() => {}
+                ), if self.compact_ready_at.is_some() => {
+                    branch = "compact_ready"; iteration = Instant::now();
+                    self.compact_ready_at = None;
+                }
+                _ = raft_ticks.tick() => { branch = "raft_tick"; iteration = Instant::now(); self.tick_raft()? }
+                _ = ticks.tick() => { branch = "tick"; iteration = Instant::now(); self.tick()? }
+                persisted = self.log_worker.next() => { branch = "log"; iteration = Instant::now(); self.complete_log(persisted?)?; }
+                _ = self.compact_plan.changed() => { branch = "compact_plan"; iteration = Instant::now(); }
                 target = self.compaction.next(), if self.compaction.active() => {
+                    branch = "compaction"; iteration = Instant::now();
                     self.finish_compaction_flush(target?)?;
                 }
-                completed = self.worker.next() => { branch = "apply"; self.complete_apply(completed?)?; }
+                completed = self.worker.next() => { branch = "apply"; iteration = Instant::now(); self.complete_apply(completed?)?; }
                 event = shared::next(&mut self.writer) => {
+                    branch = "writer"; iteration = Instant::now();
                     if let shared::WriterEvent::Failed(error) = event {
                         return Err(error);
                     }
                 }
                 read = self.read_executor.next(|query| self.reads.live(query)),
                     if self.read_executor.len() > 0 => {
+                    branch = "read"; iteration = Instant::now();
                     self.complete_read(read?)?;
                 }
                 event = events.recv() => {
                     let Some(event) = event else { return Ok(()); };
-                    branch = "events";
+                    branch = "events"; iteration = Instant::now();
                     let peer = matches!(
                         event,
                         Event::PeerFrame(..) | Event::Step(..) | Event::NetworkResult { .. }
@@ -819,7 +825,7 @@ impl Node {
                 }
                 // A closed peer queue disables this branch. Batch frames like client events.
                 Some(event) = peers.recv() => {
-                    branch = "peers";
+                    branch = "peers"; iteration = Instant::now();
                     self.handle(event, &mut step_responses).await?;
                     for _ in 0..63 {
                         let Ok(event) = peers.try_recv() else { break; };
