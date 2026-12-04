@@ -453,6 +453,7 @@ impl Stream {
                     }
                     let watcher = &self.watchers[&id];
                     if watcher.request.prev_kv
+                        && !carry.failed.is_empty()
                         && journal.events.iter().any(|event| {
                             takes(&watcher.request, event)
                                 && event
@@ -474,17 +475,25 @@ impl Stream {
                             // The events that this watcher already read go out below; it
                             // resumes at the failed row through catch-up.
                             carry.storage = true;
-                            // The keys of this watcher whose previous value is stored.
-                            for (position, event) in journal.events.iter().enumerate() {
-                                let stored = journal
-                                    .prev_revisions
-                                    .get(position)
-                                    .is_some_and(|&previous| previous > 0);
-                                if stored && takes(&watcher.request, event) {
-                                    if let Some(kv) = &event.kv {
-                                        carry.failed.insert((row, kv.key.clone()));
-                                    }
-                                }
+                            // When this watcher read one stored previous value in the row, that
+                            // read failed, and later watchers that need it stop without it. With
+                            // several, the failed one is unknown, and each watcher reads its own.
+                            let stored: Vec<&[u8]> = journal
+                                .events
+                                .iter()
+                                .enumerate()
+                                .filter(|&(position, event)| {
+                                    journal
+                                        .prev_revisions
+                                        .get(position)
+                                        .is_some_and(|&previous| previous > 0)
+                                        && takes(&watcher.request, event)
+                                })
+                                .filter_map(|(_, event)| event.kv.as_ref())
+                                .map(|kv| kv.key.as_slice())
+                                .collect();
+                            if let [key] = stored[..] {
+                                carry.failed.insert((row, key.to_vec()));
                             }
                             carry.stopped.insert(id, *revision);
                             break;
@@ -716,6 +725,11 @@ impl Stream {
     /// `None` serves unsynced watchers. `Some(goal)` serves every watcher at or below `goal`.
     /// Returns true while those watchers still need more pages.
     async fn catch_up(&mut self, through: Option<i64>) -> Result<bool, Status> {
+        // A carried group plans each chunk once. Catch-up must not move a watcher into a chunk
+        // that a turn already passed, so it waits for the group's end.
+        if through.is_none() && self.carry.is_some() {
+            return Ok(true);
+        }
         let more = self.catch_up_page(through).await;
         self.unpin();
         more
@@ -1070,6 +1084,12 @@ impl Stream {
         let header = state.header(self.position);
         // Release the state before any send. A slow client cannot hold the view.
         drop(state);
+        // A carried group may have sent a watcher events above `position`. A progress reply at
+        // `position` would then move the client's resume revision back, so none goes out until
+        // the group ends.
+        if self.carry.is_some() {
+            return Ok(());
+        }
         let next = self.position + 1;
         let due: Vec<_> = self
             .watchers
@@ -1579,7 +1599,7 @@ impl Service {
                 _ = tokio::time::sleep_until(stream.retry_at), if progress => {
                     stream.progress_page().await?;
                 }
-                _ = tokio::time::sleep_until(stream.retry_at), if unsynced && !progress => {
+                _ = tokio::time::sleep_until(stream.retry_at), if unsynced && !progress && stream.carry.is_none() => {
                     stream.catch_up(None).await?;
                 }
                 applied = async { pending.as_mut().expect("waiting").as_mut().await }, if waiting => {
@@ -2336,6 +2356,85 @@ mod tests {
         assert!(carry.group.len() <= MAX_GROUP);
         assert!(f.stream.next.is_none() || carry.group.len() == MAX_GROUP);
         assert!(receiver.len() >= 100 - MAX_GROUP - 1);
+        f.close().await;
+    }
+
+    /// Catch-up waits while a group is carried. A historical watcher with a low ID that
+    /// catches up between turns would otherwise join a chunk that a turn already passed, and
+    /// lose that revision.
+    #[tokio::test]
+    async fn catch_up_waits_for_a_carried_group() {
+        let mut f = Fixture::new().await;
+        for n in 0..3 {
+            let batch = f.put("h", &n.to_string()).await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        // Watcher 1 reads history; watchers 2 to 17 follow `k` and fill a turn.
+        f.stream.create(request(1, "h", 2)).await.unwrap();
+        for id in 2..=17 {
+            f.stream.create(request(id, "k", 0)).await.unwrap();
+        }
+        f.responses();
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        let batch = f.put("k", &large).await;
+        let both = f.put("h", "3").await;
+        sender.send(batch).unwrap();
+        sender.send(both.clone()).unwrap();
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        assert!(f.stream.carry.is_some());
+        // The stream loop runs no catch-up now; a direct call waits too.
+        assert!(f.stream.catch_up(None).await.unwrap());
+        while f.stream.carry.is_some() {
+            f.stream.carry_on(&mut receiver).await.unwrap();
+        }
+        f.stream.settle().await.unwrap();
+        let got: Vec<i64> = f
+            .events()
+            .into_iter()
+            .filter(|&(id, _, _)| id == 1)
+            .map(|(_, revision, _)| revision)
+            .collect();
+        assert_eq!(
+            got.iter().filter(|&&r| r == both.revision).count(),
+            1,
+            "{got:?}"
+        );
+        f.close().await;
+    }
+
+    /// No automatic progress reply goes out while a group is carried: it would report the
+    /// stream position, below events that the group already sent.
+    #[tokio::test]
+    async fn no_automatic_progress_while_a_group_is_carried() {
+        let mut f = Fixture::new().await;
+        f.stream.progress_interval = Duration::ZERO;
+        for id in 1..=16 {
+            f.watch(WatchCreateRequest {
+                progress_notify: true,
+                ..request(id, "k", 0)
+            })
+            .await;
+        }
+        let (sender, mut receiver) = broadcast::channel(16);
+        let large = "x".repeat(100 << 10);
+        sender.send(f.put("k", &large).await).unwrap();
+        let first = receiver.recv().await;
+        f.stream.receive_queued(first, &mut receiver).await.unwrap();
+        assert!(f.stream.carry.is_some());
+        f.responses();
+        f.stream.check().await.unwrap();
+        assert!(
+            f.responses().is_empty(),
+            "a progress reply during a carried group"
+        );
+        while f.stream.carry.is_some() {
+            f.stream.carry_on(&mut receiver).await.unwrap();
+        }
+        f.responses();
+        f.stream.check().await.unwrap();
+        assert_eq!(f.responses().len(), 16);
         f.close().await;
     }
 
