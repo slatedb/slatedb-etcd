@@ -34,6 +34,8 @@ serde_json = "1"
 slatedb = { version = "0.18.1", default-features = false, features = ["wal_disable", "aws", "moka"] }
 slatedb-common = "0.18.1"
 slog = "2.7"
+# Already in the tree through SlateDB; reads the cgroup memory limit.
+sysinfo = { version = "0.35.2", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 tempfile = "3"
 tracing = "0.1"

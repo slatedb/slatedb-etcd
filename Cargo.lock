@@ -3147,6 +3147,7 @@ dependencies = [
  "slatedb",
  "slatedb-common",
  "slog",
+ "sysinfo",
  "tempfile",
  "tikv-jemallocator",
  "time",

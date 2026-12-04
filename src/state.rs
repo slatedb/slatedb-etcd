@@ -161,96 +161,20 @@ fn meta_cache_bytes_for(limit: Option<u64>) -> u64 {
     })
 }
 
-/// The memory this process may use: the smallest memory limit of its cgroup and the cgroups
-/// above it, else the host memory. Linux only; elsewhere `None`.
+/// The memory this process may use: the memory limit of its cgroup, as `sysinfo` reads it at the
+/// cgroup root that the process sees, else the host memory. A container sees its own cgroup there.
+/// A limit on a systemd unit or slice of the host is not seen; set `--state-meta-cache-bytes`.
 fn memory_limit() -> Option<u64> {
-    let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
-    let host = read("/proc/meminfo".as_ref()).and_then(|info| {
-        let line = info.lines().find(|line| line.starts_with("MemTotal:"))?;
-        let kib = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-        Some(kib * 1024)
-    });
-    let cgroup = read("/proc/self/cgroup".as_ref()).and_then(|cgroup| {
-        let mounts = read("/proc/self/mountinfo".as_ref())?;
-        cgroup_memory_limit(&cgroup, &mounts, &read)
-    });
-    match (cgroup, host) {
-        (Some(cgroup), Some(host)) => Some(cgroup.min(host)),
-        (cgroup, host) => cgroup.or(host),
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    // `cgroup_limits` panics without the host memory.
+    if system.total_memory() == 0 {
+        return None;
     }
-}
-
-/// The smallest finite memory limit on the path of this process's memory cgroup, from its own
-/// cgroup up to the root of the mount. `cgroup` is `/proc/self/cgroup` and `mounts` is
-/// `/proc/self/mountinfo`. A hybrid host mounts both versions and can keep the memory controller
-/// on v1, so the smallest finite limit of both hierarchies counts.
-fn cgroup_memory_limit(
-    cgroup: &str,
-    mounts: &str,
-    read: &dyn Fn(&std::path::Path) -> Option<String>,
-) -> Option<u64> {
-    // `ID:CONTROLLERS:PATH`. v2 has ID 0 and no controllers; v1 lists `memory`.
-    let path_of = |v2: bool| {
-        cgroup.lines().find_map(|line| {
-            let mut parts = line.splitn(3, ':');
-            let (id, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
-            let matches = if v2 {
-                id == "0" && controllers.is_empty()
-            } else {
-                controllers.split(',').any(|c| c == "memory")
-            };
-            matches.then_some(path)
-        })
-    };
-    // Mountinfo: `... ROOT MOUNT_POINT ... - FSTYPE SOURCE SUPER_OPTIONS`.
-    let mount_of = |v2: bool| {
-        mounts.lines().find_map(|line| {
-            let (fields, rest) = line.split_once(" - ")?;
-            let fields: Vec<_> = fields.split(' ').collect();
-            let rest: Vec<_> = rest.split(' ').collect();
-            let matches = if v2 {
-                rest.first() == Some(&"cgroup2")
-            } else {
-                rest.first() == Some(&"cgroup")
-                    && rest
-                        .get(2)
-                        .is_some_and(|o| o.split(',').any(|o| o == "memory"))
-            };
-            if !matches {
-                return None;
-            }
-            Some((*fields.get(3)?, *fields.get(4)?))
-        })
-    };
-    let mut smallest: Option<u64> = None;
-    for (v2, file) in [(true, "memory.max"), (false, "memory.limit_in_bytes")] {
-        let (Some(path), Some((root, point))) = (path_of(v2), mount_of(v2)) else {
-            continue;
-        };
-        // The cgroup path is relative to the hierarchy root; the mount shows `root` of it.
-        let relative = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .trim_start_matches('/');
-        let point = std::path::Path::new(point);
-        let mut dir = point.join(relative);
-        let mut limit: Option<u64> = None;
-        loop {
-            // v2 writes `max` for no limit; v1 writes a value near u64::MAX.
-            let value = read(&dir.join(file)).and_then(|v| v.trim().parse::<u64>().ok());
-            if let Some(value) = value.filter(|v| *v < 1 << 60) {
-                limit = Some(limit.map_or(value, |l| l.min(value)));
-            }
-            if dir == point || !dir.pop() || !dir.starts_with(point) {
-                break;
-            }
-        }
-        smallest = match (smallest, limit) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-    }
-    smallest
+    let limit = system
+        .cgroup_limits()
+        .map_or(system.total_memory(), |cgroup| cgroup.total_memory);
+    Some(limit)
 }
 
 impl StateCache {
@@ -748,93 +672,5 @@ mod meta_cache_tests {
         assert_eq!(meta_cache_bytes_for(Some(32 * GIB)), 2 * GIB);
         assert_eq!(meta_cache_bytes_for(Some(256 * GIB)), META_CACHE_MAX);
         assert!(auto_meta_cache_bytes() >= META_CACHE_MIN);
-    }
-
-    fn files(
-        files: &'static [(&'static str, &'static str)],
-    ) -> impl Fn(&std::path::Path) -> Option<String> {
-        move |path| {
-            files
-                .iter()
-                .find(|(p, _)| std::path::Path::new(p) == path)
-                .map(|(_, v)| v.to_string())
-        }
-    }
-
-    const GIB: u64 = 1 << 30;
-
-    #[test]
-    fn a_v2_service_takes_the_smallest_limit_on_its_path() {
-        let cgroup = "0::/system.slice/etcd.service\n";
-        let mounts = "46 43 0:30 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw,nsdelegate\n";
-        // The service has no limit of its own; its slice has 2 GiB.
-        let read = files(&[
-            (
-                "/sys/fs/cgroup/system.slice/etcd.service/memory.max",
-                "max\n",
-            ),
-            ("/sys/fs/cgroup/system.slice/memory.max", "2147483648\n"),
-        ]);
-        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(2 * GIB));
-        let read = files(&[
-            (
-                "/sys/fs/cgroup/system.slice/etcd.service/memory.max",
-                "1073741824\n",
-            ),
-            ("/sys/fs/cgroup/system.slice/memory.max", "2147483648\n"),
-        ]);
-        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(GIB));
-        // No limit anywhere: the host memory decides.
-        let read = files(&[(
-            "/sys/fs/cgroup/system.slice/etcd.service/memory.max",
-            "max\n",
-        )]);
-        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), None);
-    }
-
-    #[test]
-    fn a_container_reads_the_limit_at_its_namespace_root() {
-        // A cgroup namespace shows the container's own cgroup as `/`.
-        let cgroup = "0::/\n";
-        let mounts = "600 590 0:31 / /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n";
-        let read = files(&[("/sys/fs/cgroup/memory.max", "4294967296\n")]);
-        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(4 * GIB));
-    }
-
-    #[test]
-    fn a_hybrid_host_reads_the_v1_memory_limit() {
-        // Both versions are mounted, and the memory controller stays on v1.
-        let cgroup = "9:memory:/system.slice/etcd.service\n\
-                      0::/system.slice/etcd.service\n";
-        let mounts = "29 25 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n\
-                      30 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
-        let read = files(&[(
-            "/sys/fs/cgroup/memory/system.slice/etcd.service/memory.limit_in_bytes",
-            "2147483648\n",
-        )]);
-        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(2 * GIB));
-    }
-
-    #[test]
-    fn a_v1_memory_hierarchy_takes_the_smallest_limit_on_its_path() {
-        let cgroup = "12:cpu,cpuacct:/system.slice/etcd.service\n\
-                      9:memory:/system.slice/etcd.service\n";
-        let mounts = "30 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
-                      31 25 0:28 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n";
-        let read = files(&[
-            (
-                "/sys/fs/cgroup/memory/system.slice/etcd.service/memory.limit_in_bytes",
-                "9223372036854771712\n",
-            ),
-            (
-                "/sys/fs/cgroup/memory/system.slice/memory.limit_in_bytes",
-                "3221225472\n",
-            ),
-            (
-                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-                "9223372036854771712\n",
-            ),
-        ]);
-        assert_eq!(cgroup_memory_limit(cgroup, mounts, &read), Some(3 * GIB));
     }
 }

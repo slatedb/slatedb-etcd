@@ -172,9 +172,8 @@ struct Args {
     /// State cache budget for SST data blocks, in bytes.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     state_block_cache_bytes: u64,
-    /// State cache budget for SST indexes, filters, and stats, in bytes. Default on Linux: 1/16
-    /// of the memory limit (the smallest cgroup limit on the path of this process, else the host
-    /// memory), between 64 MiB and 4 GiB. Other systems default to 64 MiB.
+    /// State cache budget for SST indexes, filters, and stats, in bytes. Default: 1/16 of the
+    /// memory limit (the container's cgroup limit, else the host memory), between 64 MiB and 4 GiB.
     #[arg(long)]
     state_meta_cache_bytes: Option<u64>,
     /// Budget for SST parts cached on local disk under `sst-cache`, in bytes. New SSTs go to the
