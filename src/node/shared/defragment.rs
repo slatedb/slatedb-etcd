@@ -4,7 +4,7 @@ use super::*;
 
 /// One Defragment on the leader writer.
 pub(in crate::node) struct Defragment {
-    pub(super) db: Arc<slatedb::Db>,
+    pub(super) db: Arc<crate::state::shared::WriterDb>,
     pub(super) admin: Arc<slatedb::admin::Admin>,
     /// The SlateDB clock of `db`. No compaction job is submitted after its term ends.
     pub(super) owner: Option<Arc<clock::Gate>>,

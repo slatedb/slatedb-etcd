@@ -181,6 +181,14 @@ const COMPACTION_FETCH_BYTES: usize = 512 * 1024;
 /// paced store writes it, and the read-ahead of every input SST. With 4 jobs of 4
 /// subcompactions this held about 185 MiB in put-v4096 on a server with 4 CPU threads.
 const SUBCOMPACTIONS: usize = 2;
+/// How often the leader's garbage collector deletes the SSTs that nothing references.
+const GC_INTERVAL: Duration = Duration::from_secs(60);
+/// The garbage collector keeps SSTs younger than this even when nothing references them.
+const GC_MIN_AGE: Duration = Duration::from_secs(60);
+/// How long each compaction of the leader's writer keeps its input SSTs for reads of the writer
+/// `Db` that started before it. SlateDB's default is 15 minutes. `shared::WriterDb` exposes no
+/// read, and members read `view-` checkpoints. A restore writer reads, so it keeps the default.
+pub(crate) const COMPACTOR_CHECKPOINT_LIFETIME: Duration = Duration::from_secs(120);
 
 /// The SST entries that a memtable flush caches: indexes, filters, and current-row data blocks.
 ///
@@ -224,6 +232,27 @@ pub(crate) fn slatedb_settings() -> Settings {
             worker.max_fetch_tasks = COMPACTION_FETCH_TASKS;
             worker.bytes_to_fetch = COMPACTION_FETCH_BYTES;
         }
+    }
+    // Delete replaced SSTs about a minute after their last reference ends, not up to 10 minutes
+    // later. No read depends on the minimum age: a member reads a `view-` checkpoint, and each
+    // compaction keeps its inputs in a compactor checkpoint for reads of the writer `Db`. The age
+    // applies to the SST ID time, so it only guards SSTs that no manifest references yet, as
+    // the newest-L0 and compaction-job guards of SlateDB GC also do.
+    if let Some(gc) = settings.garbage_collector_options.as_mut() {
+        gc.compacted_options = Some(slatedb::config::GarbageCollectorDirectoryOptions {
+            interval: Some(GC_INTERVAL),
+            min_age: GC_MIN_AGE,
+            dry_run: false,
+        });
+    }
+    settings
+}
+
+/// SlateDB settings for the leader's writer, which never reads: see `shared::WriterDb`.
+pub(crate) fn leader_writer_settings() -> Settings {
+    let mut settings = slatedb_settings();
+    if let Some(compactor) = settings.compactor_options.as_mut() {
+        compactor.checkpoint_lifetime = COMPACTOR_CHECKPOINT_LIFETIME;
     }
     settings
 }

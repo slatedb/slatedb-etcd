@@ -61,7 +61,7 @@ async fn write(db: &Arc<slatedb::Db>, gate: &Arc<Gate>, seq: u64) {
     let progress = Arc::new(Progress::new(seq - 1));
     let queue = overlay.queue();
     let task = tokio::spawn(materialize(
-        db.clone(),
+        crate::state::shared::WriterDb::shared(db.clone()),
         queue,
         progress.clone(),
         gate.clone(),

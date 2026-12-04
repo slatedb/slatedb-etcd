@@ -127,7 +127,7 @@ pub(in crate::node) fn id_time_refused(error: &anyhow::Error) -> bool {
 /// the `Db`, and the status then reports `Panic` for every kind of error. A call on the closed
 /// `Db` returns the stored error, which keeps its kind.
 pub(super) async fn closed(
-    db: &slatedb::Db,
+    db: &crate::state::shared::WriterDb,
     status: &tokio::sync::watch::Receiver<slatedb::DbStatus>,
 ) -> Result<()> {
     let Some(reason) = status.borrow().close_reason else {
@@ -492,7 +492,7 @@ impl TaskHealth {
     ///
     /// At most one such close is pending. A newer one aborts the older close, whose writer
     /// later epochs fenced. `Writer::stop` waits for the pending close within its limit.
-    pub(super) fn abandon(&self, db: Arc<slatedb::Db>) {
+    pub(super) fn abandon(&self, db: Arc<crate::state::shared::WriterDb>) {
         let close = tokio::spawn(async move {
             let options = slatedb::config::CloseOptions { flush_type: None };
             let close = db.close_with_options(options);

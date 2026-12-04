@@ -110,7 +110,7 @@ struct Leading {
 /// reader sees a `Db` without its admin.
 #[derive(Clone)]
 pub(super) struct Open {
-    pub(super) db: Arc<slatedb::Db>,
+    pub(super) db: Arc<crate::state::shared::WriterDb>,
     pub(super) admin: Arc<slatedb::admin::Admin>,
     pub(super) gate: Arc<clock::Gate>,
 }
@@ -249,7 +249,7 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 continue;
             }
         };
-        let close = |db: Arc<slatedb::Db>| async move {
+        let close = |db: Arc<crate::state::shared::WriterDb>| async move {
             // A writer that a newer writer fenced cannot close cleanly. GC closes with it.
             if let Err(error) = db
                 .close_with_options(slatedb::config::CloseOptions { flush_type: None })
@@ -325,7 +325,10 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
 }
 
 /// Open the writer `Db` on `gate`. Return the `Db` and the stored floor.
-async fn open_writer(publisher: &Publisher, gate: &Arc<clock::Gate>) -> Result<(slatedb::Db, i64)> {
+async fn open_writer(
+    publisher: &Publisher,
+    gate: &Arc<clock::Gate>,
+) -> Result<(crate::state::shared::WriterDb, i64)> {
     // The gate starts at the floor of the stored state, so the compactor and the flushes of
     // the new `Db` take no ID time below it. See `clock::stored_floor`.
     let stored = clock::stored_floor(&publisher.admin).await?;
@@ -341,7 +344,7 @@ fn start(
     leadership: &tokio::sync::watch::Receiver<(bool, u64)>,
     term: u64,
     open: &OpenWriter,
-    db: &Arc<slatedb::Db>,
+    db: &Arc<crate::state::shared::WriterDb>,
     gate: &Arc<clock::Gate>,
 ) -> Option<u64> {
     let admin =
@@ -398,7 +401,7 @@ async fn bootstrap_wait(source: &Source) -> Result<Option<String>> {
 /// state in the base, so the task skips it and waits for a later batch. The physical sequence,
 /// which publications use as the checkpoint row, stays where the writes left it.
 pub(super) async fn materialize(
-    db: Arc<slatedb::Db>,
+    db: Arc<crate::state::shared::WriterDb>,
     queue: Arc<Queue>,
     progress: Arc<Progress>,
     gate: Arc<clock::Gate>,
@@ -417,7 +420,7 @@ pub(super) async fn materialize(
 /// Write at most `limit` overlay batches after `next`, in order. Move `next` to each written
 /// batch.
 async fn write_batches(
-    db: &slatedb::Db,
+    db: &crate::state::shared::WriterDb,
     queue: &Queue,
     gate: &clock::Gate,
     progress: &Progress,
@@ -607,7 +610,7 @@ impl Publication {
         admin: &slatedb::admin::Admin,
         source: &Source,
         progress: &Progress,
-        db: &slatedb::Db,
+        db: &crate::state::shared::WriterDb,
     ) -> Result<Self> {
         let led = Instant::now();
         let epoch = db.manifest().writer_epoch();
@@ -636,7 +639,7 @@ impl Publication {
     /// the leader can offer it to its own base switch. See `Writer::offer_own`.
     async fn checkpoint(
         &mut self,
-        db: &slatedb::Db,
+        db: &crate::state::shared::WriterDb,
         admin: &slatedb::admin::Admin,
         source: &Source,
         health: &fault::TaskHealth,
@@ -691,7 +694,7 @@ impl Publication {
 /// only skips that retention.
 async fn publish(
     publisher: Publisher,
-    db: Arc<slatedb::Db>,
+    db: Arc<crate::state::shared::WriterDb>,
     events: mpsc::Sender<Event>,
 ) -> Result<()> {
     let Publisher {
@@ -1540,7 +1543,7 @@ pub(super) struct DstWriter {
 
 #[cfg(test)]
 impl DstWriter {
-    pub(super) fn db(&self) -> Option<Arc<slatedb::Db>> {
+    pub(super) fn db(&self) -> Option<Arc<crate::state::shared::WriterDb>> {
         self.open.as_ref().map(|open| open.db.clone())
     }
 
