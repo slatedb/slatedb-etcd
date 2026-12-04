@@ -539,6 +539,70 @@ async fn a_failed_feed_read_stops_only_its_watcher() {
     server.shutdown().await.unwrap();
 }
 
+/// A failed `prev_kv` read in a transaction stops only the watchers that need that stored
+/// value. A watcher of a key that the same transaction creates gets its event during the fault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_feed_read_spares_a_new_key_of_the_same_revision() {
+    use crate::proto::etcdserverpb::{
+        request_op, watch_request::RequestUnion, RequestOp, TxnRequest, WatchCreateRequest,
+    };
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed(dir.path(), &faults).await;
+    let (requests, input) = tokio::sync::mpsc::channel(4);
+    let mut stream = watch_stream(&server, input).await;
+    for (id, key) in [(1, "k0"), (2, "b")] {
+        requests
+            .send(watch_request(RequestUnion::CreateRequest(
+                WatchCreateRequest {
+                    watch_id: id,
+                    key: key.into(),
+                    prev_kv: true,
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+        assert!(reply(&mut stream).await.created);
+    }
+    faults.set(FAIL_SST_GET);
+    let put = |key: &str| RequestOp {
+        request: Some(request_op::Request::RequestPut(PutRequest {
+            key: key.into(),
+            value: b"new".to_vec(),
+            ..Default::default()
+        })),
+    };
+    let txn = kv
+        .txn(TxnRequest {
+            success: vec![put("k0"), put("b")],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let revision = txn.header.unwrap().revision;
+    failed_read(&faults).await;
+    // Watcher 2 gets its event while the store still fails.
+    let reply = loop {
+        let reply = reply(&mut stream).await;
+        if !reply.events.is_empty() {
+            break reply;
+        }
+    };
+    assert_eq!(reply.watch_id, 2);
+    assert_eq!(reply.events[0].kv.as_ref().unwrap().mod_revision, revision);
+    faults.set(0);
+    let reply = tokio::time::timeout(Duration::from_secs(10), stream.message())
+        .await
+        .expect("the watch timed out")
+        .expect("the watch failed")
+        .expect("the watch ended");
+    assert_eq!(reply.watch_id, 1);
+    assert_eq!(reply.events[0].kv.as_ref().unwrap().mod_revision, revision);
+    server.shutdown().await.unwrap();
+}
+
 /// A Watch stream on a member whose store fails, with requests from `requests`.
 async fn watch_stream(
     server: &Server,
