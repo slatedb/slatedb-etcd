@@ -113,6 +113,7 @@ pub(super) struct Open {
     pub(super) db: Arc<slatedb::Db>,
     pub(super) admin: Arc<slatedb::admin::Admin>,
     pub(super) gate: Arc<clock::Gate>,
+    pub(super) last_rewrite: Arc<crate::state::maintenance::LastRewrite>,
 }
 
 type OpenWriter = Arc<Mutex<Option<Open>>>;
@@ -363,6 +364,7 @@ fn start(
             db: db.clone(),
             admin: Arc::new(admin),
             gate: gate.clone(),
+            last_rewrite: Default::default(),
         });
         owner
     })

@@ -54,6 +54,9 @@ pub struct ServerConfig {
     pub log_memory: LogMemory,
     /// Weight budgets for cached SST blocks and SST metadata.
     pub state_cache: crate::state::StateCache,
+    /// The directory that holds the SST disk cache in its `sst-cache` subdirectory. `None` uses
+    /// the data directory. Another filesystem keeps cache writeback away from the Raft log.
+    pub state_disk_cache_dir: Option<PathBuf>,
     /// Zero selects the default 2 GiB quota. A negative value disables the quota.
     pub quota_bytes: i64,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
@@ -136,6 +139,7 @@ impl ServerConfig {
             log_file_bytes: crate::storage::DEFAULT_LOG_FILE_BYTES,
             log_memory: LogMemory::default(),
             state_cache: crate::state::StateCache::default(),
+            state_disk_cache_dir: None,
             quota_bytes: 0,
             quota_warning_fraction: DEFAULT_QUOTA_WARNING_FRACTION,
             auto_compaction: None,
@@ -349,6 +353,7 @@ impl Server {
                 log_file_bytes: config.log_file_bytes,
                 log_memory: config.log_memory,
                 state_cache: config.state_cache,
+                state_disk_cache_dir: config.state_disk_cache_dir.clone(),
                 quota_bytes: config.quota_bytes,
                 quota_warning_fraction: config.quota_warning_fraction,
                 auto_compaction: config.auto_compaction,
