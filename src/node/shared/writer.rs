@@ -435,15 +435,22 @@ impl Writer {
     /// A Defragment of leader term `term` on the open writer, or `None` while it is not open.
     pub(super) fn defragment(&self, term: u64) -> Option<Defragment> {
         // The `Db` and the admin on its clock come as one pair, or the writer is not open.
-        let Open { db, admin, gate } = self.open.lock().unwrap().clone()?;
+        let Open {
+            db,
+            admin,
+            gate,
+            last_rewrite,
+        } = self.open.lock().unwrap().clone()?;
         Some(Defragment {
             db,
             admin,
             owner: Some(gate),
+            last_rewrite,
             progress: self.progress.clone(),
             announced: self.applied.announced.clone(),
             leadership: self.leadership.subscribe(),
             term,
+            compact_wait: crate::state::maintenance::COMPACT_WAIT,
             pause: None,
         })
     }

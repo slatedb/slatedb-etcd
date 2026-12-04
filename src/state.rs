@@ -122,7 +122,8 @@ pub struct StateCache {
     pub block_bytes: u64,
     /// Budget for cached SST indexes, filters, and stats.
     pub meta_bytes: u64,
-    /// Budget for SST parts on local disk, under `<data-dir>/sst-cache`. Zero disables the disk
+    /// Budget for SST parts on local disk, under `sst-cache` in the data directory or in
+    /// `--state-disk-cache-dir`. Zero disables the disk
     /// cache, so every SST read that misses the memory cache goes to the object store.
     pub disk_bytes: u64,
 }
