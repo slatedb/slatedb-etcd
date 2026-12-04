@@ -518,54 +518,65 @@ async fn flow_batches_queued_messages_and_confirms_the_first_batch() {
 /// after it wait for the snapshot to leave.
 #[tokio::test]
 async fn flow_snapshot_follows_the_confirmed_batches_before_it() {
-    let (address, mut received, server) = server().await;
-    let (messages, queue) = mpsc::channel(256);
-    let (events, mut completed) = mpsc::channel(16);
-    let sender = flow_sender(address, queue, events);
-    messages.send(message(false)).await.unwrap();
-    let (first, reply) = batch(&mut received).await;
-    assert_eq!(first.len(), 1);
-    reply.send(Ok(())).unwrap();
-    assert_eq!(network_result(&mut completed).await, (false, true));
-    // This batch asks for no Receipt; the snapshot behind it makes the sender ask for one.
-    messages.send(message(false)).await.unwrap();
-    messages.send(message(true)).await.unwrap();
-    messages.send(message(false)).await.unwrap();
-    let (before, reply) = batch(&mut received).await;
-    assert_eq!(before.len(), 1);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), received.recv())
-            .await
-            .is_err(),
-        "the snapshot or a later message left before the Receipt"
-    );
-    reply.send(Ok(())).unwrap();
-    // After the Receipt, the snapshot leaves on its own request, and the message behind it on
-    // the stream. Either can reach the node first.
-    let (mut snapshot, mut after) = (false, false);
-    while !(snapshot && after) {
-        match next_event(&mut received).await {
-            Event::PeerFrame(message, _, response) => {
-                assert_eq!(message.get_msg_type(), MessageType::MsgSnapshot);
-                response.send(Ok(json!({"accepted": true}))).unwrap();
-                snapshot = true;
+    for stored in [true, false] {
+        let (address, mut received, server) = server().await;
+        let (messages, queue) = mpsc::channel(256);
+        let (events, mut completed) = mpsc::channel(16);
+        let sender = flow_sender(address, queue, events);
+        messages.send(message(false)).await.unwrap();
+        let (first, reply) = batch(&mut received).await;
+        assert_eq!(first.len(), 1);
+        reply.send(Ok(())).unwrap();
+        assert_eq!(network_result(&mut completed).await, (false, true));
+        // This batch asks for no Receipt; the snapshot behind it makes the sender ask for one.
+        messages.send(message(false)).await.unwrap();
+        messages.send(message(true)).await.unwrap();
+        messages.send(message(false)).await.unwrap();
+        let (before, reply) = batch(&mut received).await;
+        assert_eq!(before.len(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), received.recv())
+                .await
+                .is_err(),
+            "the snapshot or a later message left before the Receipt"
+        );
+        reply.send(Ok(())).unwrap();
+        // After the Receipt, the snapshot leaves on its own request, and the message behind it on
+        // the stream. Either can reach the node first. The later message does not wait for the
+        // snapshot to be stored.
+        let (mut snapshot, mut after) = (None, false);
+        while !(snapshot.is_some() && after) {
+            match next_event(&mut received).await {
+                Event::PeerFrame(message, _, response) => {
+                    assert_eq!(message.get_msg_type(), MessageType::MsgSnapshot);
+                    snapshot = Some(response);
+                }
+                Event::PeerBatch(messages, _, response) => {
+                    assert_eq!(messages.len(), 1);
+                    assert!(messages
+                        .iter()
+                        .all(|m| m.get_msg_type() != MessageType::MsgSnapshot));
+                    response.send(Ok(())).unwrap();
+                    after = true;
+                }
+                _ => panic!("unexpected event"),
             }
-            Event::PeerBatch(messages, _, response) => {
-                assert_eq!(messages.len(), 1);
-                assert!(messages
-                    .iter()
-                    .all(|m| m.get_msg_type() != MessageType::MsgSnapshot));
-                response.send(Ok(())).unwrap();
-                after = true;
-            }
-            _ => panic!("unexpected event"),
         }
+        let reply = if stored {
+            Ok(json!({"accepted": true}))
+        } else {
+            Err(crate::ApiError {
+                error: "snapshot storage failed".into(),
+                leader_id: 0,
+            })
+        };
+        snapshot.unwrap().send(reply).unwrap();
+        assert_eq!(network_result(&mut completed).await, (true, stored));
+        drop(messages);
+        let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+        server.abort();
+        let _ = server.await;
     }
-    assert_eq!(network_result(&mut completed).await, (true, true));
-    drop(messages);
-    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
-    server.abort();
-    let _ = server.await;
 }
 
 /// A message that the node refuses ends the stream. The sender reports the failure and opens a
@@ -576,10 +587,12 @@ async fn flow_refused_batch_fails_the_stream_and_reconnects() {
     let (messages, queue) = mpsc::channel(256);
     let (events, mut completed) = mpsc::channel(16);
     // Two heartbeats and a snapshot wait before the stream opens. The snapshot waits for the
-    // Receipt of their batch, which the node refuses.
+    // Receipt of their batch, which the node refuses. Two more heartbeats wait behind it.
     messages.send(message(false)).await.unwrap();
     messages.send(message(false)).await.unwrap();
     messages.send(message(true)).await.unwrap();
+    messages.send(message(false)).await.unwrap();
+    messages.send(message(false)).await.unwrap();
     let traffic = std::sync::Arc::new(crate::metrics::PeerTraffic::default());
     let sender = tokio::spawn(transport(
         2,
@@ -599,7 +612,9 @@ async fn flow_refused_batch_fails_the_stream_and_reconnects() {
     ];
     results.sort();
     assert_eq!(results, [(false, false), (true, false)]);
-    assert_eq!(traffic.failures(), 3);
+    // The failure drops the queue: the batch, the snapshot, and the two heartbeats are lost.
+    assert_eq!(messages.capacity(), 256);
+    assert_eq!(traffic.failures(), 5);
     messages.send(message(false)).await.unwrap();
     let (_, reply) = batch(&mut received).await;
     reply.send(Ok(())).unwrap();
