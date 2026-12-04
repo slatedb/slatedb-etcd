@@ -112,7 +112,7 @@ func TestNativeSnapshotStreamsLargeState(t *testing.T) {
 	// On a busy host the checkpoint can outlast its wait and return 503; it is retryable.
 	for attempt := 0; attempt < 10; attempt++ {
 		_, err = source.http(1, "/checkpoint", map[string]any{})
-		if err == nil || !strings.HasPrefix(err.Error(), "HTTP 503") {
+		if err == nil || !strings.HasPrefix(err.Error(), "HTTP 503") || ctx.Err() != nil {
 			break
 		}
 		time.Sleep(time.Second)

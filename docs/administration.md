@@ -128,8 +128,9 @@ It waits up to 30 s for the compaction and 20 s for its checkpoint. A wait that 
 `Unavailable`, and the compaction goes on. A retry rewrites all the data again, so Defragment cannot
 succeed on a state that takes more than 30 s to rewrite. Background compaction still reclaims space.
 Only stored data that does not decode returns `DataLoss`.
-It polls both; a store call in progress at a deadline finishes first. The client's own deadline,
-60 s for the server's wait, can end the call first with `DeadlineExceeded`.
+Both are polling deadlines: a store call in progress at a deadline finishes first, and a poll at
+the deadline can still see the job done. The server ends its own wait for the Defragment after 60 s,
+and a client deadline can end the call earlier with `DeadlineExceeded`.
 Neither operation promises immediate filesystem shrinkage. SlateDB retains objects needed by
 checkpoints and reclaims obsolete objects through its own garbage collector.
 

@@ -168,3 +168,22 @@ async fn checkpoint_covers_compaction(
         .iter()
         .any(|listed| listed.id == checkpoint && listed.manifest_id >= compacted_manifest_id))
 }
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    /// Stored data that does not decode stays `DataLoss` for a Defragment, unlike a timeout.
+    /// The corrupt case raises the process-wide corrupt-read counter, so it takes the lock of
+    /// the tests that count it.
+    #[tokio::test]
+    async fn corrupt_data_stays_data_loss() {
+        let _counted = crate::node::read::fault_tests::COUNTED.lock().await;
+        let corrupt = failure(crate::storage_fault::stored("invalid row"));
+        assert_eq!(corrupt.code, tonic::Code::DataLoss as i32);
+        let timed_out = failure(anyhow::anyhow!(
+            crate::state::maintenance::DEFRAGMENT_TIMED_OUT
+        ));
+        assert_eq!(timed_out.code, tonic::Code::Unavailable as i32);
+    }
+}

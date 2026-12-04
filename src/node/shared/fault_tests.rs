@@ -1263,8 +1263,12 @@ async fn a_defragment_whose_compaction_outlasts_its_wait_is_retryable() {
         compact_wait: Duration::from_millis(500),
         ..leader.writer().defragment(2).unwrap()
     };
-    let error = defragment.run().await.unwrap_err();
+    // A Defragment that ignored its wait would hold the reads forever.
+    let result = tokio::time::timeout(Duration::from_secs(5), defragment.run()).await;
     faults.set(0);
+    let error = result
+        .expect("the Defragment ignored its wait")
+        .unwrap_err();
     assert_eq!(
         error.code,
         tonic::Code::Unavailable as i32,
