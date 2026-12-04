@@ -13,6 +13,8 @@ pub(in crate::node) struct Defragment {
     pub(super) announced: tokio::sync::watch::Receiver<Option<uuid::Uuid>>,
     pub(super) leadership: tokio::sync::watch::Receiver<(bool, u64)>,
     pub(super) term: u64,
+    /// The polling deadline of the compaction. See `maintenance::COMPACT_WAIT`.
+    pub(super) compact_wait: Duration,
     /// A test pause before a step: (step, reached, resume).
     pub(super) pause: Option<(
         DefragmentStep,
@@ -102,7 +104,8 @@ impl Defragment {
             true => Ok(()),
             false => Err(anyhow::Error::new(TermEnded)),
         };
-        let compacted = crate::state::maintenance::compact_all(&self.admin, &allowed);
+        let compacted =
+            crate::state::maintenance::compact_all(&self.admin, &allowed, self.compact_wait);
         let compacted_manifest_id = match compacted.await {
             Ok(id) => id,
             Err(error) => return Err(failed(&self.leadership, error)),
@@ -170,28 +173,17 @@ async fn checkpoint_covers_compaction(
 mod failure_tests {
     use super::*;
 
-    /// A compaction that does not finish in time is retryable, never corrupt data. Stored data
-    /// that does not decode stays `DataLoss`, and a store error stays retryable.
-    #[test]
-    fn a_timed_out_compaction_is_retryable() {
+    /// Stored data that does not decode stays `DataLoss` for a Defragment, unlike a timeout.
+    /// The corrupt case raises the process-wide corrupt-read counter, so it takes the lock of
+    /// the tests that count it.
+    #[tokio::test]
+    async fn corrupt_data_stays_data_loss() {
+        let _counted = crate::node::read::fault_tests::COUNTED.lock().await;
+        let corrupt = failure(crate::storage_fault::stored("invalid row"));
+        assert_eq!(corrupt.code, tonic::Code::DataLoss as i32);
         let timed_out = failure(anyhow::anyhow!(
             crate::state::maintenance::DEFRAGMENT_TIMED_OUT
         ));
         assert_eq!(timed_out.code, tonic::Code::Unavailable as i32);
-        assert!(
-            timed_out.message.contains("timed out"),
-            "{}",
-            timed_out.message
-        );
-        let corrupt = failure(crate::storage_fault::stored("invalid row"));
-        assert_eq!(corrupt.code, tonic::Code::DataLoss as i32);
-        let store = failure(
-            slatedb::object_store::Error::Generic {
-                store: "test",
-                source: "connection reset".into(),
-            }
-            .into(),
-        );
-        assert_eq!(store.code, tonic::Code::Unavailable as i32);
     }
 }

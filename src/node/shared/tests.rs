@@ -1330,9 +1330,13 @@ async fn check_delayed_checkpoint(compact_before_defragment: bool) {
     if compact_before_defragment {
         // Rewrite the SSTs without advancing the applied announcement. The delayed
         // checkpoint now shares no input SSTs with the upcoming Defragment.
-        crate::state::maintenance::compact_all(&handles.admin, &|| Ok(()))
-            .await
-            .unwrap();
+        crate::state::maintenance::compact_all(
+            &handles.admin,
+            &|| Ok(()),
+            crate::state::maintenance::COMPACT_WAIT,
+        )
+        .await
+        .unwrap();
     }
     let reached = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
