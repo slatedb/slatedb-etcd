@@ -21,6 +21,40 @@ def anchors(path):
     return result
 
 
+
+def check_local_links(path, text, root):
+    """Return publication errors and the number of local Markdown links in one document."""
+    root = root.resolve()
+    errors = []
+    links = 0
+
+    def check(target_text, line_number):
+        nonlocal links
+        link = urlsplit(target_text)
+        if link.scheme or link.netloc:
+            return
+        target = ((path.parent / unquote(link.path)).resolve()
+                  if link.path else path.resolve())
+        links += 1
+        name = path.relative_to(root).as_posix()
+        if not target.is_relative_to(root) or not target.is_file():
+            errors.append(f"{name}:{line_number}: missing local link target {target_text}")
+        elif link.fragment and target.suffix == ".md" and \
+                unquote(link.fragment) not in anchors(target):
+            errors.append(f"{name}:{line_number}: missing section {target_text}")
+
+    for match in re.finditer(r"\[[^\]]*\]\(([^)\s]+)\)", text):
+        line_number = text.count("\n", 0, match.start()) + 1
+        check(match[1], line_number)
+
+    reference = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<([^>\r\n]+)>|(\S+))")
+    for line_number, line in enumerate(text.splitlines(), 1):
+        match = reference.match(line)
+        if match:
+            check(match[1] or match[2], line_number)
+
+    return errors, links
+
 def main():
     names = set(subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -49,17 +83,9 @@ def main():
         if path.suffix != ".md":
             continue
         documents += 1
-        for match in re.finditer(r"\[[^\]]*\]\(([^\s)]+)\)", text):
-            link = urlsplit(match[1])
-            if link.scheme or link.netloc:
-                continue
-            target = (path.parent / unquote(link.path)).resolve() if link.path else path
-            links += 1
-            if not target.is_relative_to(ROOT) or not target.is_file():
-                errors.append(f"{name}: missing local link target {match[1]}")
-            elif link.fragment and target.suffix == ".md" and \
-                    unquote(link.fragment) not in anchors(target):
-                errors.append(f"{name}: missing section {match[1]}")
+        document_errors, document_links = check_local_links(path, text, ROOT)
+        errors.extend(document_errors)
+        links += document_links
     for error in errors:
         print(error)
     print(f"Checked {documents} documents and {links} local links; {len(errors)} errors.")
