@@ -1145,9 +1145,14 @@ async fn defragment_replaces_every_input_sorted_run() {
     assert_eq!(manifest.compacted().len(), 2);
     let input: std::collections::HashSet<_> =
         manifest.all_sst_views().map(|view| view.id).collect();
-    maintenance::compact_all(&admin, &|| Ok(()), crate::state::maintenance::COMPACT_WAIT)
-        .await
-        .unwrap();
+    maintenance::compact_all(
+        &admin,
+        &|| Ok(()),
+        &Default::default(),
+        crate::state::maintenance::COMPACT_WAIT,
+    )
+    .await
+    .unwrap();
     let checkpoint = db
         .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
         .await
@@ -1382,6 +1387,7 @@ async fn the_warm_set_stays_bounded_across_base_switches() {
         crate::state::maintenance::compact_all(
             &admin,
             &|| Ok(()),
+            &Default::default(),
             crate::state::maintenance::COMPACT_WAIT,
         )
         .await
@@ -1438,6 +1444,7 @@ async fn timed_out_warms_keep_the_warm_set_bounded() {
         crate::state::maintenance::compact_all(
             &admin,
             &|| Ok(()),
+            &Default::default(),
             crate::state::maintenance::COMPACT_WAIT,
         )
         .await
