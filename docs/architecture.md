@@ -374,40 +374,30 @@ its thread releases the storage lock.
 
 ### Peer streams
 
-Ordinary Raft messages share one bidirectional gRPC stream per peer.
+Ordinary Raft messages share one bidirectional gRPC `Flow` stream per peer.
 Each direction checks message order with a connection-local sequence number.
 The receiver checks the cluster identity before accepting messages.
 TLS and separate listener rules also apply to this private route.
 
-On the `Exchange` stream, each sender and receiver admits at most 64 unacknowledged messages.
-Each direction targets 16 MiB of encoded payload. Admission can cross that target by one frame.
-Each encoded frame must fit 8 MiB plus 1 KiB.
-These limits cover stream payloads, not all transport buffers or the existing Raft message queue.
-The receiver can deliver later messages to Raft while earlier receipts wait for processing.
-This lets Ready jobs share a log write. Receipts remain ordered and wait for owner completion.
-The oldest pending receipt has a five-second server deadline.
-A two-second progress timeout closes stalled streams. Raft retries after connection failure.
-The sender discards the old queue and reports any pending snapshot failure before reconnecting.
-
-The `Flow` stream replaces this exchange between members of this version. A frame carries the
-messages that wait in the link queue, at most 256. Several messages stay within 1 MiB; a single
-larger message travels alone, up to the frame limit. The receiver steps a frame in one owner event.
-The sender queues at most 64 frames for the stream and holds one more. Like the exchange, it takes
-no message from the link queue while 16 MiB of sent frames wait for a Receipt, a target that one
-frame can cross, so a slow peer leaves its backlog in the link queue. The receiver admits at most
-64 frames before the owner takes them, and targets 16 MiB, which one frame can cross. Raft needs no
-receipt for each message, so the sender asks for one only on the first batch, about once a second as
-a probe, after each MiB of batches, and before a snapshot. Several requests can be outstanding; each
-Receipt gives the next one a full progress timeout, so a slow link that makes progress keeps its
-stream. A refused message ends the stream, so the sender reports the peer unreachable as before. A
-`Flow` request names the sender's protocol version in its `x-peer-protocol` metadata. A peer of an
-older version has no `Flow` and answers Unimplemented; the sender then uses the exchange above for
-that stream, and tries `Flow` again on its next dial.
+Each `Flow` frame carries the messages that wait in the link queue, at most 256. Several messages
+stay within 1 MiB; a single larger message travels alone. Each encoded frame must fit 8 MiB plus
+1 KiB. The receiver steps a frame in one owner event. The sender queues at most 64 frames for the
+stream and holds one more. It takes no message from the link queue while 16 MiB of sent frames
+wait for a Receipt, a target that one frame can cross, so a slow peer leaves its backlog in the
+link queue. The receiver admits at most 64 frames before the owner takes them, and targets 16 MiB,
+which one frame can cross. These limits cover stream payloads, not all transport buffers or the
+Raft message queue. The receiver can deliver later frames to Raft while earlier Receipts wait for
+processing, so Ready jobs share a log write. Receipts remain ordered and wait for owner completion.
+Raft needs no receipt for each message, so the sender asks for one only on the first batch, about
+once a second as a probe, after each MiB of batches, and before a snapshot. Several requests can be
+outstanding; each Receipt gives the next one a full two-second progress timeout, so a slow link
+that makes progress keeps its stream, and a stalled one closes. The oldest pending Receipt has a
+five-second server deadline. A refused message ends the stream. Raft retries after a failure: the
+sender discards the old queue and reports any pending snapshot failure before reconnecting.
 
 Snapshots retain the separate durable HTTP endpoint.
-The sender waits for earlier stream receipts before sending a snapshot. On `Flow`, it waits for
-the receipt of the last batch before the snapshot. Later messages then continue on the stream, so
-a heartbeat can arrive while the snapshot is still in flight.
+The sender waits for the Receipt of the last batch before sending a snapshot. Later messages then
+continue on the stream, so a heartbeat can arrive while the snapshot is still in flight.
 A stream receipt cannot confirm snapshot persistence.
 Socket tests cover ordering, both admission limits, cancellation, failure, and reconnection.
 DST controls Raft messages directly; it does not model HTTP/2 framing.

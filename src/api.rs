@@ -99,10 +99,6 @@ impl IntoResponse for ApiError {
 pub fn router(state: ApiState) -> Router {
     let mut router = Router::new()
         .route_service(
-            "/slatedb.peer.Transport/Exchange",
-            crate::peer::service(state.clone()),
-        )
-        .route_service(
             "/slatedb.peer.Transport/Flow",
             crate::peer::service(state.clone()),
         )

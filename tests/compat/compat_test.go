@@ -44,8 +44,6 @@ type cluster struct {
 	deferStart bool
 	// storeArgs holds the shared state flags of every member, also of a member that joins later.
 	storeArgs []string
-	// memberBinary, when set, picks the binary of one member, for example an older build.
-	memberBinary func(id int, binary string) string
 	// memberStore, when set, replaces storeArgs with the flags of one member. A fault proxy uses it
 	// to give each member its own endpoint to the same store.
 	memberStore func(id int) []string
@@ -207,11 +205,7 @@ func (c *cluster) start(id int) {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	binary := c.binary
-	if c.memberBinary != nil {
-		binary = c.memberBinary(id, binary)
-	}
-	cmd := exec.Command(binary, args...)
+	cmd := exec.Command(c.binary, args...)
 	cmd.Env = append(os.Environ(), "RUST_LOG=slatedb_etcd=info,slatedb=warn",
 		"SLATEDB_FAILPOINT_FILE="+filepath.Join(c.root, fmt.Sprintf("fault-%d", id)))
 	cmd.Stdout = file
