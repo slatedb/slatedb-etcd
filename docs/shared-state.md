@@ -349,6 +349,13 @@ is at or below the leader's base.
 `--view-max-age` is the main trade-off. A shorter age reduces overlay memory and log retention.
 It also makes smaller L0 SSTs and more compaction.
 
+A flush waits when the database has 32 L0 SSTs, in total or for one key, also counting the
+uploads in progress. Compaction merges them in the background. A burst can thus write the
+remaining L0 slots, up to 32 memtables of up to 64 MiB, before a base switch waits for
+compaction. The overlay drains during that time. A burst that outlasts the free slots still
+waits for compaction. Each SST has a filter, also an SST of a few large values, so a point read
+skips the L0 SSTs without its key.
+
 Each batch also writes `meta/applied-term`, the term of its last entry. A checkpoint is
 therefore self-describing. Its `meta/applied`, `meta/applied-term`, and `etcd/members` give the
 index, term, and ConfState that a Raft snapshot record needs. Take the ConfState from

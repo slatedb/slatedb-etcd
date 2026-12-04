@@ -648,6 +648,12 @@ fn slatedb_settings_bound_compaction_buffers() {
     assert_eq!(settings.flush_interval, None);
     assert_eq!(settings.max_unflushed_bytes, defaults.max_unflushed_bytes);
     assert_eq!(settings.l0_sst_size_bytes, defaults.l0_sst_size_bytes);
+    // A burst must not wait for compaction at the default of 8 L0 SSTs, in total or per key.
+    assert_eq!(settings.l0_max_ssts, L0_MAX_SSTS);
+    assert_eq!(settings.l0_max_ssts_per_key, L0_MAX_SSTS);
+    assert!(L0_MAX_SSTS > defaults.l0_max_ssts);
+    // Each L0 SST of a burst of large values has a filter.
+    assert_eq!(settings.min_filter_keys, 1);
     let worker = settings
         .compactor_options
         .as_ref()

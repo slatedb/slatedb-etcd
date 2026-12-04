@@ -181,6 +181,24 @@ const COMPACTION_FETCH_BYTES: usize = 512 * 1024;
 /// subcompactions this held about 185 MiB in put-v4096 on a server with 4 CPU threads.
 const SUBCOMPACTIONS: usize = 2;
 
+/// L0 SSTs, in total and per key, before a memtable flush waits for compaction. SlateDB
+/// defaults to 8.
+///
+/// A burst writes L0 SSTs faster than one compaction merges them. Each base switch waits for a
+/// flush, so at 8 SSTs the overlay filled and held writes while the flush waited. A burst of
+/// puts writes the whole key range, so the limit per key must rise too. A point read of the base
+/// can check each L0 SST, but it checks the filter of the SST first, and the block cache holds
+/// the filters of each flushed SST.
+const L0_MAX_SSTS: usize = 32;
+
+/// Keys from which an SST gets a filter. SlateDB defaults to 1,000.
+///
+/// A memtable of large values holds few rows, so a burst of them writes L0 SSTs below the
+/// default and without a filter. A point read must then search each of them. With up to
+/// `L0_MAX_SSTS` of them, a cold read of the base can fetch a block of each. A filter costs
+/// about 10 bits per key.
+const MIN_FILTER_KEYS: u32 = 1;
+
 /// The SST entries that a memtable flush caches: indexes, filters, and current-row data blocks.
 ///
 /// SlateDB inserts every data block of a flushed L0 SST by default. Each flush then filled the
@@ -208,6 +226,9 @@ pub(crate) fn slatedb_settings() -> Settings {
         flush_interval: None,
         object_store_max_retries: Some(3),
         manifest_poll_interval: Duration::from_millis(100),
+        l0_max_ssts: L0_MAX_SSTS,
+        l0_max_ssts_per_key: L0_MAX_SSTS,
+        min_filter_keys: MIN_FILTER_KEYS,
         ..Settings::default()
     };
     // Frequent checkpoints need prompt L0 compaction and manifest refreshes.
