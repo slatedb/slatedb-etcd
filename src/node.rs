@@ -1076,6 +1076,8 @@ impl Node {
                 )?;
             }
             Event::PeerBatch(messages, bytes, response) => {
+                // As for `Event::Step`: a transfer can come before the tick after a membership change.
+                self.check_replica()?;
                 if let Some(first) = messages.first() {
                     self.links.received(first.from, bytes);
                 }
