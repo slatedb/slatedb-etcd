@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use tonic::Code;
 
 pub const KEY: &[u8] = b"etcd/members";
+/// The row of the observers and their removed IDs. It stays apart from `KEY`, so a build without
+/// observers never reads or rewrites it, and the members row stays the same bytes for every
+/// build. See `Store::observers`.
+pub const OBSERVERS_KEY: &[u8] = b"etcd/observers";
 
 /// etcd's default for `--max-learners`.
 pub const DEFAULT_MAX_LEARNERS: u32 = 1;
@@ -19,11 +23,24 @@ pub struct Store {
     pub removed: BTreeSet<u64>,
     /// Observers: read replicas outside the Raft configuration. They follow the committed log
     /// from other members and never vote, so `conf` leaves them out. MemberList shows them as
-    /// learners. A row without observers omits the field, so it stays byte-identical to rows
-    /// that earlier builds wrote; a build without observers can never apply an entry that adds
-    /// one, because it does not know the command (apply stops there).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// learners. They are stored in their own row, `OBSERVERS_KEY`, never in the members row:
+    /// a build without observers can recover from a checkpoint that has them without dropping
+    /// them on its next members write, and it fails to decode an entry that changes them (apply
+    /// stops there instead of diverging). Apply checks of member commands do not read them, so
+    /// every build reaches the same result for those commands. See `validate`.
+    #[serde(skip)]
     pub observers: BTreeMap<u64, Member>,
+    /// The IDs of removed observers. They are never reused.
+    #[serde(skip)]
+    pub removed_observers: BTreeSet<u64>,
+}
+
+/// The stored form of `Store::observers`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObserversRow {
+    pub observers: BTreeMap<u64, Member>,
+    pub removed: BTreeSet<u64>,
 }
 
 /// The payload of a `SeedMembers` entry. See `state::cluster`.
@@ -80,6 +97,7 @@ impl Store {
                 .collect(),
             removed: BTreeSet::new(),
             observers: BTreeMap::new(),
+            removed_observers: BTreeSet::new(),
         }
     }
 
@@ -129,8 +147,10 @@ impl Store {
         ))
     }
 
-    /// Check `request` against this membership. A member add may leave at most `max_learners`
-    /// learners.
+    /// Check `request` at apply, against this membership. A member add may leave at most
+    /// `max_learners` learners. Checks of member commands read only the members row, which
+    /// every build stores the same way, so every member reaches the same result; the leader
+    /// also checks them against the observers before it proposes (`validate_proposal`).
     pub fn validate(&self, request: &Command, max_learners: u32) -> Result<(), KvError> {
         let missing = || KvError::new(Code::NotFound, "member not found");
         match request {
@@ -139,10 +159,10 @@ impl Store {
                 self.members.get(id).ok_or_else(missing)?;
             }
             Command::Add(member) => {
-                if self.known(member.id) {
+                if self.members.contains_key(&member.id) || self.removed.contains(&member.id) {
                     return Err(KvError::new(Code::AlreadyExists, "member ID already exist"));
                 }
-                self.check_urls(member.id, &member.peer_ur_ls)?;
+                self.check_urls(member.id, &member.peer_ur_ls, false)?;
                 let learners = self.members.values().filter(|m| m.is_learner).count();
                 if member.is_learner && learners >= max_learners as usize {
                     return Err(KvError::new(
@@ -164,13 +184,7 @@ impl Store {
             }
             Command::Update(r) => {
                 self.members.get(&r.id).ok_or_else(missing)?;
-                self.check_urls(r.id, &r.peer_ur_ls)?;
-            }
-            Command::Promote(id) if self.observers.contains_key(id) => {
-                return Err(KvError::new(
-                    Code::FailedPrecondition,
-                    "an observer cannot be promoted",
-                ));
+                self.check_urls(r.id, &r.peer_ur_ls, false)?;
             }
             Command::Promote(id) => {
                 if !self.members.get(id).ok_or_else(missing)?.is_learner {
@@ -184,7 +198,7 @@ impl Store {
                 if self.known(member.id) {
                     return Err(KvError::new(Code::AlreadyExists, "member ID already exist"));
                 }
-                self.check_urls(member.id, &member.peer_ur_ls)?;
+                self.check_urls(member.id, &member.peer_ur_ls, true)?;
                 if self.observers.len() >= *max as usize {
                     return Err(KvError::new(
                         Code::FailedPrecondition,
@@ -199,11 +213,34 @@ impl Store {
         Ok(())
     }
 
-    /// Whether `id` names a member, an observer, or a removed member.
+    /// Check `request` on the leader before it proposes it: `validate`, and for member commands
+    /// also against the observers, which apply does not read.
+    pub fn validate_proposal(&self, request: &Command, max_learners: u32) -> Result<(), KvError> {
+        match request {
+            Command::Add(member) if self.known(member.id) => {
+                return Err(KvError::new(Code::AlreadyExists, "member ID already exist"));
+            }
+            Command::Add(member) => self.check_urls(member.id, &member.peer_ur_ls, true)?,
+            Command::Update(r) if self.members.contains_key(&r.id) => {
+                self.check_urls(r.id, &r.peer_ur_ls, true)?
+            }
+            Command::Promote(id) if self.observers.contains_key(id) => {
+                return Err(KvError::new(
+                    Code::FailedPrecondition,
+                    "an observer cannot be promoted",
+                ));
+            }
+            _ => {}
+        }
+        self.validate(request, max_learners)
+    }
+
+    /// Whether `id` names a member, an observer, or a removed member or observer.
     fn known(&self, id: u64) -> bool {
         self.members.contains_key(&id)
             || self.observers.contains_key(&id)
             || self.removed.contains(&id)
+            || self.removed_observers.contains(&id)
     }
 
     /// The members and the observers as MemberList shows them. An observer is a learner there.
@@ -214,7 +251,27 @@ impl Store {
             .collect()
     }
 
-    fn check_urls(&self, id: u64, urls: &[String]) -> Result<(), KvError> {
+    /// The stored observers row, or `None` while there were never observers.
+    pub fn observers_row(&self) -> Option<Vec<u8>> {
+        if self.observers.is_empty() && self.removed_observers.is_empty() {
+            return None;
+        }
+        serde_json::to_vec(&ObserversRow {
+            observers: self.observers.clone(),
+            removed: self.removed_observers.clone(),
+        })
+        .ok()
+    }
+
+    /// Take the observers from their stored row.
+    pub fn set_observers(&mut self, row: ObserversRow) {
+        self.observers = row.observers;
+        self.removed_observers = row.removed;
+    }
+
+    /// Check peer URLs: well formed and not used by another member, or also by another
+    /// observer when `observers`.
+    fn check_urls(&self, id: u64, urls: &[String], observers: bool) -> Result<(), KvError> {
         if urls.is_empty() {
             return Err(KvError::new(
                 Code::InvalidArgument,
@@ -240,7 +297,7 @@ impl Store {
                 || self
                     .members
                     .values()
-                    .chain(self.observers.values())
+                    .chain(self.observers.values().filter(|_| observers))
                     .any(|m| m.id != id && m.peer_ur_ls.contains(url))
             {
                 return Err(KvError::new(
@@ -279,7 +336,7 @@ impl Store {
             }
             Command::RemoveObserver(id) => {
                 self.observers.remove(id);
-                self.removed.insert(*id);
+                self.removed_observers.insert(*id);
             }
             Command::List(_) => (),
         }
@@ -353,15 +410,25 @@ mod tests {
         }
     }
 
-    /// A row without observers is the row that earlier builds wrote, and their rows decode.
+    /// The members row never holds observers: it is the same bytes with or without them, and
+    /// rows of earlier builds decode. The observers have their own row.
     #[test]
-    fn a_row_without_observers_is_unchanged() {
-        let store = three();
+    fn observers_stay_out_of_the_members_row() {
+        let mut store = three();
         let row = serde_json::to_string(&store).unwrap();
-        assert!(!row.contains("observers"), "{row}");
+        assert!(store.observers_row().is_none());
+        store.apply(&add(9, 9, 1));
+        assert_eq!(serde_json::to_string(&store).unwrap(), row);
         let decoded: Store = serde_json::from_str(&row).unwrap();
         assert!(decoded.observers.is_empty());
-        assert_eq!(decoded.members.len(), 3);
+        let observers: ObserversRow =
+            serde_json::from_slice(&store.observers_row().unwrap()).unwrap();
+        assert_eq!(observers.observers.len(), 1);
+        // An unknown field in the observers row is corrupt data, not something to skip.
+        assert!(
+            serde_json::from_str::<ObserversRow>(r#"{"observers":{},"removed":[],"other":1}"#)
+                .is_err()
+        );
     }
 
     /// An observer is listed as a learner but stays out of the Raft configuration.
@@ -379,9 +446,6 @@ mod tests {
             .map(|m| (m.id, m.is_learner))
             .collect();
         assert_eq!(listed, [(1, false), (2, false), (3, false), (9, true)]);
-        let row = serde_json::to_string(&store).unwrap();
-        let decoded: Store = serde_json::from_str(&row).unwrap();
-        assert_eq!(decoded.observers.len(), 1);
     }
 
     #[test]
@@ -398,7 +462,7 @@ mod tests {
             code(store.validate(&add(10, 10, 1), DEFAULT_MAX_LEARNERS)),
             Code::FailedPrecondition as i32
         );
-        // IDs and peer URLs are unique across members and observers.
+        // An observer's ID and peer URLs are unique across members and observers.
         for request in [add(2, 10, 5), add(9, 10, 5), add(10, 9, 5), add(10, 1, 5)] {
             assert_eq!(
                 code(store.validate(&request, DEFAULT_MAX_LEARNERS)),
@@ -407,11 +471,7 @@ mod tests {
             );
         }
         assert_eq!(
-            code(store.validate(&Command::Add(member(10, 9)), 5)),
-            Code::AlreadyExists as i32
-        );
-        assert_eq!(
-            code(store.validate(&Command::Promote(9), DEFAULT_MAX_LEARNERS)),
+            code(store.validate_proposal(&Command::Promote(9), DEFAULT_MAX_LEARNERS)),
             Code::FailedPrecondition as i32
         );
         assert_eq!(
@@ -426,6 +486,43 @@ mod tests {
         assert!(store.observers.is_empty());
         assert_eq!(
             code(store.validate(&add(9, 11, 5), DEFAULT_MAX_LEARNERS)),
+            Code::AlreadyExists as i32
+        );
+        assert_eq!(
+            code(store.validate_proposal(&Command::Add(member(9, 12)), 5)),
+            Code::AlreadyExists as i32
+        );
+    }
+
+    /// Apply checks of member commands read only the members row, so a build without observers
+    /// (which does not know them) and this build reach the same result for every member
+    /// command. Only the leader's proposal check refuses a member at an observer's peer URL.
+    #[test]
+    fn member_commands_apply_the_same_with_or_without_observers() {
+        let mut with = three();
+        with.apply(&add(9, 9, 1));
+        let without: Store = serde_json::from_slice(&serde_json::to_vec(&with).unwrap()).unwrap();
+        let requests = [
+            Command::Add(member(10, 9)),
+            Command::Add(member(10, 10)),
+            Command::Update(MemberUpdateRequest {
+                id: 2,
+                peer_ur_ls: vec!["http://127.0.0.1:9".into()],
+            }),
+            Command::Promote(9),
+            Command::Remove(9),
+        ];
+        for request in &requests {
+            assert_eq!(
+                with.validate(request, 5).map_err(|e| e.code),
+                without.validate(request, 5).map_err(|e| e.code),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            with.validate_proposal(&Command::Add(member(10, 9)), 5)
+                .unwrap_err()
+                .code,
             Code::AlreadyExists as i32
         );
     }
