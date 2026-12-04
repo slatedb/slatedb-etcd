@@ -762,7 +762,7 @@ mod tests {
         }
         let applied = node.state.applied;
         let source = node.tail_source().unwrap();
-        let crate::node::Tail::Entries(entries) = source.read(1, usize::MAX) else {
+        let crate::node::Tail::Entries { entries, .. } = source.read(1, usize::MAX) else {
             panic!("the ring lost its first entries");
         };
         assert_eq!(entries.last().unwrap().index, applied);

@@ -586,8 +586,7 @@ impl Node {
             log: ready::pipeline::LogPipeline::new(),
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
-            tail: (options.max_observers > 0)
-                .then(|| std::sync::Arc::new(TailSource::new(tail::DEFAULT_RING_BYTES))),
+            tail: None,
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,
@@ -623,6 +622,16 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
+        if node.options.max_observers > 0 {
+            // The ring starts empty above the recovered index: it serves nothing at or below it.
+            let applied = node.state.applied;
+            let term = node.raw.raft.raft_log.term(applied).unwrap_or(0);
+            node.tail = Some(std::sync::Arc::new(TailSource::new(
+                tail::DEFAULT_RING_BYTES,
+                applied,
+                term,
+            )));
+        }
         Ok(node)
     }
 
