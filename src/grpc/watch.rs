@@ -32,7 +32,58 @@ struct Watcher {
     progress: tokio::time::Instant,
 }
 
-type Output = mpsc::Sender<Result<WatchResponse, Status>>;
+/// A response that waits for the gRPC encoder, with its share of the output budget.
+type Queued = (
+    Result<WatchResponse, Status>,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
+
+/// Responses that a stream holds for the gRPC encoder. A turn of the encoder takes every
+/// response that waits, so a deeper queue gives bigger writes and fewer wakeups of the
+/// connection task. Bytes bound the queue; one response larger than the budget still goes.
+const OUTPUT_DEPTH: usize = 1024;
+const OUTPUT_BYTES: usize = 4 << 20;
+
+/// The sending side of a stream's responses.
+#[derive(Clone)]
+struct Output {
+    tx: mpsc::Sender<Queued>,
+    budget: Arc<tokio::sync::Semaphore>,
+}
+
+impl Output {
+    fn new() -> (Self, mpsc::Receiver<Queued>) {
+        let (tx, rx) = mpsc::channel(OUTPUT_DEPTH);
+        let budget = Arc::new(tokio::sync::Semaphore::new(OUTPUT_BYTES));
+        (Self { tx, budget }, rx)
+    }
+
+    async fn send(
+        &self,
+        item: Result<WatchResponse, Status>,
+    ) -> Result<(), mpsc::error::SendError<Queued>> {
+        let size = item.as_ref().map_or(0, |response| response.encoded_len());
+        let permit = match size.min(OUTPUT_BYTES) {
+            0 => None,
+            size => self
+                .budget
+                .clone()
+                .acquire_many_owned(size as u32)
+                .await
+                .ok(),
+        };
+        self.tx.send((item, permit)).await
+    }
+
+    async fn closed(&self) {
+        self.tx.closed().await
+    }
+}
+
+/// Release a response's share of the output budget as the encoder takes it.
+fn encoded(queued: Queued) -> Result<WatchResponse, Status> {
+    queued.0
+}
 
 /// A create request with its decision. An empty `reason` creates the watcher.
 struct Create {
@@ -1328,7 +1379,10 @@ async fn send_events(
 
 #[tonic::async_trait]
 impl Watch for Service {
-    type WatchStream = ReceiverStream<Result<WatchResponse, Status>>;
+    type WatchStream = tokio_stream::adapters::Map<
+        ReceiverStream<Queued>,
+        fn(Queued) -> Result<WatchResponse, Status>,
+    >;
     async fn watch(
         &self,
         request: Request<tonic::Streaming<WatchRequest>>,
@@ -1340,7 +1394,7 @@ impl Watch for Service {
         let credentials = credentials(&request);
         let require_leader = request.metadata().contains_key("hasleader");
         let service = self.clone();
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = Output::new();
         tokio::spawn(async move {
             if let Err(error) = service
                 .watch_stream(
@@ -1355,7 +1409,11 @@ impl Watch for Service {
                 let _ = tx.send(Err(error)).await;
             }
         });
-        Ok(Response::new(ReceiverStream::new(rx)))
+        let encode: fn(Queued) -> Result<WatchResponse, Status> = encoded;
+        Ok(Response::new(tokio_stream::StreamExt::map(
+            ReceiverStream::new(rx),
+            encode,
+        )))
     }
 }
 
@@ -1368,7 +1426,7 @@ mod tests {
         _dir: tempfile::TempDir,
         state: StateMachine,
         feed: Arc<watch::Sender<FeedState>>,
-        output: mpsc::Receiver<Result<WatchResponse, Status>>,
+        output: mpsc::Receiver<Queued>,
         stream: Stream,
     }
 
@@ -1390,7 +1448,7 @@ mod tests {
             state.watch_capture = Some(Default::default());
             let (feed, changes) = watch::channel(feed_state(&state));
             let feed = Arc::new(feed);
-            let (tx, output) = mpsc::channel(1024);
+            let (tx, output) = Output::new();
             let stream = Stream::new(
                 tx,
                 false,
@@ -1447,13 +1505,13 @@ mod tests {
         async fn watch(&mut self, request: WatchCreateRequest) {
             self.stream.create(request).await.unwrap();
             self.stream.settle().await.unwrap();
-            let created = self.output.recv().await.unwrap().unwrap();
+            let created = self.output.recv().await.unwrap().0.unwrap();
             assert!(created.created && !created.canceled);
         }
 
         fn responses(&mut self) -> Vec<WatchResponse> {
             let mut responses = vec![];
-            while let Ok(response) = self.output.try_recv() {
+            while let Ok((response, _)) = self.output.try_recv() {
                 responses.push(response.unwrap());
             }
             responses

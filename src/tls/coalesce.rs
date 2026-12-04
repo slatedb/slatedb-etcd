@@ -23,7 +23,7 @@ use std::task::{ready, Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Bytes that `Coalesce` can hold before it writes them to the socket.
-pub(crate) const PENDING_LIMIT: usize = 8 * 1024;
+pub(crate) const PENDING_LIMIT: usize = 64 * 1024;
 
 pub(crate) struct Coalesce<T> {
     inner: T,
