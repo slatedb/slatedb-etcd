@@ -772,18 +772,20 @@ impl Node {
         self.campaign_alone()?;
         loop {
             let mut step_responses = vec![];
+            let iteration = Instant::now();
+            let mut branch = "none";
             tokio::select! {
                 _ = tokio::time::sleep_until(
                     self.compact_ready_at.unwrap_or_else(Instant::now).into()
                 ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
-                _ = raft_ticks.tick() => self.tick_raft()?,
-                _ = ticks.tick() => self.tick()?,
-                persisted = self.log_worker.next() => { self.complete_log(persisted?)?; }
+                _ = raft_ticks.tick() => { branch = "raft_tick"; self.tick_raft()? }
+                _ = ticks.tick() => { branch = "tick"; self.tick()? }
+                persisted = self.log_worker.next() => { branch = "log"; self.complete_log(persisted?)?; }
                 _ = self.compact_plan.changed() => {}
                 target = self.compaction.next(), if self.compaction.active() => {
                     self.finish_compaction_flush(target?)?;
                 }
-                completed = self.worker.next() => { self.complete_apply(completed?)?; }
+                completed = self.worker.next() => { branch = "apply"; self.complete_apply(completed?)?; }
                 event = shared::next(&mut self.writer) => {
                     if let shared::WriterEvent::Failed(error) = event {
                         return Err(error);
@@ -795,6 +797,7 @@ impl Node {
                 }
                 event = events.recv() => {
                     let Some(event) = event else { return Ok(()); };
+                    branch = "events";
                     let peer = matches!(
                         event,
                         Event::PeerFrame(..) | Event::Step(..) | Event::NetworkResult { .. }
@@ -816,6 +819,7 @@ impl Node {
                 }
                 // A closed peer queue disables this branch. Batch frames like client events.
                 Some(event) = peers.recv() => {
+                    branch = "peers";
                     self.handle(event, &mut step_responses).await?;
                     for _ in 0..63 {
                         let Ok(event) = peers.try_recv() else { break; };
@@ -824,7 +828,14 @@ impl Node {
                 }
             }
             self.log.add_peer_waiters(step_responses);
+            let handled = iteration.elapsed();
             self.drive_ready().await?;
+            let total = iteration.elapsed();
+            if total >= Duration::from_millis(100) {
+                tracing::info!(target: "s3r", branch, handle_ms = handled.as_millis(),
+                    total_ms = total.as_millis(), peers_queued = peers.len(),
+                    events_queued = events.len(), "slow node loop iteration");
+            }
             self.sync_lease_deadlines();
             self.expire_pending();
             self.finish_revision_waiters();
@@ -835,6 +846,25 @@ impl Node {
                 self.raw.raft.leader_id,
             );
             if role != old_role {
+                if old_role.0 == raft::StateRole::Leader {
+                    let progress: Vec<String> = self
+                        .raw
+                        .raft
+                        .prs()
+                        .iter()
+                        .map(|(id, pr)| {
+                            format!(
+                                "{id}:match={} next={} state={:?} active={} paused={} inflight_full={}",
+                                pr.matched, pr.next_idx, pr.state, pr.recent_active,
+                                pr.is_paused(), pr.ins.full()
+                            )
+                        })
+                        .collect();
+                    tracing::info!(target: "s3r", peers_queued = peers.len(),
+                        events_queued = events.len(), last = self.raw.raft.raft_log.last_index(),
+                        committed = self.raw.raft.raft_log.committed, ?progress,
+                        "leader stepped down");
+                }
                 self.sync_writer();
                 self.publish_watch(None);
                 self.publish_local_reads();
