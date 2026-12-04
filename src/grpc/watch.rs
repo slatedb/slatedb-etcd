@@ -452,7 +452,13 @@ impl Stream {
                         break 'chunks;
                     }
                     let watcher = &self.watchers[&id];
+                    // Above the compact revision the event needs its stored previous value; at
+                    // or below it, `select` omits `prev_kv` and reads nothing.
+                    let compacted = view
+                        .as_ref()
+                        .is_some_and(|(state, _)| *revision <= state.view.compact_revision);
                     if watcher.request.prev_kv
+                        && !compacted
                         && !carry.failed.is_empty()
                         && journal.events.iter().any(|event| {
                             takes(&watcher.request, event)
@@ -1213,7 +1219,13 @@ impl Stream {
             },
         };
         if canceled {
-            let header = self.current(false)?.header(self.position);
+            // A carried group may have sent this watcher events above `position`; the header
+            // covers them.
+            let revision = self
+                .carry
+                .as_ref()
+                .map_or(self.position, |carry| self.position.max(carry.last));
+            let header = self.current(false)?.header(revision);
             send(
                 &self.tx,
                 WatchResponse {
@@ -2234,6 +2246,12 @@ mod tests {
         let turn = f.events();
         assert!(turn.len() < 16, "one turn sent every response");
         assert!(f.stream.carry.is_some() && !f.stream.unsynced());
+        // A Cancel of a watcher that got the first turn has a header at or above its event.
+        let (served, _, _) = turn[0];
+        f.stream.cancel(served).await.unwrap();
+        let canceled = f.responses();
+        assert!(canceled[0].canceled);
+        assert!(canceled[0].header.unwrap().revision >= revision);
         while f.stream.carry.is_some() {
             f.stream.carry_on(&mut receiver).await.unwrap();
             assert!(!f.stream.unsynced());
