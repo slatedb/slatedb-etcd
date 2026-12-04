@@ -585,14 +585,18 @@ async fn run_flow(
     let mut snapshot: Option<Message> = None;
     let mut sequence = 0_u64;
     // The batches that ask for a Receipt, in order: sequence, when it was built, and the
-    // messages sent up to it.
-    let mut confirms: VecDeque<(u64, Instant, usize)> = VecDeque::new();
+    // messages and bytes sent up to it.
+    let mut confirms: VecDeque<(u64, Instant, usize, u64)> = VecDeque::new();
     let mut last_probe = Instant::now() - PROBE_INTERVAL;
     // When the sender took the last Receipt. The next one is due no earlier than from then.
     let mut last_receipt = Instant::now();
     let mut healthy = false;
     // Messages sent, and messages up to the last Receipt. A failure counts the rest as lost.
     let (mut sent_messages, mut confirmed_messages) = (0_usize, 0_usize);
+    // Bytes sent, and bytes up to the last Receipt. As on the old stream, the sender takes no
+    // message while `BYTE_TARGET` bytes wait for a Receipt, so a slow peer leaves the backlog in
+    // the link's queue instead of the stream.
+    let (mut sent_bytes, mut confirmed_bytes) = (0_u64, 0_u64);
     // Bytes sent since the last batch that asked for a Receipt.
     let mut unasked_bytes = 0_usize;
     // A batch that waits for room in the stream. The sender takes no message meanwhile, so the
@@ -606,7 +610,8 @@ async fn run_flow(
             // a Receipt before a snapshot.
             let wants_snapshot_confirm =
                 snapshot.is_some() && confirms.back().map(|c| c.0) != Some(sequence);
-            if held.is_none() && (carry.is_some() || wants_snapshot_confirm) {
+            let room = sent_bytes - confirmed_bytes < BYTE_TARGET as u64;
+            if held.is_none() && ((carry.is_some() && room) || wants_snapshot_confirm) {
                 let mut batch = Batch { sequence: 0, messages: Vec::new(), confirm: false };
                 let mut bytes = 0;
                 let mut count = 0;
@@ -628,7 +633,10 @@ async fn run_flow(
                     bytes += payload.len();
                     batch.messages.push(payload);
                     count += 1;
-                    if bytes >= BATCH_BYTES || count >= BATCH_MESSAGES {
+                    if bytes >= BATCH_BYTES
+                        || count >= BATCH_MESSAGES
+                        || sent_bytes - confirmed_bytes + bytes as u64 >= BYTE_TARGET as u64
+                    {
                         break;
                     }
                     next = messages.try_recv().ok();
@@ -640,16 +648,18 @@ async fn run_flow(
                 let probe = (!healthy && confirms.is_empty())
                     || (confirms.is_empty() && now - last_probe >= PROBE_INTERVAL)
                     || snapshot.is_some()
-                    || unasked_bytes + bytes >= BATCH_BYTES;
+                    || unasked_bytes + bytes >= BATCH_BYTES
+                    || sent_bytes - confirmed_bytes + bytes as u64 >= BYTE_TARGET as u64;
                 // An empty batch only asks for the Receipt before a snapshot.
                 if !batch.messages.is_empty() || probe {
                     sequence = sequence.checked_add(1).context("peer sequence exhausted")?;
                     batch.sequence = sequence;
                     batch.confirm = probe;
                     sent_messages += count;
+                    sent_bytes += bytes as u64;
                     unasked_bytes += bytes;
                     if probe {
-                        confirms.push_back((sequence, now, sent_messages));
+                        confirms.push_back((sequence, now, sent_messages, sent_bytes));
                         last_probe = now;
                         unasked_bytes = 0;
                     }
@@ -672,7 +682,7 @@ async fn run_flow(
             // that takes no batch fails too.
             let receipt_since = confirms
                 .front()
-                .map(|&(probe, sent, _)| taken.since(probe, sent).max(last_receipt));
+                .map(|&(probe, sent, _, _)| taken.since(probe, sent).max(last_receipt));
             let since = match (receipt_since, &held) {
                 (Some(receipt), Some((_, at, _))) => Some(receipt.min(*at)),
                 (Some(receipt), None) => Some(receipt),
@@ -689,12 +699,13 @@ async fn run_flow(
                         }
                         receipt => receipt?.context("peer stream closed")?,
                     };
-                    let (expected, sent_at, covered) =
+                    let (expected, sent_at, covered, covered_bytes) =
                         confirms.pop_front().context("unexpected peer receipt")?;
                     ensure!(receipt.sequence == expected, "peer receipt is out of order");
                     last_receipt = Instant::now();
                     traffic.observe_rtt(peer, last_receipt - sent_at);
                     confirmed_messages = covered;
+                    confirmed_bytes = covered_bytes;
                     if !healthy {
                         report(events, peer, false, true).await;
                         healthy = true;
@@ -713,7 +724,8 @@ async fn run_flow(
                     traffic.sent.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 // A carried message waits for room in the stream; take no other one meanwhile.
-                message = messages.recv(), if held.is_none() && carry.is_none() && snapshot.is_none() => {
+                message = messages.recv(), if held.is_none() && carry.is_none() && snapshot.is_none()
+                    && sent_bytes - confirmed_bytes < BYTE_TARGET as u64 => {
                     let Some(message) = message else { return Ok(()); };
                     carry = Some(message);
                 }

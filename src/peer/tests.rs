@@ -1288,6 +1288,116 @@ async fn flow_keeps_a_slow_link_that_makes_progress() {
     let _ = server.await;
 }
 
+/// A slow peer: it reads every batch at once and counts the payload bytes, but holds each
+/// requested Receipt after the first until the gate opens.
+struct GatedPeer(
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::watch::Receiver<bool>,
+);
+
+#[tonic::async_trait]
+impl Transport for GatedPeer {
+    type ExchangeStream = ReceiverStream<Result<Receipt, Status>>;
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn exchange(
+        &self,
+        _: Request<tonic::Streaming<Frame>>,
+    ) -> Result<Response<Self::ExchangeStream>, Status> {
+        Err(Status::unimplemented("gated peer"))
+    }
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let mut incoming = request.into_inner();
+        let bytes = self.0.clone();
+        let mut gate = self.1.clone();
+        let (responses, stream) = mpsc::channel(256);
+        tokio::spawn(async move {
+            let mut held = VecDeque::new();
+            let mut first = true;
+            loop {
+                tokio::select! {
+                    batch = incoming.message() => {
+                        let Ok(Some(batch)) = batch else { return; };
+                        let size: usize = batch.messages.iter().map(Vec::len).sum();
+                        bytes.fetch_add(size, std::sync::atomic::Ordering::SeqCst);
+                        if batch.confirm {
+                            held.push_back(batch.sequence);
+                        }
+                    }
+                    _ = gate.changed() => {}
+                }
+                while (first || *gate.borrow()) && !held.is_empty() {
+                    first = false;
+                    let sequence = held.pop_front().unwrap();
+                    let _ = responses.send(Ok(Receipt { sequence })).await;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+}
+
+/// A peer that takes batches but holds their Receipts gets at most about `BYTE_TARGET` bytes:
+/// the rest waits in the link's queue, as on the old stream. Its Receipts release the backlog.
+#[tokio::test]
+async fn flow_stops_at_the_byte_budget_of_a_slow_peer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let router = axum::Router::new().route_service(
+        "/slatedb.peer.Transport/Flow",
+        TransportServer::new(GatedPeer(delivered.clone(), gate)),
+    );
+    let server = tokio::spawn(crate::tls::serve(listener, router, None));
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    let sender = flow_sender(address, queue, events);
+    messages.send(message(false)).await.unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    // 36 MiB, well within the 64 batches of the stream.
+    let size = 768 * 1024;
+    for _ in 0..48 {
+        messages.send(append(size)).await.unwrap();
+    }
+    // Wait for the batches up to the budget, then give the sender time to cross it.
+    let floor = BYTE_TARGET - 2 * size;
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < floor {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the sender stopped below the budget");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let held = delivered.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (floor..BYTE_TARGET + BATCH_BYTES + size).contains(&held),
+        "a slow peer took {held} bytes"
+    );
+    assert!(messages.capacity() < 256 - 16, "{}", messages.capacity());
+    open.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < 48 * size {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Receipts did not release the backlog");
+    assert!(
+        completed.try_recv().is_err(),
+        "the sender reported a failure"
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
 /// Each Receipt gives the next outstanding one a full progress timeout: two probes that left
 /// together keep the stream when the node answers them 1.2 s apart, and the stream still fails
 /// when the second answer does not come.

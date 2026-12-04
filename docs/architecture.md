@@ -390,7 +390,9 @@ The sender discards the old queue and reports any pending snapshot failure befor
 The `Flow` stream replaces this exchange between members of this version. A frame carries the
 messages that wait in the link queue, at most 256. Several messages stay within 1 MiB; a single
 larger message travels alone, up to the frame limit. The receiver steps a frame in one owner event.
-The sender queues at most 64 frames for the stream and holds one more. The receiver admits at most
+The sender queues at most 64 frames for the stream and holds one more. Like the exchange, it takes
+no message from the link queue while 16 MiB of sent frames wait for a Receipt, a target that one
+frame can cross, so a slow peer leaves its backlog in the link queue. The receiver admits at most
 64 frames before the owner takes them, and targets 16 MiB, which one frame can cross. Raft needs no
 receipt for each message, so the sender asks for one only on the first batch, about once a second as
 a probe, after each MiB of batches, and before a snapshot. Several requests can be outstanding; each
