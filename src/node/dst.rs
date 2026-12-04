@@ -100,6 +100,13 @@ struct Simulation {
     base_checks: u64,
     /// The `--quota-backend-bytes` value of each member. Zero selects 2 GiB.
     quotas: BTreeMap<u64, i64>,
+    /// The observer, outside the Raft configuration. See `Simulation::with_observer`.
+    observer: Option<u64>,
+    /// The voters keep a tail for observers.
+    allow_observers: bool,
+    /// The observer's ReadIndex requests, and the leader replies that wait for delivery.
+    observer_reads: Option<mpsc::UnboundedReceiver<Message>>,
+    observer_replies: Vec<(u64, oneshot::Receiver<Message>)>,
     /// The number of voters.
     members: u64,
     /// The `--overlay-max-bytes` value of members 1 and 2. Member 3 has a quarter of it.
@@ -232,6 +239,10 @@ impl Simulation {
             view_checks: 0,
             base_checks: 0,
             quotas,
+            observer: None,
+            allow_observers: false,
+            observer_reads: None,
+            observer_replies: vec![],
             members,
             overlay_max_bytes,
             processes: BTreeMap::new(),
@@ -286,11 +297,16 @@ impl Simulation {
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
                 max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
-                max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
-                observer_tail_bytes: crate::node::DEFAULT_OBSERVER_TAIL_BYTES,
+                max_observers: if self.allow_observers {
+                    1
+                } else {
+                    crate::cluster::DEFAULT_MAX_OBSERVERS
+                },
+                // A small tail, so the observer also starts again from records.
+                observer_tail_bytes: 1024,
                 replica: false,
-                observer: false,
-                join: self.joining == Some(id),
+                observer: self.observer == Some(id),
+                join: self.joining == Some(id) || self.observer == Some(id),
                 quota_bytes: flag,
                 quota_warning_fraction: 0.0,
                 auto_compaction: None,
@@ -298,6 +314,7 @@ impl Simulation {
                 cluster_id: "dst".into(),
                 dir: self.root.path().join(id.to_string()),
                 peers: (1..=self.members)
+                    .chain(self.observer.filter(|&observer| observer == id))
                     .map(|n| (n, format!("127.0.0.1:{n}")))
                     .collect(),
                 // Members truncate often, so a lagging member needs a format 6 snapshot.
@@ -644,7 +661,8 @@ impl Simulation {
             let election = node.raw.raft.election_timeout();
             node.raw
                 .raft
-                .set_randomized_election_timeout(election + id as usize * step);
+                // An observer never campaigns; any timeout in range does.
+                .set_randomized_election_timeout(election + id.min(self.members) as usize * step);
             node.tick_raft().unwrap();
             // The shared leader serves a demand for a base at each tick, as `tick_shared` does.
             node.certify_base().unwrap();
@@ -1765,5 +1783,345 @@ async fn auto_compaction_waits_for_pending_removal() {
             );
         }
         sim.assert_acknowledged(id).await;
+    }
+}
+
+/// The observer's ID in the simulation.
+const OBSERVER: u64 = 9;
+
+impl Simulation {
+    /// Three voters that keep a tail for observers, and an observer that starts from a voter's
+    /// base checkpoint. The simulation plays the observer task: see `observe`.
+    async fn with_observer(seed: u64) -> Self {
+        let mut sim = Self::build(
+            seed,
+            BTreeMap::new(),
+            true,
+            3,
+            1 << 30,
+            RaftTiming::default(),
+        )
+        .await;
+        sim.allow_observers = true;
+        // The voters started without a tail. Start them again with one.
+        for id in 1..=sim.members {
+            sim.stop(id);
+            sim.start(id).await;
+        }
+        sim.messages.clear();
+        for _ in 0..100 {
+            if sim.leader().is_some() {
+                break;
+            }
+            sim.settle(1).await;
+        }
+        assert!(sim.leader().is_some(), "seed {seed}: no leader");
+        sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
+        let leader = sim.leader().unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        let member = crate::proto::etcdserverpb::Member {
+            id: OBSERVER,
+            peer_ur_ls: vec![format!("http://127.0.0.1:{OBSERVER}")],
+            ..Default::default()
+        };
+        sim.nodes
+            .get_mut(&leader)
+            .unwrap()
+            .cluster_request(
+                crate::cluster::Command::AddObserver { member, max: 0 },
+                Default::default(),
+                tx,
+            )
+            .unwrap();
+        sim.drive().await;
+        let mut added = false;
+        for _ in 0..300 {
+            sim.deliver(false).await;
+            if let Ok(result) = rx.try_recv() {
+                let outcome: Outcome<Value> = serde_json::from_value(result.unwrap()).unwrap();
+                outcome.result.unwrap();
+                added = true;
+                break;
+            }
+        }
+        assert!(added, "seed {seed}: the observer was not added");
+        sim.write(2).await;
+        let mut writers = BTreeMap::new();
+        sim.publish_view(&mut writers).await;
+        sim.settle(10).await;
+        sim.observer = Some(OBSERVER);
+        sim.start(OBSERVER).await;
+        sim.observer_reads = sim.nodes.get_mut(&OBSERVER).unwrap().observer_reads();
+        for _ in 0..100 {
+            sim.observe(false).await;
+            if sim.nodes[&OBSERVER].raw.raft.raft_log.last_index() > 0 {
+                break;
+            }
+        }
+        assert!(
+            sim.nodes[&OBSERVER].raw.raft.raft_log.last_index() > 0,
+            "seed {seed}: the observer did not start"
+        );
+        sim
+    }
+
+    /// One step of the observer task: carry its ReadIndex requests to the leader it knows and
+    /// the replies back, then tail from a random voter (or start again from its base record
+    /// when the voter no longer holds the next entry), as `crate::observer` does over HTTP.
+    /// With `faults`, requests and replies can be lost.
+    async fn observe(&mut self, faults: bool) {
+        let Some(id) = self.observer else {
+            return;
+        };
+        if !self.nodes.contains_key(&id) {
+            return;
+        }
+        let mut requests = vec![];
+        if let Some(reads) = &mut self.observer_reads {
+            while let Ok(request) = reads.try_recv() {
+                requests.push(request);
+            }
+        }
+        for mut request in requests {
+            let leader = self.nodes[&id].raw.raft.leader_id;
+            if (faults && self.choose(10) == 0) || Some(leader) == self.isolated {
+                continue;
+            }
+            let Some(node) = self.nodes.get_mut(&leader) else {
+                continue;
+            };
+            request.from = id;
+            request.to = leader;
+            let (tx, rx) = oneshot::channel();
+            node.observer_read_index(request, tx);
+            self.observer_replies.push((leader, rx));
+            self.trace.push(format!("observer read index {leader}"));
+        }
+        self.drive().await;
+        let mut waiting = vec![];
+        for (leader, mut rx) in std::mem::take(&mut self.observer_replies) {
+            match rx.try_recv() {
+                Ok(mut reply) => {
+                    if faults && self.choose(10) == 0 {
+                        continue;
+                    }
+                    let node = &self.nodes[&id];
+                    reply.from = leader;
+                    reply.to = id;
+                    reply.term = node.raw.raft.term;
+                    self.trace
+                        .push(format!("observer read proof {}", reply.index));
+                    self.step_observer(reply).await;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => waiting.push((leader, rx)),
+                Err(oneshot::error::TryRecvError::Closed) => {}
+            }
+        }
+        self.observer_replies = waiting;
+        let upstreams: Vec<u64> = (1..=self.members)
+            .filter(|voter| self.nodes.contains_key(voter) && Some(*voter) != self.isolated)
+            .collect();
+        if upstreams.is_empty() {
+            return;
+        }
+        let upstream = upstreams[self.choose(upstreams.len())];
+        let raft = &self.nodes[&id].raw.raft;
+        let last = raft.raft_log.last_index();
+        let last_term = raft.raft_log.term(last).unwrap_or(0);
+        let (term, known) = (raft.term, raft.leader_id);
+        let source = self.nodes[&upstream].tail_source().unwrap();
+        let (leader, upstream_term) = source.leader();
+        let Some(leader) = [leader, known].into_iter().find(|&leader| leader != 0) else {
+            return;
+        };
+        let tail = if last == 0 {
+            Tail::Gone { first: 0 }
+        } else {
+            source.read(last + 1, 1 << 20)
+        };
+        match tail {
+            Tail::Gone { .. } => {
+                let Some(mut message) = self.nodes[&upstream].observer_record() else {
+                    return;
+                };
+                let snapshot = message.snapshot.as_mut().unwrap();
+                let metadata = snapshot.metadata.as_mut().unwrap();
+                if metadata.index <= last {
+                    return;
+                }
+                let conf = metadata.conf_state.as_mut().unwrap();
+                if !conf.learners.contains(&id) {
+                    conf.learners.push(id);
+                }
+                let view = crate::state::transfer::ViewDescriptor::decode(&snapshot.data)
+                    .unwrap()
+                    .unwrap();
+                let source = self.nodes[&id].shared_source();
+                if source.receive(view.checkpoint().unwrap()).await.is_err() {
+                    return;
+                }
+                message.from = leader;
+                message.to = id;
+                message.term = message.term.max(term).max(metadata.term);
+                self.trace.push(format!(
+                    "observer installs {} from {upstream}",
+                    metadata.index
+                ));
+                self.step_observer(message).await;
+            }
+            Tail::Entries(entries) if !entries.is_empty() => {
+                let mut message = Message {
+                    from: leader,
+                    to: id,
+                    term: upstream_term.max(term),
+                    index: last,
+                    log_term: last_term,
+                    commit: entries.last().unwrap().index,
+                    entries,
+                    ..Default::default()
+                };
+                message.set_msg_type(MessageType::MsgAppend);
+                self.trace
+                    .push(format!("observer tail {} from {upstream}", last + 1));
+                self.step_observer(message).await;
+            }
+            Tail::Entries(_) => {}
+        }
+        if self.choose(4) == 0 {
+            self.tick(id).await;
+        }
+        self.drive().await;
+    }
+
+    async fn step_observer(&mut self, message: Message) {
+        let id = self.observer.unwrap();
+        let (tx, _rx) = oneshot::channel();
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.handle(Event::Step(message, tx), &mut vec![])
+            .await
+            .unwrap();
+        self.drive().await;
+    }
+
+    /// Start a linearizable Range of every `key-` row on member `id`. `drive` checks that the
+    /// reply holds each write acknowledged before this call.
+    async fn read_on_member(&mut self, id: u64) {
+        let (tx, rx) = oneshot::channel();
+        let request = RequestOp {
+            request: Some(Op::RequestRange(RangeRequest {
+                key: b"key-".to_vec(),
+                range_end: b"key.".to_vec(),
+                ..Default::default()
+            })),
+        };
+        self.nodes
+            .get_mut(&id)
+            .unwrap()
+            .linear_read_auth(request, None, ClientResponse::Kv(tx));
+        self.trace.push(format!("read {id}"));
+        self.reads.push(ReadRequest {
+            node: id,
+            known: self.acknowledged.clone(),
+            reply: rx,
+        });
+        self.drive().await;
+    }
+
+    /// The observer sends no Raft message to the cluster, stays out of every voter's
+    /// configuration, and its own Raft stays a follower.
+    fn assert_observer_outside(&self) {
+        let id = self.observer.unwrap();
+        assert!(
+            !self.messages.iter().any(|message| message.from == id),
+            "seed {}: the observer sent a Raft message",
+            self.seed
+        );
+        for voter in 1..=self.members {
+            if let Some(node) = self.nodes.get(&voter) {
+                let conf = node.raw.raft.prs().conf().to_conf_state();
+                assert!(
+                    !conf.voters.contains(&id) && !conf.learners.contains(&id),
+                    "seed {}: the observer is in voter {voter}'s configuration",
+                    self.seed
+                );
+            }
+        }
+        if let Some(observer) = self.nodes.get(&id) {
+            assert_eq!(observer.raw.raft.state, StateRole::Follower);
+        }
+    }
+}
+
+/// Observer reads, writes, lost and repeated messages, lost ReadIndex requests and replies, ticks,
+/// and leader transfers between voters: every observer read that completes holds each write
+/// acknowledged before it started (`drive`), the observer sends no Raft message and stays outside
+/// every configuration, and it serves a checked read at the end.
+#[tokio::test]
+async fn observer_reads_stay_linearizable_under_faults() {
+    for seed in [101, 102, 103, 104] {
+        let mut sim = Simulation::with_observer(seed).await;
+        let start = sim.read_count;
+        let mut writers = BTreeMap::new();
+        for step in 0..400 {
+            if step % 50 == 49 {
+                // The publisher's periodic checkpoints (`--view-max-age`).
+                sim.publish_view(&mut writers).await;
+            }
+            if step == 200 {
+                // The observer stops tailing while the voters write past their 1 KiB tail, and a
+                // newer checkpoint is published: the observer must start again from it.
+                sim.write(80).await;
+                sim.publish_view(&mut writers).await;
+                sim.settle(5).await;
+            }
+            match sim.choose(8) {
+                0 => sim.propose().await,
+                1 | 2 => sim.read_on_member(OBSERVER).await,
+                3 => {
+                    let id = 1 + sim.choose(3) as u64;
+                    sim.tick(id).await;
+                }
+                4 if step % 80 == 79 => {
+                    if let Some(leader) = sim.leader() {
+                        let target = 1 + (leader % 3);
+                        sim.nodes
+                            .get_mut(&leader)
+                            .unwrap()
+                            .raw
+                            .transfer_leader(target);
+                    }
+                }
+                5 | 6 => sim.observe(true).await,
+                _ => {
+                    for _ in 0..5 {
+                        sim.deliver(true).await;
+                    }
+                }
+            }
+            sim.assert_observer_outside();
+        }
+        sim.settle(30).await;
+        sim.publish_view(&mut writers).await;
+        let completed = sim.read_count;
+        sim.read_on_member(OBSERVER).await;
+        for _ in 0..400 {
+            if sim.read_count > completed && sim.reads.is_empty() {
+                break;
+            }
+            sim.observe(false).await;
+            sim.deliver(false).await;
+            if sim.choose(10) == 0 {
+                sim.settle(1).await;
+            }
+        }
+        assert!(
+            sim.read_count > completed,
+            "seed {seed}: the final observer read failed"
+        );
+        assert!(
+            sim.read_count > start + 1,
+            "seed {seed}: few reads completed"
+        );
+        sim.assert_observer_outside();
     }
 }
