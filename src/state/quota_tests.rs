@@ -206,8 +206,8 @@ async fn quota_matches_scan_across_state_changes() {
             state.applied + 1,
             &crate::maintenance::Command::Alarm(AlarmRequest {
                 action: alarm_request::AlarmAction::Deactivate as i32,
-                member_id: 0,
-                alarm: 0,
+                member_id: 1,
+                alarm: 1,
             }),
             &credentials,
         )

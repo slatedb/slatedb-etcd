@@ -451,8 +451,8 @@ The owner takes no Ready while the queue holds 64 jobs, 1024 Readys, 16 MiB of e
 deferred messages, and read contexts, or 64 MiB of snapshots. raft-rs keeps a 56-byte record for
 each Ready until `on_persist_ready`, so the Ready limit bounds that memory. Ready jobs alone do
 not fill the 64 job slots. At any limit, a leader sends no heartbeat until the log worker
-completes the job that fills the queue. One heartbeat Ready for each 100 ms tick reaches the
-Ready limit in 102 seconds. Proposals and messages also make Readys, so the limit sets no time.
+completes the job that fills the queue. One heartbeat Ready for each default 100 ms tick reaches
+the Ready limit in 102 seconds. Proposals and messages also make Readys, so the limit sets no time.
 
 Each fetch carries a cache generation. Overwrite, compaction, and snapshot replacement advance it.
 The owner discards results from old generations before they can enter the cache.
@@ -555,7 +555,7 @@ truncation. This follows etcd, where the Raft snapshot holds metadata and bbolt 
 A manual checkpoint request waits for the Raft commit index observed when the request arrived.
 It returns when the member's base covers that index. A leader sends the base record when Raft
 requests a snapshot that local storage cannot supply. The follower opens the named checkpoint.
-No data copy takes place. See [shared state](shared-state.md#install).
+The snapshot holds no database image. See [shared state](shared-state.md#install).
 The checkpoint job reads the base membership for the ConfState of the record. It scans no rows.
 A blocking worker writes and syncs each local snapshot record under a unique temporary name.
 The WAL worker renames the record and syncs its directory before it publishes the reference.
@@ -698,7 +698,8 @@ journal from the newest pinned view. That scan runs in the stream task, not on t
 One scan page serves all such watchers of the stream and contains at most 32 revisions.
 Each delivered revision advances the watcher start revision, so the feed handoff has no duplicates.
 The output channel buffers 32 responses.
-Each stream supports at most 1,024 watches.
+A stream has no watch limit, as in etcd. Watcher state grows with the watchers of the stream; the
+create queue and the output channel bound only the requests and responses in flight.
 Automatic progress uses the configured progress interval, 10 seconds by default.
 A stream check runs at that interval, or every second if shorter. It sends automatic progress and
 rechecks token expiry.
@@ -725,8 +726,12 @@ That entry sets a new generation, so an older expiry has no effect on the renewe
 Lease metadata, attached key deletion, Watch events, and the apply marker commit together.
 Followers do not expire leases from their local clocks. SlateDB TTL does not control leases.
 
-The minimum TTL is two seconds. A new leader gives each surviving lease its full granted TTL
-plus the longest election timeout, two seconds by default. etcd's Promote adds the same extension.
+The minimum TTL is etcd's `minTTL`, 1.5 election timeouts in whole ticks rounded up to seconds,
+but never below two seconds. The proposer raises a shorter grant, so apply does not depend on a
+member's flags; a leader renews a shorter stored lease for the minimum. A new leader gives each
+surviving lease its full granted TTL plus twice the election timeout, the longest randomized
+election timeout: two seconds by default. etcd's Promote adds one election timeout; the second one
+covers a follower whose randomized timeout is the longest.
 Local renewals are lost on leader change. The service does not checkpoint remaining TTL.
 A renewal is cancelled if apply reaches its proof index more than that extension after the proof.
 The old leader therefore cannot promise a deadline later than the one the next leader sets.
@@ -751,7 +756,7 @@ Membership changes use Raft configuration entries. Only one configuration change
 Apply validates the change again and produces either the new configuration or a no-op.
 The Raft owner applies that configuration before advancing its applied index.
 Each membership change triggers a checkpoint with the configuration at that snapshot's index.
-A new member receives a snapshot record that names a `view-` checkpoint. It copies no data.
+A new member receives a snapshot record that names a `view-` checkpoint, not the data.
 A new learner starts with an empty configuration and installs a membership snapshot before replay.
 Durable membership takes precedence over startup transport addresses after recovery.
 Peer updates publish the member name and client URLs through the trusted Raft transport.

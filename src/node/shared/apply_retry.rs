@@ -319,7 +319,7 @@ impl Executor {
         let mut next = 0;
         loop {
             let before = self.state.applied;
-            let rest = entries[next..].to_vec();
+            let rest = &entries[next..];
             let tried = Box::pin(apply_into(&mut self.state, rest, header, &mut replies)).await;
             let Err(error) = tried else {
                 retry.done(&self.signals);

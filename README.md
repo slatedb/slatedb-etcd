@@ -1,8 +1,9 @@
 # slatedb-etcd
 
 **An etcd v3 compatible server that keeps one copy of its state in S3.**
-Existing etcd clients work without change. Followers recover from a shared checkpoint, so they
-copy no data. The server is written in Rust with `raft-rs`, `raft-engine`, and SlateDB.
+Existing etcd clients work without change. A new follower gets a checkpoint name from the leader
+and reads the database from S3. The server is written in Rust with `raft-rs`, `raft-engine`,
+and SlateDB.
 
 > [!WARNING]
 > **Early development.** APIs, flags, and on-disk, S3, and backup formats can change in any
@@ -36,7 +37,7 @@ checkpoint of that state, under an in-memory overlay of newer writes.
 | --- | --- | --- |
 | Size storage | A bbolt database on each member's disk | One shared copy of state in S3 |
 | Free quota after NOSPACE | Compact, defragment each member, disarm | Delete, compact, disarm |
-| Recover a follower | Stream a snapshot from the leader | Open a shared checkpoint, no copy |
+| Recover a follower | Stream a snapshot from the leader | Open a shared checkpoint in S3 |
 | Embed a member | The Go embed package | The Rust API on your Tokio runtime |
 
 etcd counts unused pages of its database file toward the quota. Defragmentation blocks the member
@@ -86,6 +87,18 @@ docker compose exec k3s kubectl get nodes
 See [Kubernetes status](#kubernetes) for what we test and what is missing.
 
 [k3s]: https://k3s.io
+
+### Monitor it with Prometheus
+
+The `metrics` profile starts Prometheus and scrapes all three members every five seconds:
+
+```sh
+docker compose --profile metrics up -d
+```
+
+Open <http://127.0.0.1:9090> and query `etcd_server_has_leader`.
+The result has one series for each member. Stop the profile with `docker compose down`.
+See [Prometheus metrics](docs/metrics.md) for the available signals and example queries.
 
 ## Build from source
 

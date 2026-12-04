@@ -74,6 +74,7 @@ async fn server_routes(
         },
         refusals: std::sync::Arc::new(crate::api::Refusals::new(refused.clone())),
         prober: None,
+        replica: false,
         fault_controls: false,
     };
     let router = if old {

@@ -65,21 +65,30 @@ func TestAutoCompactionFlagsMatchEtcd(t *testing.T) {
 		{"daily", "1"},
 	} {
 		t.Run(tc.mode+"="+tc.retention, func(t *testing.T) {
-			flags := []string{"--auto-compaction-mode", tc.mode, "--auto-compaction-retention", tc.retention}
-			api, peer := "http://"+address(t), "http://"+address(t)
-			expected, refOutput := startsWith(t, reference, append([]string{"--data-dir", filepath.Join(t.TempDir(), "data"),
-				"--name", "ref", "--listen-client-urls", api, "--advertise-client-urls", api,
-				"--listen-peer-urls", peer, "--initial-advertise-peer-urls", peer,
-				"--initial-cluster", "ref=" + peer, "--log-level", "error"}, flags...)...)
-			listen := address(t)
-			// The directory name selects the S3 prefix, so each case needs a unique name.
-			dir, err := os.MkdirTemp("", "slatedb-etcd-compat-")
-			require.NoError(t, err)
-			t.Cleanup(func() { os.RemoveAll(dir) })
-			flags = append(flags, sharedStoreArgs(t, dir, nil)...)
-			actual, ourOutput := startsWith(t, binary, append([]string{"--id", "1", "--listen", listen,
-				"--peer", "1=" + listen, "--dir", filepath.Join(dir, "node")}, flags...)...)
-			require.Equal(t, expected, actual, "etcd: %s\nservice: %s", refOutput, ourOutput)
+			for attempt := 1; ; attempt++ {
+				flags := []string{"--auto-compaction-mode", tc.mode, "--auto-compaction-retention", tc.retention}
+				api, peer := "http://"+address(t), "http://"+address(t)
+				expected, refOutput := startsWith(t, reference, append([]string{"--data-dir", filepath.Join(t.TempDir(), "data"),
+					"--name", "ref", "--listen-client-urls", api, "--advertise-client-urls", api,
+					"--listen-peer-urls", peer, "--initial-advertise-peer-urls", peer,
+					"--initial-cluster", "ref=" + peer, "--log-level", "error"}, flags...)...)
+				listen := address(t)
+				// The directory name selects the S3 prefix, so each case needs a unique name.
+				dir, err := os.MkdirTemp("", "slatedb-etcd-compat-")
+				require.NoError(t, err)
+				t.Cleanup(func() { os.RemoveAll(dir) })
+				flags = append(flags, sharedStoreArgs(t, dir, nil)...)
+				actual, ourOutput := startsWith(t, binary, append([]string{"--id", "1", "--listen", listen,
+					"--peer", "1=" + listen, "--dir", filepath.Join(dir, "node")}, flags...)...)
+				// Another process can take a free port before the server binds it. Try new ports.
+				output := strings.ToLower(refOutput + ourOutput)
+				if strings.Contains(output, "address already in use") {
+					require.Less(t, attempt, 5, "no free port: %s", output)
+					continue
+				}
+				require.Equal(t, expected, actual, "etcd: %s\nservice: %s", refOutput, ourOutput)
+				return
+			}
 		})
 	}
 }

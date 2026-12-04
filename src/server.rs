@@ -65,22 +65,30 @@ pub struct ServerConfig {
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
+    /// A read replica: this member refuses the write probe before a promotion, and stops if it is
+    /// a voter. See `--replica`.
+    pub replica: bool,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
     pub view_max_age: Duration,
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size, and apply
-    /// waits above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout, and apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: whether the leader deletes old view checkpoints. `Fenced` by default.
     pub view_retention: crate::state::ViewRetention,
     /// Serve the `/debug` fault controls (partition, delays, log faults). Off by default.
     pub fault_controls: bool,
+    /// etcd's `--heartbeat-interval` and `--election-timeout`. 100 ms and 1 s by default.
+    pub raft_timing: crate::node::RaftTiming,
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
+    /// Tests: the shared writer compacts only the jobs that a test submits.
+    #[cfg(test)]
+    pub(crate) manual_compaction: bool,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -134,6 +142,7 @@ impl ServerConfig {
             auth_token: "simple".into(),
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+            replica: false,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -141,8 +150,11 @@ impl ServerConfig {
             overlay_max_bytes: DEFAULT_OVERLAY_MAX_BYTES,
             view_retention: crate::state::ViewRetention::Fenced,
             fault_controls: false,
+            raft_timing: crate::node::RaftTiming::default(),
             #[cfg(test)]
             now_ms: None,
+            #[cfg(test)]
+            manual_compaction: false,
         }
     }
 }
@@ -342,6 +354,7 @@ impl Server {
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
+                replica: config.replica,
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,
@@ -351,6 +364,7 @@ impl Server {
                 view_retention: config.view_retention,
                 restore,
                 transport,
+                raft_timing: config.raft_timing,
             },
             events.clone(),
         )
@@ -361,6 +375,7 @@ impl Server {
             if let Some(now_ms) = &config.now_ms {
                 node.set_clock(now_ms.clone());
             }
+            node.set_manual_compaction(config.manual_compaction);
             node
         };
         #[cfg(test)]
@@ -374,6 +389,7 @@ impl Server {
             )),
             shared: node.shared_source(),
             prober: node.write_prober(),
+            replica: config.replica,
             fault_controls: config.fault_controls,
         });
         // Peer gRPC has no RPC metrics; diagnostics paths never collide with gRPC services.

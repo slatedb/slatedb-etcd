@@ -21,8 +21,9 @@ The endpoint cannot contain credentials, a path, a query, or a fragment.
     member-<id>/binding.json
 ```
 
-Only the leader writes the shared SlateDB. A Raft snapshot names a checkpoint of it, so an install
-copies no data. See the [shared state guide](shared-state-guide.md#object-layout).
+Only the leader writes the shared SlateDB. A Raft snapshot names a checkpoint of it, not the
+database. The installing member reads the checkpoint from S3.
+See the [shared state guide](shared-state-guide.md#object-layout).
 A synced `object-store.json` file binds the local directory to the backend, a random owner ID,
 and the store ID of the cluster claim. An atomic conditional PUT claims the member binding. A
 different local owner cannot reuse it. A lost claim response is safe to retry with the same
