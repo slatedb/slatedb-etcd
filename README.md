@@ -69,6 +69,40 @@ docker compose exec member-3 etcdctl get still
 ```
 
 Remove the cluster and its data with `docker compose down -v`.
+
+#### Troubleshooting
+
+Check which services are running and inspect a member that keeps restarting:
+
+```sh
+docker compose ps
+docker compose logs member-1
+```
+
+If a member exits during startup with `the store was replaced`, the RustFS volume was removed
+while one or more member volumes were kept. Recreate the demo's volumes together:
+
+```sh
+docker compose down -v
+docker compose up -d
+```
+
+The `down -v` command deletes the demo's member and RustFS data. The `main` image is a moving
+tag, and storage formats can change between builds; after pulling a newer `main` image, remove
+the old demo volumes with `docker compose down -v` before starting it again.
+
+To pin the image to a specific build, set `SLATEDB_ETCD_IMAGE`. For example, the image built
+from the current `main` commit `c82532d` is tagged `sha-c82532d`:
+
+```sh
+SLATEDB_ETCD_IMAGE=ghcr.io/slatedb/slatedb-etcd:sha-c82532d docker compose up -d
+```
+
+To build the image from your local checkout instead of pulling it:
+
+```sh
+docker compose up -d --build
+```
 The demo has no TLS or authentication and runs on one host.
 
 [rustfs]: https://github.com/rustfs/rustfs
