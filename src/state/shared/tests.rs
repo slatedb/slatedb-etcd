@@ -1660,3 +1660,74 @@ async fn epoch(state: &StateMachine) -> u64 {
     let manifest = state.admin.read_manifest(None).await.unwrap();
     manifest.unwrap().writer_epoch()
 }
+
+/// After an upgrade, SSTs written with SlateDB's 4 KiB blocks sit next to the writer's 16 KiB
+/// SSTs. Every row reads back from the writer and from a reader, before and after a compaction
+/// that merges both block sizes.
+#[tokio::test]
+async fn ssts_with_old_and_new_block_sizes_read_together() {
+    use slatedb::config::SstBlockSize;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = |i: usize| format!("etcd/current/key-{i:06}");
+    let value = |i: usize| format!("value-{i}-{}", "x".repeat(400));
+    let open = |block: SstBlockSize| {
+        slatedb::Db::builder("state", store.clone())
+            .with_settings(crate::state::slatedb_settings())
+            .with_sst_block_size(block)
+            .build()
+    };
+    // Rows 0..3000 in 4 KiB blocks, as a build before this change wrote them.
+    let old = open(SstBlockSize::Block4Kib).await.unwrap();
+    for i in 0..3000 {
+        old.put(key(i), value(i)).await.unwrap();
+    }
+    old.flush().await.unwrap();
+    old.close().await.unwrap();
+    // Rows 3000..6000, and new values for 0..500, in the writer's block size.
+    let db = open(super::SST_BLOCK_SIZE).await.unwrap();
+    for i in (3000..6000).chain(0..500) {
+        db.put(key(i), format!("new-{}", value(i))).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let expected = |i: usize| {
+        if i < 500 || i >= 3000 {
+            format!("new-{}", value(i))
+        } else {
+            value(i)
+        }
+    };
+    let check = async |db: &slatedb::Db| {
+        for i in (0..6000).step_by(7) {
+            let got = db.get(key(i)).await.unwrap().expect("missing row");
+            assert_eq!(got, expected(i).as_bytes(), "row {i}");
+        }
+        let mut scan = db.scan(key(0)..key(6000)).await.unwrap();
+        let mut rows = 0;
+        while let Some(row) = scan.next().await.unwrap() {
+            assert_eq!(row.value, expected(rows).as_bytes(), "row {rows}");
+            rows += 1;
+        }
+        assert_eq!(rows, 6000);
+    };
+    check(&db).await;
+    let admin = slatedb::admin::Admin::builder("state", store.clone()).build();
+    crate::state::maintenance::compact_all(
+        &admin,
+        &|| Ok(()),
+        &Default::default(),
+        crate::state::maintenance::COMPACT_WAIT,
+    )
+    .await
+    .unwrap();
+    check(&db).await;
+    let reader = slatedb::DbReader::builder("state", store.clone())
+        .build()
+        .await
+        .unwrap();
+    for i in (0..6000).step_by(11) {
+        let got = reader.get(key(i)).await.unwrap().expect("missing row");
+        assert_eq!(got, expected(i).as_bytes(), "reader row {i}");
+    }
+    reader.close().await.unwrap();
+    db.close().await.unwrap();
+}
