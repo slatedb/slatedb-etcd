@@ -211,6 +211,8 @@ pub struct NodeOptions {
     pub log_file_bytes: u64,
     pub log_memory: LogMemory,
     pub state_cache: crate::state::StateCache,
+    /// The directory of the SST disk cache. `None` uses `dir`. See `ServerConfig`.
+    pub state_disk_cache_dir: Option<PathBuf>,
     pub quota_bytes: i64,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
     pub quota_warning_fraction: f64,
@@ -303,6 +305,8 @@ const MAX_UNCOMMITTED_BYTES: usize = 2 * log::MAX_BYTES;
 const MAX_PENDING: usize = 1024;
 
 pub struct Node {
+    /// The lock of the SST disk cache directory while the cache is enabled. See `lock_disk_cache`.
+    _disk_cache_lock: Option<std::fs::File>,
     pub(crate) metrics: std::sync::Arc<crate::metrics::Member>,
     /// The cluster and the shared store that this member names on its peer traffic.
     peer: crate::peer::Identity,
@@ -334,6 +338,8 @@ pub struct Node {
     /// serves clients only from then on, so an observer that is not registered yet never serves
     /// its empty view. Always true for other members.
     registered: tokio::sync::watch::Sender<bool>,
+    /// Leader: the learners that may still get a heartbeat in this tick. See `Node::send`.
+    learner_beats: BTreeSet<u64>,
     state: AppliedState,
     worker: Worker,
     /// The submitted apply jobs, the delivered commit index, and the queued state reads. See
@@ -452,9 +458,19 @@ impl Node {
             record: crate::state::shared::Record::of(storage.recovery_snapshot())?,
             store_id: None,
         };
+        // Two members must not share a disk cache: each evicts by its own count of the files.
+        let disk_cache_lock = (options.state_cache.disk_bytes > 0)
+            .then(|| {
+                crate::state::shared::lock_disk_cache(
+                    options.state_disk_cache_dir.as_deref(),
+                    &options.dir,
+                )
+            })
+            .transpose()?;
         let mut state = StateMachine::open_bound(
             &options.object_store,
             &options.dir,
+            options.state_disk_cache_dir.as_deref(),
             &options.cluster_id,
             options.id,
             options.state_cache,
@@ -600,6 +616,7 @@ impl Node {
             auto_compaction::AutoCompaction::new(retention, Instant::now(), applied.revision)
         });
         let mut node = Self {
+            _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
             #[cfg(test)]
@@ -630,6 +647,7 @@ impl Node {
             observer_read_replies: HashMap::new(),
             registered: tokio::sync::watch::channel(!options.observer).0,
             tail: None,
+            learner_beats: BTreeSet::new(),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,
@@ -1457,11 +1475,12 @@ impl Node {
                     ..
                 }
             );
-            if self.must_wait() && update {
+            let wait = self.must_wait();
+            if wait && update {
                 // A queued update would enter the log later without its peer URL check, after
                 // an observer add may have claimed the URL. It fails now; the client retries.
                 response.error(self.error("too many pending requests"));
-            } else if self.must_wait() {
+            } else if wait {
                 self.defer_command(id, data, response);
             } else {
                 self.propose_data(id, data, response);
@@ -1589,6 +1608,20 @@ impl Node {
                     let _ = reply.send(message);
                 }
                 continue;
+            }
+            if leads
+                && message.get_msg_type() == MessageType::MsgHeartbeat
+                && self.raw.raft.prs().conf().learners().contains(&message.to)
+            {
+                // A learner gets one heartbeat per tick, without a read context: its
+                // acknowledgement never counts toward a ReadIndex round (`has_quorum` counts
+                // voters), but the periodic heartbeat resumes its replication. raft-rs puts the
+                // last pending read context on the periodic heartbeat too (`bcast_heartbeat`), so
+                // the context alone cannot tell the two apart.
+                if !self.learner_beats.remove(&message.to) {
+                    continue;
+                }
+                message.context.clear();
             }
             // A view snapshot above its row names the receiver process that can install it, or
             // zero, which no process has. The transport sends it on its own route. See

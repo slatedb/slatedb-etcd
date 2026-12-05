@@ -125,8 +125,9 @@ NOSPACE alarms reject writes; deletion and compaction can free logical space bef
 Physical Compact waits for the MVCC deletion batch to flush to SlateDB.
 Defragment rewrites the current SST set and waits for the replacement manifest.
 It waits up to 30 s for the compaction and 20 s for its checkpoint. A wait that ends first returns
-`Unavailable`, and the compaction goes on. A retry rewrites all the data again, so Defragment cannot
-succeed on a state that takes more than 30 s to rewrite. Background compaction still reclaims space.
+`Unavailable`. After a compaction timeout, the compaction goes on, and the next Defragment waits for
+it. Retry until it succeeds. After a checkpoint timeout, or when the leader opens its writer again,
+a retry starts a new compaction.
 Only stored data that does not decode returns `DataLoss`.
 Both are polling deadlines: a store call in progress at a deadline finishes first, and a poll at
 the deadline can still see the job done. The server ends its own wait for the Defragment after 60 s,

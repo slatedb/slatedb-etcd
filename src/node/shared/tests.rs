@@ -1333,6 +1333,7 @@ async fn check_delayed_checkpoint(compact_before_defragment: bool) {
         crate::state::maintenance::compact_all(
             &handles.admin,
             &|| Ok(()),
+            &Default::default(),
             crate::state::maintenance::COMPACT_WAIT,
         )
         .await
