@@ -111,6 +111,59 @@ fn the_watchdog_counts_only_due_storage_work() {
     assert!(!health.handoff_due());
 }
 
+/// A waiting flush progresses when a new L0 SST lands or compaction frees a slot of a full L0.
+/// Compactions below the limit do not move a flush whose upload hangs.
+#[test]
+fn only_a_new_l0_sst_or_a_freed_slot_moves_a_waiting_flush() {
+    use super::super::FlushView;
+    let view = |last_l0_seq, l0| FlushView { last_l0_seq, l0 };
+    let limit = 8;
+    // The flush's memtable lands as an L0 SST.
+    assert!(view(11, 9).unblocks(&view(10, 8), limit));
+    // Compaction frees a slot of a full L0.
+    assert!(view(10, 4).unblocks(&view(10, 8), limit));
+    // Compactions keep finishing below the limit, but no L0 SST lands: the upload hangs.
+    assert!(!view(10, 3).unblocks(&view(10, 5), limit));
+    assert!(!view(10, 5).unblocks(&view(10, 5), limit));
+}
+
+/// Compactions that keep finishing below the L0 limit do not feed the watchdog of a flush that
+/// never lands. A new L0 SST does.
+#[tokio::test]
+async fn a_flush_that_never_lands_stalls_despite_compactions() {
+    use super::super::{with_progress, FlushView};
+    use std::sync::Mutex;
+    let health = Health::default();
+    let task = health.begin();
+    task.due();
+    let started = Instant::now() - Duration::from_secs(31);
+    health.record().due = Some(started);
+    let state = Mutex::new(FlushView {
+        last_l0_seq: 10,
+        l0: 6,
+    });
+    let compactions = async {
+        for l0 in [5, 4, 3] {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            state.lock().unwrap().l0 = l0;
+        }
+    };
+    with_progress(compactions, || *state.lock().unwrap(), 8, &task).await;
+    assert_eq!(health.record().due, Some(started));
+    assert!(health.check(None), "a flush that never lands is a stall");
+    let lands = async {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        state.lock().unwrap().last_l0_seq = 11;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    };
+    let task = health.begin();
+    task.due();
+    health.record().due = Some(started);
+    with_progress(lands, || *state.lock().unwrap(), 8, &task).await;
+    assert!(health.record().due > Some(started + Duration::from_secs(20)));
+    assert!(!health.check(None));
+}
+
 /// Each durable step of a slow publication restarts the watchdog. A 20 s flush and 11 s of
 /// checkpoint work are no fault. One step over `STALL` is.
 #[test]
