@@ -15,7 +15,8 @@ pub(super) const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_READYS: usize = 1024;
 /// A member whose log worker has run one job this long sends no heartbeat or heartbeat response,
 /// and a leader with other voters steps down, so a member that can write takes the lead. A slow fsync stays far
-/// below it: the slowest seen under 64 KiB write bursts took 2.5 s.
+/// below it: the slowest seen under 64 KiB write bursts took 2.5 s. A longer election timeout
+/// raises it. See `Node::stall_limit`.
 pub(super) const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct Durable {

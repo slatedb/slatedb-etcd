@@ -781,14 +781,15 @@ async fn a_leader_whose_log_write_stalls_steps_down() {
     node.drive_ready().await.unwrap();
     assert!(node.log.busy());
     assert!(tick_leader(&mut node, &mut messages).await);
-    node.log
-        .backdate(log::STALL - std::time::Duration::from_millis(100));
+    let limit = node.stall_limit();
+    assert_eq!(limit, log::STALL);
+    node.log.backdate(limit / 2);
     assert!(tick_leader(&mut node, &mut messages).await);
     assert_eq!(node.raw.raft.state, StateRole::Leader);
     // Peer 2 keeps answering, but the stalled leader steps down in its term and sends no more
     // heartbeats.
     let term = node.raw.raft.term;
-    node.log.backdate(std::time::Duration::from_millis(100));
+    node.log.backdate(limit / 2);
     node.tick_raft().unwrap();
     assert_eq!(node.raw.raft.state, StateRole::Follower);
     assert_eq!(node.raw.raft.term, term);
@@ -796,6 +797,32 @@ async fn a_leader_whose_log_write_stalls_steps_down() {
     while let Ok(message) = messages.try_recv() {
         assert_ne!(message.get_msg_type(), MessageType::MsgHeartbeat);
     }
+}
+
+#[tokio::test]
+async fn a_stall_shorter_than_a_long_election_timeout_keeps_the_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node_with(dir.path(), |config| {
+        config.raft_timing = RaftTiming::new(1000, 20_000).unwrap();
+    })
+    .await;
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "slow-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    // The election timeout alone would keep this leader through an 11 s write.
+    node.log.backdate(std::time::Duration::from_secs(11));
+    assert!(tick_leader(&mut node, &mut messages).await);
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
 }
 
 #[tokio::test]

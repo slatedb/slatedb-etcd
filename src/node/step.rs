@@ -27,18 +27,31 @@ impl Node {
         }
         // A lone voter would elect itself at once, before its write ends, so it stays.
         if self.raw.raft.state == StateRole::Leader
-            && self.log.stalled()
+            && self.log_stalled()
             && !self.raw.raft.prs().is_singleton()
         {
             // Append responses would keep a stalled leader in its quorum check, while its own
             // write holds up every later Ready. Stepping down in its term changes no persisted
             // state.
-            tracing::warn!(node = self.options.id, stall = ?crate::node::log::STALL,
+            tracing::warn!(node = self.options.id, stall = ?self.stall_limit(),
                 "a log write is stalled; stepping down");
             let term = self.raw.raft.term;
             self.raw.raft.become_follower(term, raft::INVALID_ID);
         }
         self.propose_term_start()
+    }
+
+    /// How long one log job may run before this member counts as stalled: `log::STALL`, or
+    /// the longest randomized election timeout if that is longer, so a stall never ends a
+    /// leadership that the election timeout would keep.
+    pub(super) fn stall_limit(&self) -> Duration {
+        let election =
+            self.options.raft_timing.tick() * 2 * self.raw.raft.election_timeout() as u32;
+        log::STALL.max(election)
+    }
+
+    fn log_stalled(&self) -> bool {
+        self.log.stalled(self.stall_limit())
     }
 
     /// This member is the only voter, does not lead, and has writes that are not durable. A lone
@@ -85,7 +98,7 @@ impl Node {
     /// In a Ready they would wait for room in the log queue, and a follower's responses also for
     /// the write. Then a disk write longer than the election timeout would step the leader down
     /// in its quorum check. A member whose log worker is stalled sends none: it cannot keep up,
-    /// and each response would let the leader resend its probe. See `log::STALL`.
+    /// and each response would let the leader resend its probe. See `stall_limit`.
     pub(super) fn send_heartbeats(&mut self) {
         let mut messages = std::mem::take(&mut self.raw.raft.msgs);
         // While the owner takes no Ready, each heartbeat response queues the probe of its
@@ -105,7 +118,7 @@ impl Node {
             )
         });
         self.raw.raft.msgs = rest;
-        if !self.log.stalled() {
+        if !self.log_stalled() {
             self.send(beats);
         }
     }

@@ -275,9 +275,9 @@ impl LogPipeline {
         status["log_read_fail"] = self.read_fail.into();
     }
 
-    /// The worker has run the front job for `log::STALL` or longer.
-    pub(in crate::node) fn stalled(&self) -> bool {
-        self.busy.is_some_and(|since| since.elapsed() >= log::STALL)
+    /// The worker has run the front job for `limit` or longer.
+    pub(in crate::node) fn stalled(&self, limit: Duration) -> bool {
+        self.busy.is_some_and(|since| since.elapsed() >= limit)
     }
 
     #[cfg(test)]
