@@ -34,9 +34,9 @@ fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> S
 }
 
 /// Start a member with keys `k0` to `k9` and the diagnostic value `d` in SSTs, then start it
-/// again with empty caches. The 8 KiB values of `k0` to `k9` share 16 KiB SST blocks two by two,
-/// and the 20 KiB diagnostic value fills its own block, so a read of a key whose block no
-/// earlier read touched loads it from the store.
+/// again with empty caches. With their encoding, two 8 KiB values of `k0` to `k9` do not fit one
+/// 16 KiB SST block, and the 20 KiB diagnostic value fills its own block, so a read of a key whose
+/// block no earlier read touched loads it from the store.
 async fn flushed(dir: &std::path::Path, faults: &Arc<FaultStore>) -> (Server, KvClient<Channel>) {
     flushed_with(dir, faults, 0).await
 }
