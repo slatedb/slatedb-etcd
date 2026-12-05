@@ -683,7 +683,8 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
-        node.check_replica()?;
+        // Only the observer check: a voter with --replica starts and then stops (#280).
+        node.check_observer(&node.state.members)?;
         node.note_registration();
         if node.options.max_observers > 0 {
             // The ring starts empty above the recovered index: it serves nothing at or below it.

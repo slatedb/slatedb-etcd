@@ -902,7 +902,7 @@ async fn a_removed_observer_delivers_no_later_watch_event() {
         .into_inner();
     // The created response.
     events.message().await.unwrap().unwrap();
-    // The removal and the write reach the paused observer in one tail page.
+    // The removal and the write apply on the voters while the observer is paused.
     let paused = pool.observer_config.observer_paused.clone();
     paused.store(true, std::sync::atomic::Ordering::Relaxed);
     // Wait until the observer saw the pause with no tail request outstanding, so no long poll
