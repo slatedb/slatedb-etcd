@@ -58,18 +58,30 @@ impl Node {
     /// Ready. They acknowledge no entry and no vote, so they need no log write, as in etcd's Raft.
     /// In a Ready they would wait for room in the log queue, and a follower's responses also for
     /// the write. Then a disk write longer than the election timeout would step the leader down
-    /// in its quorum check.
+    /// in its quorum check. A leader whose log worker is stalled sends none, so that it does
+    /// step down. See `log::STALL`.
     pub(super) fn send_heartbeats(&mut self) {
-        let (beats, rest) = std::mem::take(&mut self.raw.raft.msgs)
-            .into_iter()
-            .partition(|message| {
-                matches!(
-                    message.get_msg_type(),
-                    MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
-                )
-            });
+        let mut messages = std::mem::take(&mut self.raw.raft.msgs);
+        // While the owner takes no Ready, each heartbeat response queues the probe of its
+        // follower again. A later probe with the same start holds the earlier one's entries and
+        // a commit index at least as high, so only the last one stays.
+        let mut probes = std::collections::HashSet::new();
+        messages.reverse();
+        messages.retain(|message| {
+            message.get_msg_type() != MessageType::MsgAppend
+                || probes.insert((message.to, message.term, message.index, message.log_term))
+        });
+        messages.reverse();
+        let (beats, rest) = messages.into_iter().partition(|message| {
+            matches!(
+                message.get_msg_type(),
+                MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+            )
+        });
         self.raw.raft.msgs = rest;
-        self.send(beats);
+        if self.raw.raft.state != StateRole::Leader || !self.log.stalled() {
+            self.send(beats);
+        }
     }
 
     /// Return true when this member leads.

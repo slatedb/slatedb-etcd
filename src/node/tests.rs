@@ -762,6 +762,40 @@ async fn a_slow_log_write_does_not_stop_leader_heartbeats() {
     assert!(later.await.unwrap().is_ok());
 }
 
+#[tokio::test]
+async fn a_leader_whose_log_write_stalls_stops_heartbeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "stalled-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    assert!(tick_leader(&mut node, &mut messages).await);
+    node.log
+        .backdate(log::STALL - std::time::Duration::from_millis(100));
+    assert!(tick_leader(&mut node, &mut messages).await);
+    node.log.backdate(std::time::Duration::from_millis(100));
+    // Without heartbeats, the quorum check steps the leader down.
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+        while let Ok(message) = messages.try_recv() {
+            assert_ne!(message.get_msg_type(), MessageType::MsgHeartbeat);
+        }
+    }
+    assert_ne!(node.raw.raft.state, StateRole::Leader);
+}
+
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
 async fn tick_leader(node: &mut Node, messages: &mut mpsc::Receiver<Message>) -> bool {
     node.tick_raft().unwrap();
@@ -818,7 +852,25 @@ async fn ready_records_behind_a_slow_log_write_are_bounded() {
         );
         assert_eq!(readys(&node), log::MAX_READYS);
         assert!(node.raw.has_ready());
+        // Each heartbeat response queues the probe of peer 2 again. Only the last one waits.
+        let appends = node.raw.raft.msgs.iter();
+        assert!(
+            appends
+                .filter(|m| m.get_msg_type() == MessageType::MsgAppend)
+                .count()
+                <= 1
+        );
     }
+    // A heartbeat that cannot reach its peer reports it, although the owner takes no Ready.
+    let (sender, closed) = mpsc::channel(1);
+    drop(closed);
+    node.links.connect(2, sender);
+    node.tick_raft().unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.links.take_failures().is_empty());
+    assert_eq!(readys(&node), log::MAX_READYS);
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
     assert_eq!(node.raw.raft.state, StateRole::Leader);
     let completed = node.log_worker.step().unwrap().unwrap();
     node.complete_log(completed).unwrap();
@@ -858,11 +910,12 @@ async fn follower_responses_wait_for_their_write_but_heartbeat_responses_do_not(
         });
         message
     };
+    let indexes = |found: Vec<Message>| found.iter().map(|m| m.index).collect::<Vec<_>>();
     let mut sent = |kind: MessageType| {
         let mut found = vec![];
         while let Ok(message) = messages.try_recv() {
             if message.get_msg_type() == kind {
-                found.push(message.index);
+                found.push(message);
             }
         }
         found
@@ -884,19 +937,23 @@ async fn follower_responses_wait_for_their_write_but_heartbeat_responses_do_not(
     assert!(sent(MessageType::MsgAppendResponse).is_empty());
     // A heartbeat response acknowledges no entry, so it waits for neither the write nor room
     // in the full queue.
-    node.step_peer(leader(MessageType::MsgHeartbeat)).unwrap();
+    let mut heartbeat = leader(MessageType::MsgHeartbeat);
+    heartbeat.context = b"read round".to_vec();
+    node.step_peer(heartbeat).unwrap();
     node.drive_ready().await.unwrap();
-    assert_eq!(sent(MessageType::MsgHeartbeatResponse).len(), 1);
+    let responses = sent(MessageType::MsgHeartbeatResponse);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].context, b"read round");
     assert_eq!(node.raw.raft.raft_log.persisted, 1);
     // Each response waits for the write that makes its entries durable.
     let completed = node.log_worker.step().unwrap().unwrap();
     node.complete_log(completed).unwrap();
     assert_eq!(node.raw.raft.raft_log.persisted, 2);
-    assert_eq!(sent(MessageType::MsgAppendResponse), [2]);
+    assert_eq!(indexes(sent(MessageType::MsgAppendResponse)), [2]);
     let completed = node.log_worker.step().unwrap().unwrap();
     node.complete_log(completed).unwrap();
     assert_eq!(node.raw.raft.raft_log.persisted, 4);
-    assert_eq!(sent(MessageType::MsgAppendResponse), [3, 4]);
+    assert_eq!(indexes(sent(MessageType::MsgAppendResponse)), [3, 4]);
     node.drive_ready().await.unwrap();
     node.drain_log().await.unwrap();
     assert_eq!(node.log.len(), 0);
