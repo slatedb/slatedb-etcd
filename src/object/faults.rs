@@ -368,3 +368,16 @@ impl ObjectStore for FaultStore {
         self.inner.copy_opts(from, to, options).await
     }
 }
+
+/// Tests: `len` bytes of deterministic printable text, different for each `seed`.
+pub(crate) fn incompressible(len: usize, seed: u64) -> String {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + (state % 26) as u8)
+        })
+        .collect()
+}

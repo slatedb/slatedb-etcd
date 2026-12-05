@@ -34,8 +34,9 @@ fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> S
 }
 
 /// Start a member with keys `k0` to `k9` and the diagnostic value `d` in SSTs, then start it
-/// again with empty caches. Each value fills its own SST block, so a read of a key that no
-/// earlier read touched loads its block from the store.
+/// again with empty caches. With their encoding, two 8 KiB values of `k0` to `k9` do not fit one
+/// 16 KiB SST block, and the 20 KiB diagnostic value fills its own block, so a read of a key whose
+/// block no earlier read touched loads it from the store.
 async fn flushed(dir: &std::path::Path, faults: &Arc<FaultStore>) -> (Server, KvClient<Channel>) {
     flushed_with(dir, faults, 0).await
 }
@@ -62,8 +63,14 @@ async fn flushed_in(
     };
     let server = Server::start(config(dir)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
-    let body = r#"{"operations":[{"op":"put","key":"d","value":"diagnostic"}]}"#;
-    let (code, reply) = http(&server, "POST", "/kv", body).await;
+    // The diagnostic row fills its own SST block, so its read cannot come from a block that
+    // startup read for other rows.
+    let value = format!(
+        "diagnostic-{}",
+        crate::object::faults::incompressible(20 << 10, 1)
+    );
+    let body = format!(r#"{{"operations":[{{"op":"put","key":"d","value":"{value}"}}]}}"#);
+    let (code, reply) = http(&server, "POST", "/kv", &body).await;
     assert_eq!(code, 200, "{reply}");
     let client = channel(&server).await;
     let mut kv = KvClient::new(client.clone());

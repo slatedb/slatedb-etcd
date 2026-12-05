@@ -21,7 +21,8 @@ const HEADER: Header = Header {
     term: 1,
 };
 
-/// A large value fills its own SST block, so a read of it after a restart reads the store.
+/// A large value. With its encoding, two do not fit one 16 KiB SST block, so a read after a
+/// restart reads the store.
 const VALUE: [u8; 8 << 10] = [b'v'; 8 << 10];
 
 fn put(key: &str) -> RequestOp {
@@ -386,7 +387,8 @@ async fn retried(worker: &mut Worker, faults: &Arc<FaultStore>, job: Vec<Entry>)
 async fn a_failed_diagnostic_or_compaction_read_retries() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let mut state = cold(faults.clone()).await;
-    let value = "d".repeat(8 << 10);
+    // A value that fills its own SST block, so the Get must read the store.
+    let value = crate::object::faults::incompressible(20 << 10, 2);
     let diagnostic = |index: u64, operation| {
         RaftCommand::Diagnostic(crate::Command {
             id: index.to_string(),

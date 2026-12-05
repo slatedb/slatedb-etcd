@@ -778,7 +778,12 @@ Each member caches immutable SST data in two weighted Moka caches. Each has 64 M
 One holds data blocks. The other holds SST indexes, filters, and stats. A local disk cache holds
 SST parts.
 Moka admits an entry only if it is more frequent than all entries it would evict together.
-A shared cache full of 4 KiB blocks thus rejects every multi-MiB SST index.
+A shared cache full of data blocks thus rejects every multi-MiB SST index.
+The writer writes SSTs with 16 KiB data blocks, not SlateDB's 4 KiB default. An SST index has
+one entry per block. With ~30-byte keys and a current and a history row of 1 KiB per key, this
+cuts the index from about 45 to about 9 bytes per key (Bloom filters add about 2.5), and a point
+read whose index is not cached reads about a quarter as much. SSTs written with 4 KiB blocks
+stay readable, and compaction rewrites them.
 These budgets are separate from Raft log memory. They have no time-based expiry.
 The weight limit covers cached entries; allocator and cache overhead can add resident memory.
 Tests compare the counter with a full scan after state changes, restart, and DST recovery.
