@@ -800,14 +800,22 @@ async fn ready_records_behind_a_slow_log_write_are_bounded() {
     assert!(node.log.busy());
     let readys = |node: &Node| node.log.readys();
     let mut ticks = 0;
-    while tick_leader(&mut node, &mut messages).await {
+    while readys(&node) < log::MAX_READYS {
+        assert!(
+            tick_leader(&mut node, &mut messages).await,
+            "no heartbeat at tick {ticks}"
+        );
         ticks += 1;
-        assert!(readys(&node) <= log::MAX_READYS);
     }
     // The write is one Ready, and each tick is one more.
     assert_eq!(ticks, log::MAX_READYS - 1);
-    for _ in 0..log::MAX_JOBS {
-        assert!(!tick_leader(&mut node, &mut messages).await);
+    // At the limit the owner takes no Ready, but the heartbeats still go out. Otherwise a slow
+    // disk would make the quorum check step the leader down.
+    for tick in 0..log::MAX_JOBS {
+        assert!(
+            tick_leader(&mut node, &mut messages).await,
+            "no heartbeat at the limit, tick {tick}"
+        );
         assert_eq!(readys(&node), log::MAX_READYS);
         assert!(node.raw.has_ready());
     }
@@ -819,7 +827,7 @@ async fn ready_records_behind_a_slow_log_write_are_bounded() {
 }
 
 #[tokio::test]
-async fn follower_responses_wait_for_their_write_and_count_as_queued_bytes() {
+async fn follower_responses_wait_for_their_write_but_heartbeat_responses_do_not() {
     let dir = tempfile::tempdir().unwrap();
     seed_log(dir.path(), 1);
     let (events, _) = mpsc::channel(256);
@@ -865,17 +873,20 @@ async fn follower_responses_wait_for_their_write_and_count_as_queued_bytes() {
         node.drive_ready().await.unwrap();
     }
     assert_eq!(node.log.len(), 2);
-    // The responses wait with the write of entry 4 and count as its bytes.
+    // The forwarded reads wait with the write of entry 4 and count as its bytes.
     for _ in 0..=log::MAX_BYTES >> 20 {
-        let mut heartbeat = leader(MessageType::MsgHeartbeat);
-        heartbeat.context = vec![0; 1 << 20];
-        node.raw.step(heartbeat).unwrap();
+        node.raw.read_index(vec![0; 1 << 20]);
         node.drive_ready().await.unwrap();
     }
     assert_eq!(node.log.len(), 2);
     assert!(node.log.bytes() >= log::MAX_BYTES);
     assert!(node.raw.has_ready());
     assert!(sent(MessageType::MsgAppendResponse).is_empty());
+    // A heartbeat response acknowledges no entry, so it waits for neither the write nor room
+    // in the full queue.
+    node.step_peer(leader(MessageType::MsgHeartbeat)).unwrap();
+    node.drive_ready().await.unwrap();
+    assert_eq!(sent(MessageType::MsgHeartbeatResponse).len(), 1);
     assert_eq!(node.raw.raft.raft_log.persisted, 1);
     // Each response waits for the write that makes its entries durable.
     let completed = node.log_worker.step().unwrap().unwrap();
