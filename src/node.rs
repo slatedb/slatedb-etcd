@@ -54,6 +54,8 @@ mod response;
 mod schedule;
 mod shared;
 mod step;
+mod tail;
+pub(crate) use tail::{Tail, TailSource, REPLY_BYTES as TAIL_REPLY_BYTES, TAIL_ROUTE};
 mod timing;
 mod watch;
 use apply::{AppliedState, Completion, Header, Job, Output, Query, Reply, Worker};
@@ -293,6 +295,9 @@ pub struct Node {
     read_executor: read::executor::Executor,
     /// The ReadIndex reads, the queued reads, and the revision waits. See `read::table`.
     reads: read::table::ReadIndexTable,
+    /// The committed entries that this member serves to observers. `None` unless
+    /// `--max-observers` allows observers. See `tail`.
+    tail: Option<std::sync::Arc<TailSource>>,
     /// Leader: the learners that may still get a heartbeat in this tick. See `Node::send`.
     learner_beats: BTreeSet<u64>,
     state: AppliedState,
@@ -598,6 +603,7 @@ impl Node {
             log: ready::pipeline::LogPipeline::new(),
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
+            tail: None,
             learner_beats: BTreeSet::new(),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
@@ -634,6 +640,16 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
+        if node.options.max_observers > 0 {
+            // The ring starts empty above the recovered index: it serves nothing at or below it.
+            let applied = node.state.applied;
+            let term = node.raw.raft.raft_log.term(applied).unwrap_or(0);
+            node.tail = Some(std::sync::Arc::new(TailSource::new(
+                tail::DEFAULT_RING_BYTES,
+                applied,
+                term,
+            )));
+        }
         Ok(node)
     }
 
@@ -692,6 +708,11 @@ impl Node {
     }
 
     /// Shared mode: the write probes that this member runs for the leader.
+    /// The committed-entry tail that this member serves to observers, if it allows them.
+    pub(crate) fn tail_source(&self) -> Option<std::sync::Arc<TailSource>> {
+        self.tail.clone()
+    }
+
     pub(crate) fn write_prober(&self) -> Option<std::sync::Arc<Prober>> {
         self.writer.prober()
     }

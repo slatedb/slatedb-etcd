@@ -28,6 +28,8 @@ pub struct ApiState {
     pub(crate) prober: Option<std::sync::Arc<crate::node::Prober>>,
     /// A read replica answers every write probe with a refusal. See `--replica`.
     pub(crate) replica: bool,
+    /// The committed-entry tail for observers, when this member allows them.
+    pub(crate) tail: Option<std::sync::Arc<crate::node::TailSource>>,
     /// Serve the fault controls under `/debug`. Off unless a test cluster enables them.
     pub(crate) fault_controls: bool,
 }
@@ -107,6 +109,7 @@ pub fn router(state: ApiState) -> Router {
         .route(crate::peer::COVERED_ROUTE, post(covered_snapshot))
         .route("/raft/view-ack", post(view_ack))
         .route(crate::node::WRITE_PROBE_ROUTE, post(write_probe))
+        .route(crate::node::TAIL_ROUTE, get(tail))
         .route("/status", get(status))
         .route("/debug/log-stats", get(log_stats))
         .route("/checkpoint", post(checkpoint))
@@ -336,6 +339,60 @@ async fn log_stats(State(state): State<ApiState>) -> Result<Json<Value>, ApiErro
 
 async fn checkpoint(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
     dispatch(state, Event::Checkpoint).await
+}
+
+#[derive(Deserialize)]
+struct TailQuery {
+    from: u64,
+}
+
+/// Serve committed entries from `from` on to an observer. The reply is a `MsgAppend` message:
+/// the entries, `index` and `log_term` of the entry before them (the receiver's prefix check),
+/// `commit` at the last one, and the leader and term that this member knows in `from` and
+/// `term`. It waits up to a second for the first entry. When the ring no longer holds
+/// `from`, it answers 410 with the oldest index it holds.
+async fn tail(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<TailQuery>,
+) -> Response {
+    if let Err(refusal) = admit(&state, &headers) {
+        return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    let Some(source) = &state.tail else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut reply = source.read(query.from, crate::node::TAIL_REPLY_BYTES);
+    if matches!(&reply, crate::node::Tail::Entries { entries, .. } if entries.is_empty()) {
+        source.wait(query.from, Duration::from_secs(1)).await;
+        reply = source.read(query.from, crate::node::TAIL_REPLY_BYTES);
+    }
+    let (prev_term, entries) = match reply {
+        crate::node::Tail::Gone { first } => {
+            return (
+                StatusCode::GONE,
+                Json(serde_json::json!({ "first": first })),
+            )
+                .into_response();
+        }
+        crate::node::Tail::Entries { prev_term, entries } => (prev_term, entries),
+    };
+    let (leader, term) = source.leader();
+    let mut message = raft::eraftpb::Message {
+        from: leader,
+        term,
+        index: query.from.saturating_sub(1),
+        log_term: prev_term,
+        commit: entries.last().map_or(0, |entry| entry.index),
+        entries,
+        ..Default::default()
+    };
+    message.set_msg_type(raft::eraftpb::MessageType::MsgAppend);
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        prost::Message::encode_to_vec(&message),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

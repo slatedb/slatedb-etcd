@@ -398,6 +398,7 @@ impl Server {
             )),
             shared: node.shared_source(),
             prober: node.write_prober(),
+            tail: node.tail_source(),
             replica: config.replica,
             fault_controls: config.fault_controls,
         });

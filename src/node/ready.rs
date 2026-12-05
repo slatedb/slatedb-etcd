@@ -66,7 +66,17 @@ impl Node {
             let number = ready.number();
             // Apply only entries that Raft has delivered, even if disk commit is ahead.
             self.apply.deliver(ready.snapshot().get_metadata().index);
-            if let Some(entry) = ready.take_committed_entries().last() {
+            let committed = ready.take_committed_entries();
+            if let Some(tail) = &self.tail {
+                // Entries at or below an installed snapshot never reach the ring.
+                let metadata = ready.snapshot().get_metadata();
+                if metadata.index > 0 {
+                    tail.snapshot(metadata.index, metadata.term);
+                }
+                tail.append(&committed);
+                tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);
+            }
+            if let Some(entry) = committed.last() {
                 self.apply.deliver(entry.index);
             }
             // Cached entries must be readable before Raft can advance without disk completion.
