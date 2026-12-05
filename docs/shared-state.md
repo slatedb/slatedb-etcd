@@ -945,10 +945,13 @@ after 10 s.
 Due storage work that makes no durable progress for 30 s also counts. Each step of the writer
 task has its own timer: the read of the bootstrap marker and claim, the open, the first reads
 of the publisher, a flush, a checkpoint, and its read back. A step that ends restarts the timer
-for the next one. A failure or a restart stops the timer until the next try starts its I/O, so
-a long backoff is no stall. A fenced or racing open keeps the timer of the open across its
-retries until an open succeeds, because fences are no durable progress. One fence just before
-the limit can thus make the next try of that open stall early.
+for the next one. A flush can wait for compaction when L0 is full. In that wait, a new L0 SST
+or a compaction that frees a slot of the full L0 also restarts the timer, so a slow flush under
+a write burst is no stall. A compaction below the limit does not, so a hung upload still is. A
+failure or a restart stops the timer until the next try starts its I/O, so a long backoff is no
+stall. A fenced or racing open keeps the timer of the open across its retries until an open
+succeeds, because fences are no durable progress. One fence just before the limit can thus make
+the next try of that open stall early.
 
 Without a running step, the timer starts when a flush reaches its age limit, or when a manual
 checkpoint, a snapshot, or a Defragment requests a publication. A request keeps its wait until a

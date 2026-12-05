@@ -691,6 +691,79 @@ impl Publication {
 /// stays until its publication: a failed pass gives it back to the next writer. A `Db` that
 /// SlateDB closed, also an idle one, ends the task with its stored error. A retention error
 /// only skips that retention.
+/// How often a waiting flush checks the manifest for progress.
+const FLUSH_PROGRESS_CHECK: Duration = Duration::from_secs(1);
+
+/// The manifest state that a waiting flush depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlushView {
+    /// The sequence of the newest write in an L0 SST.
+    last_l0_seq: u64,
+    /// The L0 SSTs.
+    l0: usize,
+}
+
+impl FlushView {
+    fn of(db: &slatedb::Db) -> Self {
+        let manifest = db.manifest();
+        Self {
+            last_l0_seq: manifest.last_l0_seq(),
+            l0: manifest.l0().len(),
+        }
+    }
+
+    /// Return true when `self`, a later view, moves a flush that started at `earlier` forward:
+    /// a new L0 SST landed, or compaction freed a slot of a full L0. A compaction below the
+    /// limit does not move the flush, so it is no progress: an upload that hangs stays a stall.
+    fn unblocks(&self, earlier: &Self, l0_limit: usize) -> bool {
+        self.last_l0_seq > earlier.last_l0_seq || (earlier.l0 >= l0_limit && self.l0 < earlier.l0)
+    }
+}
+
+/// The L0 SSTs at which a memtable flush waits for compaction. A burst writes the whole key
+/// range, so the limit per key applies as soon as the total does.
+fn l0_limit() -> usize {
+    let settings = crate::state::slatedb_settings();
+    settings.l0_max_ssts.min(settings.l0_max_ssts_per_key)
+}
+
+/// Flush the memtables of `db`.
+///
+/// A flush waits when L0 is full, until compaction merges L0 SSTs. A burst of large writes can
+/// keep it waiting longer than `fault::STALL`, while the store accepts each upload. A new L0
+/// SST, or a compaction that frees a slot of a full L0, is durable progress of the flush and
+/// restarts the watchdog. Other manifest changes are not, so a flush whose upload hangs still
+/// stalls.
+async fn flush_with_progress(db: &slatedb::Db, health: &fault::TaskHealth) -> Result<()> {
+    let limit = l0_limit();
+    Ok(with_progress(db.flush(), || FlushView::of(db), limit, health).await?)
+}
+
+/// Await `work`. Mark progress each time `view` moves it forward. See `FlushView::unblocks`.
+async fn with_progress<T>(
+    work: impl std::future::Future<Output = T>,
+    view: impl Fn() -> FlushView,
+    l0_limit: usize,
+    health: &fault::TaskHealth,
+) -> T {
+    tokio::pin!(work);
+    let mut seen = view();
+    let mut check = tokio::time::interval(FLUSH_PROGRESS_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            _ = check.tick() => {
+                let now = view();
+                if now.unblocks(&seen, l0_limit) {
+                    health.progressed();
+                }
+                seen = now;
+            }
+        }
+    }
+}
+
 async fn publish(
     publisher: Publisher,
     db: Arc<slatedb::Db>,
@@ -738,7 +811,7 @@ async fn publish(
         };
         if flush {
             health.due();
-            db.flush().await?;
+            flush_with_progress(&db, &health).await?;
             health.progressed();
         }
         // SlateDB also flushes a full memtable by itself. Each advance gets one checkpoint.
