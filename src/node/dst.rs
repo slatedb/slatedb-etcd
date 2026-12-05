@@ -291,6 +291,7 @@ impl Simulation {
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
                 max_learners: (self.learners as u32).max(crate::cluster::DEFAULT_MAX_LEARNERS),
+                max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
                 replica: false,
                 join: self.joining == Some(id) || id > self.members,
                 quota_bytes: flag,

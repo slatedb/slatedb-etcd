@@ -42,13 +42,17 @@ pub(super) async fn load(
     reads: &impl StateRead,
     applied: u64,
 ) -> Result<(Store, Option<MembersRow>)> {
-    Ok(match reads.get(crate::cluster::KEY).await? {
+    let (mut store, row) = match reads.get(crate::cluster::KEY).await? {
         Some(row) => (
-            serde_json::from_slice(&row)?,
+            serde_json::from_slice::<Store>(&row)?,
             Some(MembersRow::new(&row, applied)),
         ),
         None => (Store::default(), None),
-    })
+    };
+    if let Some(observers) = reads.get(crate::cluster::OBSERVERS_KEY).await? {
+        store.set_observers(serde_json::from_slice(&observers)?);
+    }
+    Ok((store, row))
 }
 
 impl StateMachine {
@@ -75,21 +79,42 @@ impl StateMachine {
             .await
             .map_err(crate::storage_fault::read)?;
         // A stored row that does not decode is corrupt data, so apply holds on the entry.
-        let mut members = match &stored {
+        let mut members: Store = match &stored {
             Some(row) => serde_json::from_slice(row).map_err(|error| {
                 crate::storage_fault::stored(format!("invalid members row: {error}"))
             })?,
             None => self.members.as_ref().clone(),
         };
+        // The observers have their own row. See `crate::cluster::OBSERVERS_KEY`.
+        let stored_observers = self
+            .applied_state()
+            .get(crate::cluster::OBSERVERS_KEY)
+            .await
+            .map_err(crate::storage_fault::read)?;
+        match &stored_observers {
+            Some(row) => members.set_observers(serde_json::from_slice(row).map_err(|error| {
+                crate::storage_fault::stored(format!("invalid observers row: {error}"))
+            })?),
+            None => {
+                members.observers.clear();
+                members.removed_observers.clear();
+            }
+        }
         let max_learners = max_learners.unwrap_or(crate::cluster::DEFAULT_MAX_LEARNERS);
         let result = allowed
             .and_then(|()| members.validate(request, max_learners))
             .map(|()| {
                 members.apply(request);
                 let mut response = serde_json::json!({"header": mvcc::header(self.revision),
-                "members": members.members.values().collect::<Vec<_>>()});
-                if let crate::cluster::Command::Add(member) = request {
-                    response["member"] = serde_json::json!(member);
+                "members": members.listed()});
+                match request {
+                    crate::cluster::Command::Add(member) => {
+                        response["member"] = serde_json::json!(member);
+                    }
+                    crate::cluster::Command::AddObserver { member, .. } => {
+                        response["member"] = serde_json::json!(members.observers[&member.id]);
+                    }
+                    _ => {}
                 }
                 response
             });
@@ -105,6 +130,12 @@ impl StateMachine {
             if row.is_some() {
                 let old_len = stored.as_ref().map(|row| row.len());
                 batch.put_known(crate::cluster::KEY, value, old_len);
+            }
+            if let Some(observers) = members.observers_row() {
+                if stored_observers.as_deref() != Some(observers.as_slice()) {
+                    let old_len = stored_observers.as_ref().map(|row| row.len());
+                    batch.put_known(crate::cluster::OBSERVERS_KEY, observers, old_len);
+                }
             }
             staged = Some((members, row));
         }

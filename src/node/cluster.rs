@@ -141,6 +141,18 @@ impl Node {
         credentials: crate::auth::Credentials,
         response: Response,
     ) -> Result<()> {
+        // An observer is not a Raft member: MemberRemove of an observer is a plain entry, and
+        // an observer add takes this leader's `--max-observers`.
+        let request = match request {
+            C::Remove(id) if self.state.members.observers.contains_key(&id) => {
+                C::RemoveObserver(id)
+            }
+            C::AddObserver { member, .. } => C::AddObserver {
+                member,
+                max: self.options.max_observers,
+            },
+            request => request,
+        };
         if matches!(request, C::List(_)) {
             let mut header = ResponseHeader {
                 revision: self.state.revision,
@@ -149,7 +161,7 @@ impl Node {
             self.fill_header(Some(&mut header));
             let _ = response.send(Ok(serde_json::to_value(Outcome {
                 result: Ok(json!({"header": header,
-                    "members": self.state.members.members.values().collect::<Vec<_>>()})),
+                    "members": self.state.members.listed()})),
             })?));
             return Ok(());
         }
@@ -166,7 +178,7 @@ impl Node {
             .and_then(|()| {
                 self.state
                     .members
-                    .validate(&request, self.options.max_learners)
+                    .validate_proposal(&request, self.options.max_learners)
             })
             .and_then(|()| self.check_membership(&request))
             .and_then(|()| self.check_write_proof(&request));
@@ -190,7 +202,7 @@ impl Node {
 
     fn check_membership(&self, request: &C) -> std::result::Result<(), KvError> {
         let urls = match request {
-            C::Add(member) => &member.peer_ur_ls[..],
+            C::Add(member) | C::AddObserver { member, .. } => &member.peer_ur_ls[..],
             C::Update(member) => &member.peer_ur_ls[..],
             _ => &[],
         };
@@ -252,7 +264,11 @@ impl Node {
                 C::Promote(_) => {
                     voters.iter().filter(|m| connected(m.id)).count() >= voters.len().div_ceil(2)
                 }
-                C::Update(_) | C::List(_) | C::Publish { .. } => true,
+                C::Update(_)
+                | C::List(_)
+                | C::Publish { .. }
+                | C::AddObserver { .. }
+                | C::RemoveObserver(_) => true,
             };
             if !healthy {
                 return Err(KvError::new(Code::Unavailable, "unhealthy cluster"));
@@ -648,5 +664,240 @@ mod tests {
         let node = new_shared_member(dir.path(), &[seed, put(1)]).await;
         assert_eq!((node.state.applied, node.state.revision), (3, 2));
         assert!(node.state.members_row.is_some());
+    }
+
+    /// Send `request` on the leader, commit it, and return the outcome.
+    async fn cluster(node: &mut Node, request: C) -> std::result::Result<Value, KvError> {
+        let (tx, mut rx) = oneshot::channel();
+        node.cluster_request(request, Default::default(), tx)
+            .unwrap();
+        commit_with_peer(node).await;
+        let value = rx.try_recv().expect("no reply").unwrap();
+        let outcome: Outcome<Value> = serde_json::from_value(value).unwrap();
+        outcome.result
+    }
+
+    /// An observer joins the member list as a learner, stays out of the Raft configuration,
+    /// cannot be promoted, and MemberRemove removes it.
+    #[tokio::test]
+    async fn an_observer_stays_out_of_the_raft_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        let conf = node.raw.raft.prs().conf().to_conf_state();
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let request = C::AddObserver {
+            member: observer.clone(),
+            max: 0,
+        };
+        let added = cluster(&mut node, request).await.unwrap();
+        assert_eq!(added["member"]["id"], 9, "{added}");
+        assert_eq!(added["member"]["is_learner"], true, "{added}");
+        assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
+        assert!(node.state.members.observers.contains_key(&9));
+        // The observer lives in its own row; the members row has no trace of it.
+        let state = node.worker.state();
+        let members = state
+            .applied_state()
+            .get(crate::cluster::KEY)
+            .await
+            .unwrap();
+        let members = String::from_utf8(members.unwrap().to_vec()).unwrap();
+        assert!(
+            !members.contains("observer") && !members.contains("127.0.0.1:9"),
+            "{members}"
+        );
+        let observers = state
+            .applied_state()
+            .get(crate::cluster::OBSERVERS_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let row: crate::cluster::ObserversRow = serde_json::from_slice(&observers).unwrap();
+        assert!(row.observers.contains_key(&9));
+        // The leader's --max-observers applies, not the request's.
+        let second = C::AddObserver {
+            member: crate::proto::etcdserverpb::Member {
+                id: 10,
+                peer_ur_ls: vec!["http://127.0.0.1:10".into()],
+                ..Default::default()
+            },
+            max: 5,
+        };
+        let refused = cluster(&mut node, second).await.unwrap_err();
+        assert_eq!(refused.code, Code::FailedPrecondition as i32);
+        let refused = cluster(&mut node, C::Promote(9)).await.unwrap_err();
+        assert_eq!(refused.code, Code::FailedPrecondition as i32);
+        let listed = cluster(&mut node, C::List(Default::default()))
+            .await
+            .unwrap();
+        let ids: Vec<_> = listed["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 9]);
+        cluster(&mut node, C::Remove(9)).await.unwrap();
+        assert!(node.state.members.observers.is_empty());
+        assert!(node.state.members.removed_observers.contains(&9));
+        // The members row never changed: observers have their own row.
+        assert!(!node.state.members.removed.contains(&9));
+        assert_eq!(node.raw.raft.prs().conf().to_conf_state(), conf);
+    }
+
+    /// A leader that requires peer TLS refuses an observer at a plaintext peer URL before it
+    /// proposes anything, as it does for a member add.
+    #[tokio::test]
+    async fn a_remote_cluster_refuses_a_plaintext_observer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        // Opening with it needs a TLS transport; the check under test reads only the option.
+        node.options.require_peer_tls = true;
+        let applied = node.state.applied;
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec!["http://10.0.0.9:2380".into()],
+            ..Default::default()
+        };
+        let refused = cluster(
+            &mut node,
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, Code::InvalidArgument as i32);
+        assert!(node.state.members.observers.is_empty());
+        // No cluster entry was proposed.
+        assert_eq!(node.raw.raft.raft_log.last_index(), applied);
+        // The same observer at an HTTPS URL passes the check.
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec!["https://10.0.0.9:2380".into()],
+            ..Default::default()
+        };
+        cluster(
+            &mut node,
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// An observer add is a configuration change of no node: while it is pending, a member
+    /// update to the same peer URL waits ("reconfiguration is in progress"), so the two cannot
+    /// both pass their checks before either applies. After it applies, the update is refused.
+    #[tokio::test]
+    async fn an_observer_add_and_a_member_update_cannot_claim_one_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        let url = "http://127.0.0.1:9".to_owned();
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec![url.clone()],
+            ..Default::default()
+        };
+        let (tx, mut added) = oneshot::channel();
+        node.cluster_request(
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+            Default::default(),
+            tx,
+        )
+        .unwrap();
+        node.drive_ready().await.unwrap();
+        // Not committed yet: the update is refused before it is proposed.
+        let update = C::Update(crate::proto::etcdserverpb::MemberUpdateRequest {
+            id: 2,
+            peer_ur_ls: vec![url.clone()],
+        });
+        let (tx, mut updated) = oneshot::channel();
+        node.cluster_request(update.clone(), Default::default(), tx)
+            .unwrap();
+        let refused: Outcome<Value> =
+            serde_json::from_value(updated.try_recv().unwrap().unwrap()).unwrap();
+        let refused = refused.result.unwrap_err();
+        assert_eq!(
+            refused.code,
+            Code::Unavailable as i32,
+            "{}",
+            refused.message
+        );
+        commit_with_peer(&mut node).await;
+        added.try_recv().unwrap().unwrap();
+        // Applied: the proposal check refuses the URL.
+        let refused = cluster(&mut node, update).await.unwrap_err();
+        assert_eq!(refused.code, Code::AlreadyExists as i32);
+        let owners = node
+            .state
+            .members
+            .listed()
+            .into_iter()
+            .filter(|member| member.peer_ur_ls.contains(&url))
+            .count();
+        assert_eq!(owners, 1);
+    }
+
+    /// Under backpressure a member update fails at once instead of waiting in the queue, where
+    /// it would later enter the log without its peer URL check, after an observer add claimed
+    /// the URL. The observer add then owns the URL alone.
+    #[tokio::test]
+    async fn a_member_update_under_backpressure_cannot_take_an_observer_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        let (tx, _queued) = oneshot::channel();
+        node.defer_command(
+            "queued".into(),
+            put(1).encode().unwrap(),
+            ClientResponse::Kv(tx),
+        );
+        assert!(node.must_wait());
+        let url = "http://127.0.0.1:9".to_owned();
+        let update = C::Update(crate::proto::etcdserverpb::MemberUpdateRequest {
+            id: 2,
+            peer_ur_ls: vec![url.clone()],
+        });
+        let (tx, mut updated) = oneshot::channel();
+        node.cluster_request(update, Default::default(), tx)
+            .unwrap();
+        let refused = updated.try_recv().unwrap().unwrap_err();
+        assert!(
+            refused.error.contains("too many pending requests"),
+            "{}",
+            refused.error
+        );
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec![url.clone()],
+            ..Default::default()
+        };
+        cluster(
+            &mut node,
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let owners = node
+            .state
+            .members
+            .listed()
+            .into_iter()
+            .filter(|member| member.peer_ur_ls.contains(&url))
+            .count();
+        assert_eq!(owners, 1);
     }
 }

@@ -1486,3 +1486,42 @@ async fn an_abandoned_restore_keeps_the_store_id_and_restores_another_image() {
     let error = open(other, retry).await.err().unwrap();
     assert!(format!("{error:#}").contains("replaced"), "{error:#}");
 }
+
+/// A restore makes a new cluster with the supplied membership: the observers of the source
+/// cluster, live and removed, do not carry over.
+#[tokio::test]
+async fn a_restore_drops_the_observers_of_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot");
+    let mut rows = fixture(&path, 4).await;
+    let observers = crate::cluster::ObserversRow {
+        observers: [(
+            9,
+            crate::proto::etcdserverpb::Member {
+                id: 9,
+                peer_ur_ls: vec!["http://127.0.0.1:9".into()],
+                is_learner: true,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        removed: [10].into(),
+    };
+    rows.push((
+        crate::cluster::OBSERVERS_KEY.to_vec(),
+        serde_json::to_vec(&observers).unwrap(),
+    ));
+    // The membership row stays last, as in every image.
+    rows.sort_by(|a, b| {
+        let members = |key: &[u8]| key == crate::cluster::KEY;
+        (members(&a.0), &a.0).cmp(&(members(&b.0), &b.0))
+    });
+    backup::write_image(&path, rows);
+    let (_, _, restored) = single(&path).await;
+    assert!(
+        !restored
+            .iter()
+            .any(|(key, _)| key == crate::cluster::OBSERVERS_KEY),
+        "the observers row carried over"
+    );
+}

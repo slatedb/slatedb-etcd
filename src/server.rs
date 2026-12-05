@@ -68,6 +68,8 @@ pub struct ServerConfig {
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
+    /// The most observers that an observer add can leave. The leader's value applies.
+    pub max_observers: u32,
     /// A read replica: this member refuses the write probe before a promotion, and stops if it is
     /// a voter. See `--replica`.
     pub replica: bool,
@@ -146,6 +148,7 @@ impl ServerConfig {
             auth_token: "simple".into(),
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+            max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
             replica: false,
             join: false,
             restore_snapshot: None,
@@ -359,6 +362,7 @@ impl Server {
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
+                max_observers: config.max_observers,
                 replica: config.replica,
                 join: config.join,
                 object_store: config.object_store.clone(),

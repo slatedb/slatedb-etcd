@@ -195,6 +195,8 @@ pub struct NodeOptions {
     /// The most learners that a member add can leave. Each proposal carries it, so apply uses
     /// the proposer's value on every member.
     pub max_learners: u32,
+    /// The most observers that an observer add can leave. See `--max-observers`.
+    pub max_observers: u32,
     /// This member is a read replica and stops if it is a voter. See `--replica`.
     pub replica: bool,
     pub join: bool,
@@ -1338,7 +1340,19 @@ impl Node {
             _ => None,
         };
         let Some(mut change) = change else {
-            if self.must_wait() {
+            let update = matches!(
+                &command,
+                RaftCommand::Cluster {
+                    request: crate::cluster::Command::Update(_),
+                    ..
+                }
+            );
+            let wait = self.must_wait();
+            if wait && update {
+                // A queued update would enter the log later without its peer URL check, after
+                // an observer add may have claimed the URL. It fails now; the client retries.
+                response.error(self.error("too many pending requests"));
+            } else if wait {
                 self.defer_command(id, data, response);
             } else {
                 self.propose_data(id, data, response);
