@@ -1329,11 +1329,12 @@ impl Node {
                     ..
                 }
             );
-            if self.must_wait() && update {
+            let wait = self.must_wait();
+            if wait && update {
                 // A queued update would enter the log later without its peer URL check, after
                 // an observer add may have claimed the URL. It fails now; the client retries.
                 response.error(self.error("too many pending requests"));
-            } else if self.must_wait() {
+            } else if wait {
                 self.defer_command(id, data, response);
             } else {
                 self.propose_data(id, data, response);
