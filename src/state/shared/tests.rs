@@ -792,7 +792,13 @@ async fn slow_base() -> (StateMachine, Arc<crate::object::faults::FaultStore>) {
     .unwrap();
     for n in 0..64 {
         state
-            .apply_etcd(n + 1, &put(&format!("k{n}"), &"v".repeat(1024)))
+            .apply_etcd(
+                n + 1,
+                &put(
+                    &format!("k{n}"),
+                    &crate::object::faults::incompressible(16 << 10, n),
+                ),
+            )
             .await
             .unwrap();
     }
@@ -1661,41 +1667,65 @@ async fn epoch(state: &StateMachine) -> u64 {
     manifest.unwrap().writer_epoch()
 }
 
-/// After an upgrade, SSTs written with SlateDB's 4 KiB blocks sit next to the writer's 16 KiB
-/// SSTs. Every row reads back from the writer and from a reader, before and after a compaction
+/// After an upgrade, SSTs that an older build wrote with SlateDB's 4 KiB blocks sit next to SSTs
+/// of the production writer. The writer's SSTs carry about a quarter of the index per data byte,
+/// and every row reads back from the writer and from a reader, before and after a compaction
 /// that merges both block sizes.
 #[tokio::test]
 async fn ssts_with_old_and_new_block_sizes_read_together() {
     use slatedb::config::SstBlockSize;
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let key = |i: usize| format!("etcd/current/key-{i:06}");
+    let state = StateMachine::open_shared(
+        Arc::new(InMemory::new()),
+        "cluster",
+        "test",
+        StateCache::default(),
+        &options(),
+    )
+    .await
+    .unwrap();
+    let source = state.shared.source.clone();
+    let path = source.state();
+    let key = |i: usize| format!("probe/key-{i:06}");
     let value = |i: usize| format!("value-{i}-{}", "x".repeat(400));
-    let open = |block: SstBlockSize| {
-        slatedb::Db::builder("state", store.clone())
-            .with_settings(crate::state::slatedb_settings())
-            .with_sst_block_size(block)
-            .build()
-    };
-    // Rows 0..3000 in 4 KiB blocks, as a build before this change wrote them.
-    let old = open(SstBlockSize::Block4Kib).await.unwrap();
-    for i in 0..3000 {
-        old.put(key(i), value(i)).await.unwrap();
-    }
-    old.flush().await.unwrap();
-    old.close().await.unwrap();
-    // Rows 3000..6000, and new values for 0..500, in the writer's block size.
-    let db = open(super::SST_BLOCK_SIZE).await.unwrap();
-    for i in (3000..6000).chain(0..500) {
-        db.put(key(i), format!("new-{}", value(i))).await.unwrap();
-    }
-    db.flush().await.unwrap();
+    let new_value = |i: usize| format!("new-{}", value(i));
     let expected = |i: usize| {
         if i < 500 || i >= 3000 {
-            format!("new-{}", value(i))
+            new_value(i)
         } else {
             value(i)
         }
     };
+    // Index bytes per SST byte of the newest L0 SST.
+    let index_share = async || {
+        let admin = slatedb::admin::Admin::builder(path.as_str(), source.store.clone()).build();
+        let manifest = admin.read_manifest(None).await.unwrap().unwrap();
+        let sst = &manifest.l0().front().unwrap().sst;
+        sst.info.index_len as f64 / sst.info.index_offset as f64
+    };
+    // Rows 0..3000 with 4 KiB blocks, as a build before this change wrote them.
+    let old = slatedb::Db::builder(path.as_str(), source.store.clone())
+        .with_settings(crate::state::slatedb_settings())
+        .with_sst_block_size(SstBlockSize::Block4Kib)
+        .build()
+        .await
+        .unwrap();
+    for i in 0..3000 {
+        old.put(key(i), value(i)).await.unwrap();
+    }
+    old.flush().await.unwrap();
+    let old_share = index_share().await;
+    old.close().await.unwrap();
+    // Rows 3000..6000, and new values for 0..500, through the production writer.
+    let db = source.open_writer().await.unwrap();
+    for i in (3000..6000).chain(0..500) {
+        db.put(key(i), new_value(i)).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let new_share = index_share().await;
+    assert!(
+        new_share < old_share / 2.0,
+        "the writer did not use larger blocks: index share {new_share} vs {old_share}"
+    );
     let check = async |db: &slatedb::Db| {
         for i in (0..6000).step_by(7) {
             let got = db.get(key(i)).await.unwrap().expect("missing row");
@@ -1709,8 +1739,21 @@ async fn ssts_with_old_and_new_block_sizes_read_together() {
         }
         assert_eq!(rows, 6000);
     };
+    // An old row, an overwritten row, and a new row through a reader.
+    let read = async || {
+        let reader = slatedb::DbReader::builder(path.as_str(), source.store.clone())
+            .build()
+            .await
+            .unwrap();
+        for i in [1000, 100, 4000] {
+            let got = reader.get(key(i)).await.unwrap().expect("missing row");
+            assert_eq!(got, expected(i).as_bytes(), "reader row {i}");
+        }
+        reader.close().await.unwrap();
+    };
     check(&db).await;
-    let admin = slatedb::admin::Admin::builder("state", store.clone()).build();
+    read().await;
+    let admin = slatedb::admin::Admin::builder(path.as_str(), source.store.clone()).build();
     crate::state::maintenance::compact_all(
         &admin,
         &|| Ok(()),
@@ -1720,14 +1763,7 @@ async fn ssts_with_old_and_new_block_sizes_read_together() {
     .await
     .unwrap();
     check(&db).await;
-    let reader = slatedb::DbReader::builder("state", store.clone())
-        .build()
-        .await
-        .unwrap();
-    for i in (0..6000).step_by(11) {
-        let got = reader.get(key(i)).await.unwrap().expect("missing row");
-        assert_eq!(got, expected(i).as_bytes(), "reader row {i}");
-    }
-    reader.close().await.unwrap();
+    read().await;
     db.close().await.unwrap();
+    state.close().await.unwrap();
 }

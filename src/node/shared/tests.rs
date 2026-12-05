@@ -385,9 +385,12 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         .await
         .unwrap();
     let mut kv = KvClient::new(channel.clone());
+    // Incompressible values, so the 16 revisions span several SST blocks and the catch-up pays
+    // several store reads.
     let value = |n: usize| {
         let mut value = format!("v{n}-").into_bytes();
-        value.resize(4 << 10, b'x');
+        value.extend(crate::object::faults::incompressible(4 << 10, n as u64).into_bytes());
+        value.truncate(4 << 10);
         value
     };
     let mut revisions = vec![];
@@ -443,7 +446,8 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         status(&server).await["shared_state"]["base_checkpoint"].as_str() != Some(&base)
     })
     .await;
-    faults.set_delay(Duration::from_millis(40));
+    // 40 ms ends the catch-up before the pin; 150 ms leaves a page no time for a first response.
+    faults.set_delay(Duration::from_millis(90));
     faults.set(DELAY_SST_GET);
     let (send, receive) = mpsc::channel(1);
     send.send(WatchRequest {

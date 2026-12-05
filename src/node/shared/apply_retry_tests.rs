@@ -386,7 +386,8 @@ async fn retried(worker: &mut Worker, faults: &Arc<FaultStore>, job: Vec<Entry>)
 async fn a_failed_diagnostic_or_compaction_read_retries() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let mut state = cold(faults.clone()).await;
-    let value = "d".repeat(8 << 10);
+    // A value that fills its own SST block, so the Get must read the store.
+    let value = crate::object::faults::incompressible(20 << 10, 2);
     let diagnostic = |index: u64, operation| {
         RaftCommand::Diagnostic(crate::Command {
             id: index.to_string(),

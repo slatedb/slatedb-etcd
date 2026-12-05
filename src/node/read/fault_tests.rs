@@ -62,8 +62,14 @@ async fn flushed_in(
     };
     let server = Server::start(config(dir)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
-    let body = r#"{"operations":[{"op":"put","key":"d","value":"diagnostic"}]}"#;
-    let (code, reply) = http(&server, "POST", "/kv", body).await;
+    // The diagnostic row fills its own SST block, so its read cannot come from a block that
+    // startup read for other rows.
+    let value = format!(
+        "diagnostic-{}",
+        crate::object::faults::incompressible(20 << 10, 1)
+    );
+    let body = format!(r#"{{"operations":[{{"op":"put","key":"d","value":"{value}"}}]}}"#);
+    let (code, reply) = http(&server, "POST", "/kv", &body).await;
     assert_eq!(code, 200, "{reply}");
     let client = channel(&server).await;
     let mut kv = KvClient::new(client.clone());

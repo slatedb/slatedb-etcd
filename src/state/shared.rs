@@ -1166,10 +1166,11 @@ async fn disk_cache(
 /// The data block size of the SSTs that the writer flushes and compacts.
 ///
 /// An SST index holds one entry per block, and a point read whose index is not in the metadata
-/// cache reads it. With SlateDB's 4 KiB default the index is about 45 bytes per key at etcd's
-/// key sizes (a current and a history row per key), 4.5 GB for 100M keys. 16 KiB blocks cut it
-/// to about 9 bytes per key, so the metadata of 100M keys fits a metadata cache of 1 GiB, at the
-/// cost of reading 16 KiB instead of 4 KiB for a block that misses the block cache. Each SST
+/// cache reads it. Measured with ~30-byte keys and a current and a history row of 1 KiB per key,
+/// the index is about 45 bytes per key with SlateDB's 4 KiB default and about 9 with 16 KiB
+/// blocks; Bloom filters add about 2.5 bytes per key either way. Index and filters of 100M such
+/// keys then take about 1.15 GB of metadata cache instead of 4.8 GB. The cost is reading 16 KiB
+/// instead of 4 KiB for a block that misses the block cache. Each SST
 /// records its own block offsets, so SSTs written with 4 KiB blocks stay readable, and
 /// compaction rewrites them over time.
 pub(crate) const SST_BLOCK_SIZE: slatedb::config::SstBlockSize =
