@@ -526,7 +526,12 @@ async fn add_observer(
             request.name
         },
         peer_ur_ls: request.peer_urls,
-        client_ur_ls: request.client_urls,
+        // MemberList shows absolute URLs, as a member publishes them.
+        client_ur_ls: request
+            .client_urls
+            .iter()
+            .map(|url| crate::cluster::url(url))
+            .collect(),
         is_learner: true,
     };
     let credentials = crate::auth::Credentials {
