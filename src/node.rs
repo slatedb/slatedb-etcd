@@ -330,6 +330,10 @@ pub struct Node {
     /// Leader: the observer ReadIndex requests that wait for their round, by observer and
     /// context.
     observer_read_replies: HashMap<(u64, Vec<u8>), oneshot::Sender<Message>>,
+    /// Observer: whether the applied membership lists this member as an observer. The server
+    /// serves clients only from then on, so an observer that is not registered yet never serves
+    /// its empty view. Always true for other members.
+    registered: tokio::sync::watch::Sender<bool>,
     state: AppliedState,
     worker: Worker,
     /// The submitted apply jobs, the delivered commit index, and the queued state reads. See
@@ -624,6 +628,7 @@ impl Node {
             reads: read::table::ReadIndexTable::new(),
             observer_reads: None,
             observer_read_replies: HashMap::new(),
+            registered: tokio::sync::watch::channel(!options.observer).0,
             tail: None,
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
@@ -661,6 +666,7 @@ impl Node {
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
         node.check_replica()?;
+        node.note_registration();
         if node.options.max_observers > 0 {
             // The ring starts empty above the recovered index: it serves nothing at or below it.
             let applied = node.state.applied;
@@ -727,6 +733,20 @@ impl Node {
     }
 
     /// Shared mode: the write probes that this member runs for the leader.
+    /// Whether this member may serve clients: always, except an observer that its applied
+    /// membership does not list yet. See `registered`.
+    pub(crate) fn registered(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.registered.subscribe()
+    }
+
+    /// Observer: mark the member registered once the applied membership lists it. It stays
+    /// registered; a removal stops the member instead (`check_observer`).
+    pub(super) fn note_registration(&self) {
+        if self.options.observer && self.state.members.observers.contains_key(&self.options.id) {
+            self.registered.send_replace(true);
+        }
+    }
+
     /// Observer: take the channel of the ReadIndex requests that Raft sends to the leader.
     pub(crate) fn observer_reads(&mut self) -> Option<mpsc::UnboundedReceiver<Message>> {
         if !self.options.observer {

@@ -409,6 +409,7 @@ impl Server {
         #[cfg(test)]
         let apply_hold = node.apply_hold();
         let mut node = node;
+        let registered = node.registered();
         let observer = match (&config.observe_from, node.observer_reads()) {
             (Some(upstream), Some(reads)) => Some((
                 crate::observer::Observer {
@@ -494,12 +495,21 @@ impl Server {
         if let Some((observer, reads)) = observer {
             tasks.spawn(observer.run(reads, stop.subscribe()));
         }
-        tasks.spawn(crate::tls::serve_until(
-            listener,
-            client_app,
-            client_tls,
-            stopped(stop.subscribe()),
-        ));
+        // An observer serves clients only once its applied membership lists it: before that it
+        // has no state of the cluster to serve. The listener stays bound meanwhile.
+        let mut registered = registered;
+        let until = stopped(stop.subscribe());
+        let mut stop_wait = stop.subscribe();
+        tasks.spawn(async move {
+            let ready = tokio::select! {
+                result = registered.wait_for(|registered| *registered) => result.is_ok(),
+                _ = stop_wait.wait_for(|stopped| *stopped) => false,
+            };
+            if !ready {
+                return Ok(());
+            }
+            crate::tls::serve_until(listener, client_app, client_tls, until).await
+        });
         if let Some(listener) = peer_listener {
             tasks.spawn(crate::tls::serve_until(
                 listener,

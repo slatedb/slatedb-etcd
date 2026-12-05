@@ -748,6 +748,37 @@ async fn only_registered_observers_get_data() {
     );
     assert_eq!(tail_as(voter, 12345).await, reqwest::StatusCode::FORBIDDEN);
     assert_eq!(tail_as(voter, 2).await, reqwest::StatusCode::CONFLICT);
+    // A process with an unregistered ID gets no data and serves no client: a read on it never
+    // succeeds, not even an empty serializable one.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = pool.observer_config.clone();
+    config.dir = dir.path().join("unregistered");
+    config.id = 4242;
+    let address = crate::server::test_port();
+    config.listen = address.parse().unwrap();
+    config.peers.insert(4242, address.clone());
+    config.client_peers.insert(4242, address);
+    let unregistered = Server::start(config).await.unwrap();
+    for _ in 0..5 {
+        let endpoint = tonic::transport::Endpoint::from_shared(unregistered.client_url())
+            .unwrap()
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_millis(500));
+        let read = match endpoint.connect().await {
+            Ok(channel) => KvClient::new(channel)
+                .range(RangeRequest {
+                    key: "k".into(),
+                    serializable: true,
+                    ..Default::default()
+                })
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        assert!(!read, "an unregistered observer served a read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    unregistered.shutdown().await.unwrap();
     // A fresh directory that uses voter 2's ID as an observer ID stops at its first request.
     let dir = tempfile::tempdir().unwrap();
     let mut config = pool.observer_config.clone();
@@ -876,19 +907,35 @@ async fn a_removed_observer_delivers_no_later_watch_event() {
         .await
         .unwrap();
     pool.put("w", "after-removal").await;
+    // Every upstream applied the removal before the observer asks again: it learns it from
+    // them (409), not from its own log.
+    for voter in &pool.voters {
+        eventually("the removal on every voter", async || {
+            tail_as(voter, pool.id).await == reqwest::StatusCode::CONFLICT
+        })
+        .await;
+    }
     paused.store(false, std::sync::atomic::Ordering::Relaxed);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while let Ok(Ok(Some(message))) = tokio::time::timeout_at(deadline, events.message()).await {
-        for event in message.events {
-            let value = event.kv.map(|kv| kv.value).unwrap_or_default();
-            assert_ne!(
-                value,
-                b"after-removal".to_vec(),
-                "a removed observer delivered a write"
-            );
+    // The Watch ends without the write, and the server exits with the removal.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match tokio::time::timeout_at(deadline, events.message()).await {
+            Ok(Ok(Some(message))) => {
+                for event in message.events {
+                    let value = event.kv.map(|kv| kv.value).unwrap_or_default();
+                    assert_ne!(
+                        value,
+                        b"after-removal".to_vec(),
+                        "a removed observer delivered"
+                    );
+                }
+            }
+            Ok(_) => break,
+            Err(_) => panic!("the Watch of a removed observer stayed open"),
         }
     }
-    let _ = pool.observer.shutdown().await;
+    let stopped = pool.observer.shutdown().await.unwrap_err();
+    assert!(format!("{stopped:#}").contains("removed"), "{stopped:#}");
     for server in pool.voters {
         server.shutdown().await.unwrap();
     }

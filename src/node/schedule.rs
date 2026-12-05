@@ -246,6 +246,7 @@ impl Node {
             if let Some(tail) = &self.tail {
                 tail.set_membership(&self.state.members);
             }
+            self.note_registration();
             self.sync_members();
             // Each checkpoint must hold the membership that Raft uses.
             self.writer.request_publication(self.state.applied);

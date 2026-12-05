@@ -469,8 +469,8 @@ async fn observer_read_index(
 }
 
 /// Admit a tail or record request only from an observer of this member's applied membership,
-/// so an unregistered or removed ID gets no data (403). A member of the Raft configuration gets
-/// 409: it can never run as an observer.
+/// so an unknown ID gets no data (403, retryable: an upstream can apply the registration late).
+/// A member of the Raft configuration and a removed observer get 409: they never run as one.
 fn registered(
     source: &crate::node::TailSource,
     headers: &HeaderMap,
@@ -484,6 +484,11 @@ fn registered(
         Some(id) if source.is_member(id) => Err((
             StatusCode::CONFLICT,
             "a member of the Raft configuration cannot run as an observer",
+        )),
+        // Terminal too: the observer learns its removal even if it never applies it.
+        Some(id) if source.removed(id) => Err((
+            StatusCode::CONFLICT,
+            "the observer was removed from the cluster",
         )),
         _ => Err((StatusCode::FORBIDDEN, "not a registered observer")),
     }

@@ -125,7 +125,7 @@ impl Observer {
         if response.status() == reqwest::StatusCode::GONE {
             return self.bootstrap(&position).await;
         }
-        conflict(&response, self.id)?;
+        let response = conflict(response, self.id).await?;
         let body = response.error_for_status()?.bytes().await?;
         let mut message = Message::decode(body)?;
         let Some(leader) = leader(&message, &position) else {
@@ -169,7 +169,7 @@ impl Observer {
     async fn bootstrap(&self, position: &ObserverPosition) -> Result<()> {
         let url = format!("{}{RECORD_ROUTE}", crate::cluster::url(self.upstream()));
         let response = self.get(&url).await?;
-        conflict(&response, self.id)?;
+        let response = conflict(response, self.id).await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("the upstream has no snapshot record yet");
         }
@@ -322,15 +322,14 @@ impl std::fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
-/// A 409 reply: the upstream's membership has this ID in the Raft configuration.
-fn conflict(response: &reqwest::Response, id: u64) -> Result<()> {
-    if response.status() == reqwest::StatusCode::CONFLICT {
-        return Err(Fatal(format!(
-            "member {id} is in the cluster's Raft configuration and cannot run as an observer"
-        ))
-        .into());
+/// A 409 reply: the upstream's membership has this ID in the Raft configuration, or removed
+/// it. Either way this process must not run as an observer.
+async fn conflict(response: reqwest::Response, id: u64) -> Result<reqwest::Response> {
+    if response.status() != reqwest::StatusCode::CONFLICT {
+        return Ok(response);
     }
-    Ok(())
+    let reason = response.text().await.unwrap_or_default();
+    Err(Fatal(format!("observer {id} stops: {reason}")).into())
 }
 
 /// The peer URLs of `--observe-from`: comma-separated, empty items dropped.
