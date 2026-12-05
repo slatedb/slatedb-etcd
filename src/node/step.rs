@@ -30,23 +30,26 @@ impl Node {
              the flag",
             self.options.id
         );
-        if self.options.observer {
-            let id = self.options.id;
-            let members = &self.state.members;
-            // The observer's local Raft lists it as a learner, but the cluster's membership row
-            // must not: a voter's or a learner's data directory cannot run as an observer.
-            ensure!(
-                !members.members.contains_key(&id),
-                "member {id} is in the cluster's Raft configuration and cannot run as an \
-                 observer (--observe-from)"
-            );
-            // MemberRemove of an observer ends it: it must not serve reads or Watch of a
-            // cluster it left.
-            ensure!(
-                !members.removed_observers.contains(&id),
-                "observer {id} was removed from the cluster"
-            );
+        self.check_observer(&self.state.members)
+    }
+
+    /// Stop an observer that `members` lists in the Raft configuration (a voter's or a
+    /// learner's ID), or that it removed: it must not serve reads or Watch of a cluster it does
+    /// not observe. Apply checks the membership of a completion before it publishes any of it.
+    pub(super) fn check_observer(&self, members: &crate::cluster::Store) -> Result<()> {
+        if !self.options.observer {
+            return Ok(());
         }
+        let id = self.options.id;
+        ensure!(
+            !members.members.contains_key(&id),
+            "member {id} is in the cluster's Raft configuration and cannot run as an observer \
+             (--observe-from)"
+        );
+        ensure!(
+            !members.removed_observers.contains(&id),
+            "observer {id} was removed from the cluster"
+        );
         Ok(())
     }
 

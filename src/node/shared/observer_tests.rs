@@ -713,3 +713,183 @@ async fn the_read_index_route_takes_only_short_requests() {
     );
     pool.shutdown().await;
 }
+
+/// GET a tail page from `server` as observer `id`; return the status.
+async fn tail_as(server: &Server, id: u64) -> reqwest::StatusCode {
+    let store = status(server).await["shared_state"]["store_id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_default();
+    reqwest::Client::new()
+        .get(format!(
+            "http://{}{}?from=1",
+            server.client_addr(),
+            crate::node::TAIL_ROUTE
+        ))
+        .header(crate::peer::CLUSTER, &server.config().cluster_id)
+        .header(crate::peer::STORE, store)
+        .header(crate::observer::OBSERVER_HEADER, id.to_string())
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// A member serves its tail only to registered observers: an unused ID gets 403 and a voter's
+/// ID 409. An observer process with a voter's ID stops with an error instead of running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_registered_observers_get_data() {
+    let pool = Pool::start(3).await;
+    pool.check_reads("k", 2).await;
+    let voter = pool.voter(1);
+    assert_ne!(
+        tail_as(voter, pool.id).await,
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(tail_as(voter, 12345).await, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(tail_as(voter, 2).await, reqwest::StatusCode::CONFLICT);
+    // A fresh directory that uses voter 2's ID as an observer ID stops at its first request.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = pool.observer_config.clone();
+    config.dir = dir.path().join("impostor");
+    config.id = 2;
+    let address = crate::server::test_port();
+    config.listen = address.parse().unwrap();
+    config.peers.insert(2, address.clone());
+    config.client_peers.insert(2, address);
+    let impostor = Server::start(config).await.unwrap();
+    let mut stopped = None;
+    eventually("the impostor stops", async || {
+        if impostor.client_addr().port() == 0 {
+            return true;
+        }
+        stopped = Some(
+            KvClient::new(
+                match tonic::transport::Endpoint::from_shared(impostor.client_url())
+                    .unwrap()
+                    .connect()
+                    .await
+                {
+                    Ok(channel) => channel,
+                    Err(_) => return true,
+                },
+            )
+            .range(RangeRequest {
+                key: "k".into(),
+                serializable: true,
+                ..Default::default()
+            })
+            .await
+            .is_err(),
+        );
+        stopped == Some(true)
+    })
+    .await;
+    let error = impostor.shutdown().await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot run as an observer"),
+        "{error:#}"
+    );
+    pool.shutdown().await;
+}
+
+/// A slow observer whose apply lags behind a backlog larger than its whole pending log quota
+/// waits for apply instead of failing, and the same process then catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_observer_waits_for_its_log_quota() {
+    let pool = Pool::start_full(
+        3,
+        |_| {},
+        |config| {
+            config.log_memory.pending_bytes = 9 << 20;
+            config.fault_controls = true;
+        },
+    )
+    .await;
+    pool.check_reads("k", 2).await;
+    let delay = async |delay_ms: u64| {
+        reqwest::Client::new()
+            .post(format!(
+                "http://{}/debug/apply-delay",
+                pool.observer.client_addr()
+            ))
+            .json(&serde_json::json!({ "delay_ms": delay_ms }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    delay(5000).await;
+    let leader = pool.leader().await;
+    let mut kv = KvClient::new(channel(pool.voter(leader)).await);
+    // About 12 MiB of 4 KiB values: more than the observer's whole 9 MiB pending quota.
+    for n in 0..3000 {
+        kv.put(PutRequest {
+            key: format!("big-{n}").into(),
+            value: vec![b'x'; 4096],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    delay(0).await;
+    pool.check_reads("k", 2).await;
+    assert_eq!(pool.read("big-2999").await.unwrap(), Some(vec![b'x'; 4096]));
+    pool.shutdown().await;
+}
+
+/// A Watch on an observer never delivers a write that follows the observer's removal, also when
+/// the removal and the write reach it together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_observer_delivers_no_later_watch_event() {
+    use crate::proto::etcdserverpb::{
+        watch_client::WatchClient, watch_request, WatchCreateRequest, WatchRequest,
+    };
+    let pool = Pool::start(3).await;
+    pool.check_reads("w", 2).await;
+    let (requests, receiver) = tokio::sync::mpsc::channel(4);
+    requests
+        .send(WatchRequest {
+            request_union: Some(watch_request::RequestUnion::CreateRequest(
+                WatchCreateRequest {
+                    key: b"w".to_vec(),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let mut events = WatchClient::new(channel(&pool.observer).await)
+        .watch(tokio_stream::wrappers::ReceiverStream::new(receiver))
+        .await
+        .unwrap()
+        .into_inner();
+    // The created response.
+    events.message().await.unwrap().unwrap();
+    // The removal and the write reach the paused observer in one tail page.
+    let paused = pool.observer_config.observer_paused.clone();
+    paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    let leader = pool.leader().await;
+    ClusterClient::new(channel(pool.voter(leader)).await)
+        .member_remove(MemberRemoveRequest { id: pool.id })
+        .await
+        .unwrap();
+    pool.put("w", "after-removal").await;
+    paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Ok(Some(message))) = tokio::time::timeout_at(deadline, events.message()).await {
+        for event in message.events {
+            let value = event.kv.map(|kv| kv.value).unwrap_or_default();
+            assert_ne!(
+                value,
+                b"after-removal".to_vec(),
+                "a removed observer delivered a write"
+            );
+        }
+    }
+    let _ = pool.observer.shutdown().await;
+    for server in pool.voters {
+        server.shutdown().await.unwrap();
+    }
+}

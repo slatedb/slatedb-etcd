@@ -103,6 +103,12 @@ pub(crate) struct TailSource {
     /// knows where to forward writes and ReadIndex requests. Zero when unknown.
     leader: AtomicU64,
     term: AtomicU64,
+    /// The observers and the Raft members of this member's applied membership. Only observers
+    /// get entries or a record.
+    observers: Mutex<(
+        std::collections::BTreeSet<u64>,
+        std::collections::BTreeSet<u64>,
+    )>,
 }
 
 impl TailSource {
@@ -119,7 +125,26 @@ impl TailSource {
             last: watch::channel(floor).0,
             leader: AtomicU64::new(0),
             term: AtomicU64::new(0),
+            observers: Mutex::default(),
         }
+    }
+
+    /// Record the observers and the Raft members of the applied membership.
+    pub(crate) fn set_membership(&self, members: &crate::cluster::Store) {
+        *self.observers.lock().unwrap() = (
+            members.observers.keys().copied().collect(),
+            members.members.keys().copied().collect(),
+        );
+    }
+
+    /// Whether `id` is an observer of the applied membership.
+    pub(crate) fn serves(&self, id: u64) -> bool {
+        self.observers.lock().unwrap().0.contains(&id)
+    }
+
+    /// Whether `id` is in the Raft configuration of the applied membership.
+    pub(crate) fn is_member(&self, id: u64) -> bool {
+        self.observers.lock().unwrap().1.contains(&id)
     }
 
     /// Record the leader and the term that this member knows.

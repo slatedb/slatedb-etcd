@@ -217,6 +217,11 @@ impl Node {
         };
         let durable = self.state.durable_applied.max(state.durable_applied);
         let membership_changed = !std::sync::Arc::ptr_eq(&self.state.members, &state.members);
+        if membership_changed {
+            // An observer that this completion removes stops before any of it reaches a read,
+            // a Watch, or a revision waiter.
+            self.check_observer(&state.members)?;
+        }
         let mut state = state;
         let batch = state.watch.take();
         self.state = state;
@@ -238,8 +243,9 @@ impl Node {
         self.raw.mut_store().applied_to(self.state.applied);
         self.note_base();
         if membership_changed {
-            // An observer that the applied membership removed stops here.
-            self.check_replica()?;
+            if let Some(tail) = &self.tail {
+                tail.set_membership(&self.state.members);
+            }
             self.sync_members();
             // Each checkpoint must hold the membership that Raft uses.
             self.writer.request_publication(self.state.applied);

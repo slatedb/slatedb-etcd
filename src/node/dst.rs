@@ -2147,3 +2147,35 @@ async fn observer_reads_stay_linearizable_under_faults() {
         sim.assert_observer_outside();
     }
 }
+
+/// A member that installs a snapshot record (a replaced voter that joins empty) serves no tail at
+/// or below the record: an observer that asks gets 410 and starts again from a record. The first
+/// entry it serves above the record names the record's term as its previous term.
+#[tokio::test]
+async fn a_member_tail_starts_above_its_installed_snapshot() {
+    let mut sim = Simulation::with_observer(105).await;
+    sim.write(5).await;
+    let mut writers = BTreeMap::new();
+    sim.publish_view(&mut writers).await;
+    sim.settle(5).await;
+    let leader = sim.leader().unwrap();
+    let replaced = (1..=3).find(|&id| id != leader).unwrap();
+    sim.replace(replaced, 0).await;
+    sim.settle(40).await;
+    let node = &sim.nodes[&replaced];
+    let record = node.raw.store().recovery_snapshot().get_metadata().clone();
+    assert!(record.index > 0, "the replaced member installed no record");
+    let source = node.tail_source().unwrap();
+    assert!(matches!(
+        source.read(record.index, 1 << 20),
+        Tail::Gone { first } if first > record.index
+    ));
+    sim.write(2).await;
+    let source = sim.nodes[&replaced].tail_source().unwrap();
+    match source.read(record.index + 1, 1 << 20) {
+        Tail::Entries { prev_term, entries } if !entries.is_empty() => {
+            assert_eq!(prev_term, record.term);
+        }
+        other => panic!("{other:?}"),
+    }
+}

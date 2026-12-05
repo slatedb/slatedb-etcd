@@ -33,6 +33,9 @@ use crate::node::{Event, ObserverPosition};
 
 /// The peer route of the snapshot record that an observer starts from.
 pub(crate) const RECORD_ROUTE: &str = "/raft/observer-record";
+/// The header in which an observer names its ID. A member serves its tail and its record only
+/// to the observers of its applied membership.
+pub(crate) const OBSERVER_HEADER: &str = "x-observer-id";
 /// The peer route of an observer ReadIndex request on the leader.
 pub(crate) const READ_INDEX_ROUTE: &str = "/raft/read-index";
 /// The wait after a failed request.
@@ -83,6 +86,10 @@ impl Observer {
                 _ = stop.changed() => break,
                 result = this.follow_once() => {
                     if let Err(error) = result {
+                        if error.is::<Fatal>() {
+                            reading.abort();
+                            return Err(error);
+                        }
                         tracing::debug!(%error, upstream = this.upstream(), "observer tail");
                         this.current.fetch_add(1, Relaxed);
                         this.empty.store(0, Relaxed);
@@ -118,6 +125,7 @@ impl Observer {
         if response.status() == reqwest::StatusCode::GONE {
             return self.bootstrap(&position).await;
         }
+        conflict(&response, self.id)?;
         let body = response.error_for_status()?.bytes().await?;
         let mut message = Message::decode(body)?;
         let Some(leader) = leader(&message, &position) else {
@@ -138,7 +146,7 @@ impl Observer {
                 // idle cluster: an empty append teaches it. It commits nothing.
                 message.log_term = position.last_term;
                 message.commit = 0;
-                return self.step(message).await;
+                self.step(message).await?;
             }
             return Ok(());
         }
@@ -146,7 +154,11 @@ impl Observer {
         // `log_term` is the upstream's term at our last index: Raft's prefix check compares it
         // with ours, so a log that differs from the committed log takes nothing.
         let last = message.entries.last().map_or(0, |entry| entry.index);
-        self.step(message).await?;
+        if !self.step(message).await? {
+            // The pending log is full while apply catches up: ask for the same page later.
+            tokio::time::sleep(BACKOFF).await;
+            return Ok(());
+        }
         if self.position().await?.last_index < last {
             bail!("the upstream's log does not continue this log");
         }
@@ -157,6 +169,7 @@ impl Observer {
     async fn bootstrap(&self, position: &ObserverPosition) -> Result<()> {
         let url = format!("{}{RECORD_ROUTE}", crate::cluster::url(self.upstream()));
         let response = self.get(&url).await?;
+        conflict(&response, self.id)?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("the upstream has no snapshot record yet");
         }
@@ -174,11 +187,24 @@ impl Observer {
             // This upstream has no record newer than this log; another one may.
             bail!("the upstream has no newer record");
         }
-        // Only in this local copy: raft-rs takes a snapshot only for a member it lists.
         let conf = metadata.conf_state.get_or_insert_with(Default::default);
-        if !conf.learners.contains(&self.id) {
-            conf.learners.push(self.id);
+        let listed = [
+            &conf.voters,
+            &conf.learners,
+            &conf.voters_outgoing,
+            &conf.learners_next,
+        ]
+        .into_iter()
+        .any(|ids| ids.contains(&self.id));
+        if listed {
+            return Err(Fatal(format!(
+                "member {} is in the cluster's Raft configuration and cannot run as an observer",
+                self.id
+            ))
+            .into());
         }
+        // Only in this local copy: raft-rs takes a snapshot only for a member it lists.
+        conf.learners.push(self.id);
         let view = crate::state::transfer::ViewDescriptor::decode(&snapshot.data)?
             .context("the record names no checkpoint")?;
         self.shared.receive(view.checkpoint()?).await?;
@@ -189,7 +215,8 @@ impl Observer {
             index = metadata.index,
             "observer installs a snapshot record"
         );
-        self.step(message).await
+        self.step(message).await?;
+        Ok(())
     }
 
     /// Post each ReadIndex request of the node to the leader, and step the replies.
@@ -238,7 +265,8 @@ impl Observer {
         reply.from = position.leader;
         reply.to = self.id;
         reply.term = position.term;
-        self.step(reply).await
+        self.step(reply).await?;
+        Ok(())
     }
 
     /// The peer URL of the member that the observer follows now.
@@ -256,15 +284,18 @@ impl Observer {
         Ok(rx.await?)
     }
 
-    async fn step(&self, message: Message) -> Result<()> {
+    /// Step `message` into the node. Return false when the node refused it: before its first
+    /// record, or while its pending log is full (apply lags).
+    async fn step(&self, message: Message) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         self.events
             .send(Event::ObserverStep(message, tx))
             .await
             .context("node stopped")?;
-        rx.await?
+        let reply = rx
+            .await?
             .map_err(|error| anyhow::anyhow!("{}", error.error))?;
-        Ok(())
+        Ok(reply["accepted"] == true)
     }
 
     async fn get(&self, url: &str) -> Result<reqwest::Response> {
@@ -272,10 +303,34 @@ impl Observer {
         Ok(self
             .identity
             .headers(http.get(url))
+            .header(OBSERVER_HEADER, self.id.to_string())
             .timeout(REQUEST_TIMEOUT)
             .send()
             .await?)
     }
+}
+
+/// An error that ends the observer, and with it the server.
+#[derive(Debug)]
+struct Fatal(String);
+
+impl std::fmt::Display for Fatal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Fatal {}
+
+/// A 409 reply: the upstream's membership has this ID in the Raft configuration.
+fn conflict(response: &reqwest::Response, id: u64) -> Result<()> {
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        return Err(Fatal(format!(
+            "member {id} is in the cluster's Raft configuration and cannot run as an observer"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// The peer URLs of `--observe-from`: comma-separated, empty items dropped.

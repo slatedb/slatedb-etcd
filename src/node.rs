@@ -665,11 +665,9 @@ impl Node {
             // The ring starts empty above the recovered index: it serves nothing at or below it.
             let applied = node.state.applied;
             let term = node.raw.raft.raft_log.term(applied).unwrap_or(0);
-            node.tail = Some(std::sync::Arc::new(TailSource::new(
-                node.options.observer_tail_bytes,
-                applied,
-                term,
-            )));
+            let tail = TailSource::new(node.options.observer_tail_bytes, applied, term);
+            tail.set_membership(&node.state.members);
+            node.tail = Some(std::sync::Arc::new(tail));
         }
         Ok(node)
     }
@@ -1181,7 +1179,10 @@ impl Node {
                     // Before its first record installs, an observer takes no entries.
                     || (self.state.applied == 0
                         && self.raw.store().snapshot_index() == 0
-                        && message.get_msg_type() == MessageType::MsgAppend);
+                        && message.get_msg_type() == MessageType::MsgAppend)
+                    // The pending log quota, as for an append from the network: while apply
+                    // lags, the observer waits instead of overfilling the log cache.
+                    || !self.admits_peer(&message);
                 if refused {
                     let _ = response.send(Ok(json!({"accepted": false})));
                 } else {

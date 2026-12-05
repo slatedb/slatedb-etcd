@@ -370,6 +370,9 @@ async fn tail(
     let Some(source) = &state.tail else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Err(refusal) = registered(source, &headers) {
+        return refusal.into_response();
+    }
     let max_bytes = query
         .max_bytes
         .unwrap_or(usize::MAX)
@@ -412,6 +415,12 @@ async fn tail(
 async fn observer_record(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(refusal) = admit(&state, &headers) {
         return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    let Some(source) = &state.tail else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(refusal) = registered(source, &headers) {
+        return refusal.into_response();
     }
     let (tx, rx) = oneshot::channel();
     if state
@@ -456,6 +465,27 @@ async fn observer_read_index(
     match tokio::time::timeout(Duration::from_secs(5), rx).await {
         Ok(Ok(reply)) => protobuf(&reply),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Admit a tail or record request only from an observer of this member's applied membership,
+/// so an unregistered or removed ID gets no data (403). A member of the Raft configuration gets
+/// 409: it can never run as an observer.
+fn registered(
+    source: &crate::node::TailSource,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    let id = headers
+        .get(crate::observer::OBSERVER_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    match id {
+        Some(id) if source.serves(id) => Ok(()),
+        Some(id) if source.is_member(id) => Err((
+            StatusCode::CONFLICT,
+            "a member of the Raft configuration cannot run as an observer",
+        )),
+        _ => Err((StatusCode::FORBIDDEN, "not a registered observer")),
     }
 }
 
