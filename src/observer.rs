@@ -70,6 +70,9 @@ pub(crate) struct Observer {
     /// Tests: while set, the observer does not tail, so it falls behind.
     #[cfg(test)]
     pub paused: Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: set by the observer while paused, with no tail request outstanding.
+    #[cfg(test)]
+    pub pause_seen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Observer {
@@ -107,6 +110,8 @@ impl Observer {
     async fn follow_once(&self) -> Result<()> {
         #[cfg(test)]
         if self.paused.load(std::sync::atomic::Ordering::Relaxed) {
+            // Requests run one at a time, so none is outstanding here.
+            self.pause_seen.store(true, Relaxed);
             tokio::time::sleep(Duration::from_millis(50)).await;
             return Ok(());
         }

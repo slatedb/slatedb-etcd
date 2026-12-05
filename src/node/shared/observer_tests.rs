@@ -754,28 +754,32 @@ async fn only_registered_observers_get_data() {
     let mut config = pool.observer_config.clone();
     config.dir = dir.path().join("unregistered");
     config.id = 4242;
-    let address = crate::server::test_port();
-    config.listen = address.parse().unwrap();
-    config.peers.insert(4242, address.clone());
-    config.client_peers.insert(4242, address);
+    // A separate peer listener: it carries the same KV and Watch services.
+    let (client, peer) = (crate::server::test_port(), crate::server::test_port());
+    config.listen = client.parse().unwrap();
+    config.peer_listen = Some(peer.parse().unwrap());
+    config.peers.insert(4242, peer.clone());
+    config.client_peers.insert(4242, client.clone());
     let unregistered = Server::start(config).await.unwrap();
     for _ in 0..5 {
-        let endpoint = tonic::transport::Endpoint::from_shared(unregistered.client_url())
-            .unwrap()
-            .connect_timeout(Duration::from_millis(500))
-            .timeout(Duration::from_millis(500));
-        let read = match endpoint.connect().await {
-            Ok(channel) => KvClient::new(channel)
-                .range(RangeRequest {
-                    key: "k".into(),
-                    serializable: true,
-                    ..Default::default()
-                })
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        assert!(!read, "an unregistered observer served a read");
+        for address in [&client, &peer] {
+            let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+                .unwrap()
+                .connect_timeout(Duration::from_millis(500))
+                .timeout(Duration::from_millis(500));
+            let read = match endpoint.connect().await {
+                Ok(channel) => KvClient::new(channel)
+                    .range(RangeRequest {
+                        key: "k".into(),
+                        serializable: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            assert!(!read, "an unregistered observer served a read on {address}");
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     unregistered.shutdown().await.unwrap();
@@ -901,6 +905,14 @@ async fn a_removed_observer_delivers_no_later_watch_event() {
     // The removal and the write reach the paused observer in one tail page.
     let paused = pool.observer_config.observer_paused.clone();
     paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Wait until the observer saw the pause with no tail request outstanding, so no long poll
+    // admitted earlier can deliver the removal to it.
+    let seen = pool.observer_config.observer_pause_seen.clone();
+    seen.store(false, std::sync::atomic::Ordering::Relaxed);
+    eventually("the observer paused", async || {
+        seen.load(std::sync::atomic::Ordering::Relaxed)
+    })
+    .await;
     let leader = pool.leader().await;
     ClusterClient::new(channel(pool.voter(leader)).await)
         .member_remove(MemberRemoveRequest { id: pool.id })

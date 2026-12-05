@@ -102,6 +102,9 @@ pub struct ServerConfig {
     /// Tests: while set, the observer does not tail. See `crate::observer`.
     #[cfg(test)]
     pub(crate) observer_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: the observer sets it while paused with no tail request outstanding.
+    #[cfg(test)]
+    pub(crate) observer_pause_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -174,6 +177,8 @@ impl ServerConfig {
             manual_compaction: false,
             #[cfg(test)]
             observer_paused: Default::default(),
+            #[cfg(test)]
+            observer_pause_seen: Default::default(),
         }
     }
 }
@@ -426,6 +431,8 @@ impl Server {
                     max_tail_bytes: config.log_memory.pending_bytes / 4,
                     #[cfg(test)]
                     paused: config.observer_paused.clone(),
+                    #[cfg(test)]
+                    pause_seen: config.observer_pause_seen.clone(),
                     events: peer_events.clone(),
                     shared: node.shared_source(),
                     transport: transport.clone(),
@@ -502,26 +509,23 @@ impl Server {
         }
         // An observer serves clients only once its applied membership lists it: before that it
         // has no state of the cluster to serve. The listener stays bound meanwhile.
-        let mut registered = registered;
-        let until = stopped(stop.subscribe());
-        let mut stop_wait = stop.subscribe();
+        // Both listeners carry the KV and Watch services, so both wait.
+        let (until, wait) = (stopped(stop.subscribe()), stop.subscribe());
+        let client_registered = registered.clone();
         tasks.spawn(async move {
-            let ready = tokio::select! {
-                result = registered.wait_for(|registered| *registered) => result.is_ok(),
-                _ = stop_wait.wait_for(|stopped| *stopped) => false,
-            };
-            if !ready {
+            if !once_registered(client_registered, wait).await {
                 return Ok(());
             }
             crate::tls::serve_until(listener, client_app, client_tls, until).await
         });
         if let Some(listener) = peer_listener {
-            tasks.spawn(crate::tls::serve_until(
-                listener,
-                peer_app,
-                peer_tls,
-                stopped(stop.subscribe()),
-            ));
+            let (until, wait) = (stopped(stop.subscribe()), stop.subscribe());
+            tasks.spawn(async move {
+                if !once_registered(registered, wait).await {
+                    return Ok(());
+                }
+                crate::tls::serve_until(listener, peer_app, peer_tls, until).await
+            });
         }
         let shutdown = stop.clone();
         let task = tokio::spawn(async move {
@@ -634,6 +638,17 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.send_replace(true);
+    }
+}
+
+/// Wait until the member may serve (`Node::registered`); false if the server stops first.
+async fn once_registered(
+    mut registered: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        result = registered.wait_for(|registered| *registered) => result.is_ok(),
+        _ = stop.wait_for(|stopped| *stopped) => false,
     }
 }
 
