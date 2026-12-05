@@ -1145,9 +1145,14 @@ async fn defragment_replaces_every_input_sorted_run() {
     assert_eq!(manifest.compacted().len(), 2);
     let input: std::collections::HashSet<_> =
         manifest.all_sst_views().map(|view| view.id).collect();
-    maintenance::compact_all(&admin, &|| Ok(()), crate::state::maintenance::COMPACT_WAIT)
-        .await
-        .unwrap();
+    maintenance::compact_all(
+        &admin,
+        &|| Ok(()),
+        &Default::default(),
+        crate::state::maintenance::COMPACT_WAIT,
+    )
+    .await
+    .unwrap();
     let checkpoint = db
         .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
         .await
@@ -1382,6 +1387,7 @@ async fn the_warm_set_stays_bounded_across_base_switches() {
         crate::state::maintenance::compact_all(
             &admin,
             &|| Ok(()),
+            &Default::default(),
             crate::state::maintenance::COMPACT_WAIT,
         )
         .await
@@ -1438,6 +1444,7 @@ async fn timed_out_warms_keep_the_warm_set_bounded() {
         crate::state::maintenance::compact_all(
             &admin,
             &|| Ok(()),
+            &Default::default(),
             crate::state::maintenance::COMPACT_WAIT,
         )
         .await
@@ -1484,7 +1491,7 @@ async fn open_member(store: Arc<dyn ObjectStore>, dir: &std::path::Path) -> Resu
     };
     let config = crate::object::Config::TestS3(store, s3());
     let cache = StateCache::default();
-    let state = StateMachine::open_bound(&config, dir, "cluster", 1, cache, &options).await?;
+    let state = StateMachine::open_bound(&config, dir, None, "cluster", 1, cache, &options).await?;
     let id = state.store_id();
     state.close().await?;
     Ok(id)
@@ -1517,7 +1524,7 @@ async fn shared_members_touch_the_keys_of_the_guide_policy() {
                 store_id: None,
             };
             let cache = StateCache::default();
-            StateMachine::open_bound(&config, &dir, "cluster", member, cache, &options)
+            StateMachine::open_bound(&config, &dir, None, "cluster", member, cache, &options)
                 .await
                 .unwrap()
                 .close()

@@ -102,6 +102,9 @@ struct Simulation {
     quotas: BTreeMap<u64, i64>,
     /// The number of voters.
     members: u64,
+    /// Learners `members + 1 ..= members + learners`. Each joins after the voters start, through
+    /// a learner MemberAdd. See `Simulation::with_learners`.
+    learners: u64,
     /// The `--overlay-max-bytes` value of members 1 and 2. Member 3 has a quarter of it.
     overlay_max_bytes: u64,
     /// The Raft timing of every member.
@@ -233,6 +236,7 @@ impl Simulation {
             base_checks: 0,
             quotas,
             members,
+            learners: 0,
             overlay_max_bytes,
             processes: BTreeMap::new(),
             refused_snapshots: 0,
@@ -258,7 +262,7 @@ impl Simulation {
     async fn start(&mut self, id: u64) {
         let (events, _) = mpsc::channel(256);
         let mut senders = BTreeMap::new();
-        for peer in 1..=self.members {
+        for peer in 1..=self.members + self.learners {
             if peer == id {
                 continue;
             }
@@ -282,20 +286,24 @@ impl Simulation {
                 },
                 view_retention: Default::default(),
                 restore: None,
+                state_disk_cache_dir: None,
                 raft_timing: self.timing,
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
-                max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+                max_learners: (self.learners as u32).max(crate::cluster::DEFAULT_MAX_LEARNERS),
                 max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
                 replica: false,
-                join: self.joining == Some(id),
+                join: self.joining == Some(id) || id > self.members,
                 quota_bytes: flag,
                 quota_warning_fraction: 0.0,
                 auto_compaction: None,
                 id,
                 cluster_id: "dst".into(),
                 dir: self.root.path().join(id.to_string()),
+                // A learner names itself among its peers; it learns the members at its first
+                // snapshot install.
                 peers: (1..=self.members)
+                    .chain((id > self.members).then_some(id))
                     .map(|n| (n, format!("127.0.0.1:{n}")))
                     .collect(),
                 // Members truncate often, so a lagging member needs a format 6 snapshot.
@@ -642,7 +650,8 @@ impl Simulation {
             let election = node.raw.raft.election_timeout();
             node.raw
                 .raft
-                .set_randomized_election_timeout(election + id as usize * step);
+                // Learners never campaign; any timeout in range does.
+                .set_randomized_election_timeout(election + id.min(self.members) as usize * step);
             node.tick_raft().unwrap();
             // The shared leader serves a demand for a base at each tick, as `tick_shared` does.
             node.certify_base().unwrap();
@@ -720,7 +729,7 @@ impl Simulation {
     async fn settle(&mut self, rounds: usize) {
         let deliveries = if self.members > 3 { 60 } else { 30 };
         for _ in 0..rounds {
-            for id in 1..=self.members {
+            for id in 1..=self.members + self.learners {
                 self.tick(id).await;
             }
             for _ in 0..deliveries {
@@ -1763,5 +1772,255 @@ async fn auto_compaction_waits_for_pending_removal() {
             );
         }
         sim.assert_acknowledged(id).await;
+    }
+}
+
+impl Simulation {
+    /// Start three voters, then add `learners` learners one at a time with a learner MemberAdd
+    /// on the leader, and start each as a joining member.
+    async fn with_learners(seed: u64, learners: u64) -> Self {
+        let mut sim = Self::build(
+            seed,
+            BTreeMap::new(),
+            true,
+            3,
+            1 << 30,
+            RaftTiming::default(),
+        )
+        .await;
+        sim.learners = learners;
+        // The voters started without links to the learners. Start them again with links.
+        for id in 1..=sim.members {
+            sim.stop(id);
+            sim.start(id).await;
+        }
+        sim.messages.clear();
+        for _ in 0..100 {
+            if sim.leader().is_some() {
+                break;
+            }
+            sim.settle(1).await;
+        }
+        assert!(
+            sim.leader().is_some(),
+            "seed {seed}: the voters elected no leader"
+        );
+        sim.lease(LeaseCommand::Grant { id: 77, ttl: 3600 }).await;
+        let mut writers = BTreeMap::new();
+        for id in sim.members + 1..=sim.members + learners {
+            let leader = sim.leader().unwrap();
+            let (tx, mut rx) = oneshot::channel();
+            let member = crate::proto::etcdserverpb::Member {
+                id,
+                peer_ur_ls: vec![format!("http://127.0.0.1:{id}")],
+                is_learner: true,
+                ..Default::default()
+            };
+            sim.nodes
+                .get_mut(&leader)
+                .unwrap()
+                .cluster_request(crate::cluster::Command::Add(member), Default::default(), tx)
+                .unwrap();
+            sim.drive().await;
+            let mut added = false;
+            for _ in 0..300 {
+                sim.deliver(false).await;
+                if let Ok(result) = rx.try_recv() {
+                    result.unwrap();
+                    added = true;
+                    break;
+                }
+            }
+            assert!(added, "learner {id} was not added");
+            // A member add triggers a checkpoint with the new membership (here a manual writer
+            // step); the joining member installs it as its first snapshot.
+            sim.write(2).await;
+            sim.publish_view(&mut writers).await;
+            sim.settle(10).await;
+            sim.start(id).await;
+            sim.settle(40).await;
+        }
+        let leader = sim.leader().unwrap();
+        let learners = sim.nodes[&leader].raw.raft.prs().conf().learners().clone();
+        assert_eq!(learners.len() as u64, sim.learners);
+        sim
+    }
+
+    /// Start a linearizable Range of every `key-` row on member `id`. `drive` checks that the
+    /// reply holds each write acknowledged before this call.
+    async fn linear_read_on(&mut self, id: u64) {
+        let (tx, rx) = oneshot::channel();
+        let request = RequestOp {
+            request: Some(Op::RequestRange(RangeRequest {
+                key: b"key-".to_vec(),
+                range_end: b"key.".to_vec(),
+                ..Default::default()
+            })),
+        };
+        self.nodes
+            .get_mut(&id)
+            .unwrap()
+            .linear_read_auth(request, None, ClientResponse::Kv(tx));
+        self.trace.push(format!("read {id}"));
+        self.reads.push(ReadRequest {
+            node: id,
+            known: self.acknowledged.clone(),
+            reply: rx,
+        });
+        self.drive().await;
+    }
+
+    /// A queued heartbeat of a ReadIndex round (with a context) to a learner.
+    fn read_round_heartbeat_to_learner(&self) -> bool {
+        self.messages.iter().any(|m| {
+            m.get_msg_type() == MessageType::MsgHeartbeat
+                && !m.context.is_empty()
+                && m.to > self.members
+        })
+    }
+}
+
+/// Learners serve linearizable reads, but the leader's read rounds reach only the voters: a
+/// learner acknowledgement never counts toward the read quorum. Learners still get the periodic
+/// heartbeat, and every learner read waits for the writes acknowledged before it.
+#[tokio::test]
+async fn read_rounds_skip_learners() {
+    let mut sim = Simulation::with_learners(91, 2).await;
+    sim.write(3).await;
+    let mut periodic = 0;
+    for wave in 0..6 {
+        let completed = sim.read_count;
+        for id in 1..=5 {
+            sim.linear_read_on(id).await;
+            assert!(!sim.read_round_heartbeat_to_learner());
+        }
+        for _ in 0..600 {
+            if sim.reads.is_empty() && sim.messages.is_empty() {
+                break;
+            }
+            sim.deliver(false).await;
+            assert!(!sim.read_round_heartbeat_to_learner(), "wave {wave}");
+        }
+        assert!(sim.reads.is_empty(), "a read got no proof in wave {wave}");
+        // `drive` also drops failed reads, so count the successful ones.
+        assert_eq!(
+            sim.read_count,
+            completed + 5,
+            "a read failed in wave {wave}"
+        );
+        for id in 1..=5 {
+            sim.tick(id).await;
+        }
+        periodic += sim
+            .messages
+            .iter()
+            .filter(|m| m.get_msg_type() == MessageType::MsgHeartbeat && m.to > 3)
+            .count();
+        sim.write(1).await;
+    }
+    assert!(periodic > 0, "learners got no periodic heartbeat");
+    for id in 4..=5 {
+        sim.assert_acknowledged(id).await;
+    }
+}
+
+/// Reads on voters and learners under lost and repeated messages, ticks, and leader transfers
+/// between voters: every completed read holds each write acknowledged before it (`drive`), and
+/// no read round heartbeat reaches a learner.
+#[tokio::test]
+async fn learner_reads_stay_linearizable_under_faults() {
+    for seed in [92, 93, 94] {
+        let mut sim = Simulation::with_learners(seed, 2).await;
+        let start = sim.read_count;
+        for step in 0..300 {
+            match sim.choose(6) {
+                0 => sim.propose().await,
+                1 => {
+                    let id = 1 + sim.choose(5) as u64;
+                    sim.linear_read_on(id).await;
+                }
+                2 => {
+                    let id = 1 + sim.choose(5) as u64;
+                    sim.tick(id).await;
+                }
+                3 if step % 60 == 59 => {
+                    if let Some(leader) = sim.leader() {
+                        let target = 1 + (leader % 3);
+                        sim.nodes
+                            .get_mut(&leader)
+                            .unwrap()
+                            .raw
+                            .transfer_leader(target);
+                    }
+                }
+                _ => {
+                    for _ in 0..5 {
+                        sim.deliver(true).await;
+                    }
+                }
+            }
+            assert!(
+                !sim.read_round_heartbeat_to_learner(),
+                "seed {seed} step {step}"
+            );
+        }
+        sim.settle(30).await;
+        assert!(sim.read_count > start, "seed {seed}: no read completed");
+        // Each learner still serves a linearizable read after the faults.
+        for id in 4..=5 {
+            let completed = sim.read_count;
+            sim.linear_read_on(id).await;
+            for _ in 0..600 {
+                if sim.reads.is_empty() {
+                    break;
+                }
+                sim.deliver(false).await;
+                if sim.choose(20) == 0 {
+                    sim.settle(1).await;
+                }
+            }
+            assert_eq!(
+                sim.read_count,
+                completed + 1,
+                "seed {seed}: learner {id} read failed"
+            );
+        }
+    }
+}
+
+/// raft-rs puts the last pending read context on the periodic heartbeat too. While a read round
+/// waits for the voters, each leader tick still sends every learner one heartbeat, without the
+/// context, so a learner whose replication paused resumes.
+#[tokio::test]
+async fn learners_get_periodic_heartbeats_while_a_read_waits() {
+    let mut sim = Simulation::with_learners(95, 2).await;
+    sim.write(2).await;
+    let leader = sim.leader().unwrap();
+    sim.linear_read_on(leader).await;
+    for tick in 0..5 {
+        // Withhold every reply, so the read round stays pending across the ticks.
+        sim.messages.clear();
+        sim.tick(leader).await;
+        for learner in 4..=5 {
+            let beats: Vec<_> = sim
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.from == leader
+                        && m.to == learner
+                        && m.get_msg_type() == MessageType::MsgHeartbeat
+                })
+                .collect();
+            assert_eq!(beats.len(), 1, "tick {tick}: learner {learner} heartbeats");
+            assert!(beats[0].context.is_empty(), "tick {tick}: a read context");
+        }
+        assert!(
+            sim.messages
+                .iter()
+                .any(|m| m.get_msg_type() == MessageType::MsgHeartbeat
+                    && m.to <= 3
+                    && !m.context.is_empty()),
+            "tick {tick}: the read round is not pending"
+        );
     }
 }

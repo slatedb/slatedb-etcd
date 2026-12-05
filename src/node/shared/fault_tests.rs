@@ -932,6 +932,7 @@ async fn a_defragment_gets_the_open_writer_with_its_clock() {
     crate::state::maintenance::compact_all(
         &admin,
         &|| Ok(()),
+        &Default::default(),
         crate::state::maintenance::COMPACT_WAIT,
     )
     .await
@@ -1246,7 +1247,7 @@ async fn a_refused_defragment_job_is_retryable() {
 }
 
 /// A Defragment whose compaction outlasts its wait fails with a retryable `Unavailable`, not
-/// `DataLoss` for corrupt data. Held SST reads keep the compaction from finishing.
+/// `DataLoss` for corrupt data, and its retry joins the same compaction. Held SST reads keep the compaction from finishing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_defragment_whose_compaction_outlasts_its_wait_is_retryable() {
     use crate::object::faults::{FaultStore, HOLD_SST_GET};
@@ -1276,6 +1277,17 @@ async fn a_defragment_whose_compaction_outlasts_its_wait_is_retryable() {
         error.message
     );
     assert_eq!(error.message, "etcdserver: defragmentation timed out");
+
+    // A retry waits for the job that the first call left running. It submits no new job.
+    let retry = leader.writer().defragment(2).unwrap();
+    crate::state::maintenance::compact_all(
+        &retry.admin,
+        &|| anyhow::bail!("the retry submitted a new job"),
+        &retry.last_rewrite,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
     leader.close().await;
 }
 

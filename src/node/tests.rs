@@ -11,6 +11,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         overlay_max_bytes: 1 << 30,
         view_retention: Default::default(),
         restore: None,
+        state_disk_cache_dir: None,
         raft_timing: RaftTiming::default(),
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
