@@ -1343,7 +1343,18 @@ impl Node {
             _ => None,
         };
         let Some(mut change) = change else {
-            if self.must_wait() {
+            let update = matches!(
+                &command,
+                RaftCommand::Cluster {
+                    request: crate::cluster::Command::Update(_),
+                    ..
+                }
+            );
+            if self.must_wait() && update {
+                // A queued update would enter the log later without its peer URL check, after
+                // an observer add may have claimed the URL. It fails now; the client retries.
+                response.error(self.error("too many pending requests"));
+            } else if self.must_wait() {
                 self.defer_command(id, data, response);
             } else {
                 self.propose_data(id, data, response);
