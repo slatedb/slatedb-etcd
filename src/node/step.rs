@@ -22,7 +22,9 @@ impl Node {
                 .copied()
                 .collect();
         }
-        self.raw.tick();
+        if !self.lone_voter_writing() {
+            self.raw.tick();
+        }
         // A lone voter would elect itself at once, before its write ends, so it stays.
         if self.raw.raft.state == StateRole::Leader
             && self.log.stalled()
@@ -37,6 +39,17 @@ impl Node {
             self.raw.raft.become_follower(term, raft::INVALID_ID);
         }
         self.propose_term_start()
+    }
+
+    /// This member is the only voter, does not lead, and has writes that are not durable. A lone
+    /// voter wins its own vote at once, and raft-rs starts a leader only on a durable log, so it
+    /// campaigns after its writes end. It can get here when a stalled leader steps down and a
+    /// membership change then removes the other voters.
+    pub(super) fn lone_voter_writing(&self) -> bool {
+        let raft = &self.raw.raft;
+        raft.state != StateRole::Leader
+            && raft.prs().is_singleton()
+            && raft.raft_log.persisted < raft.raft_log.last_index()
     }
 
     /// Stop a read replica that the membership lists as a voter. It must not vote or lead.

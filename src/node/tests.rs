@@ -799,7 +799,7 @@ async fn a_leader_whose_log_write_stalls_steps_down() {
 }
 
 #[tokio::test]
-async fn a_lone_voter_whose_log_write_stalls_stays_leader() {
+async fn a_lone_voter_campaigns_only_on_a_durable_log() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = RaftStorage::open(&dir.path().join("raft"), 1, "worker-test", vec![1]).unwrap();
     let hard_state = HardState {
@@ -846,6 +846,34 @@ async fn a_lone_voter_whose_log_write_stalls_stays_leader() {
     node.drain_log().await.unwrap();
     node.drain_apply().await.unwrap();
     assert!(reply.await.unwrap().is_ok());
+    // A lone voter that is not leader, as after a step-down and the removal of the other
+    // voters, waits for its write before it campaigns.
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "write-before-step-down".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term, raft::INVALID_ID);
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+    }
+    assert_eq!(node.raw.raft.state, StateRole::Follower);
+    node.drain_log().await.unwrap();
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+        node.drain_log().await.unwrap();
+    }
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
 }
 
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
