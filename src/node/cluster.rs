@@ -792,4 +792,60 @@ mod tests {
         .await
         .unwrap();
     }
+
+    /// An observer add is a configuration change of no node: while it is pending, a member
+    /// update to the same peer URL waits ("reconfiguration is in progress"), so the two cannot
+    /// both pass their checks before either applies. After it applies, the update is refused.
+    #[tokio::test]
+    async fn an_observer_add_and_a_member_update_cannot_claim_one_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        let url = "http://127.0.0.1:9".to_owned();
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec![url.clone()],
+            ..Default::default()
+        };
+        let (tx, mut added) = oneshot::channel();
+        node.cluster_request(
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+            Default::default(),
+            tx,
+        )
+        .unwrap();
+        node.drive_ready().await.unwrap();
+        // Not committed yet: the update is refused before it is proposed.
+        let update = C::Update(crate::proto::etcdserverpb::MemberUpdateRequest {
+            id: 2,
+            peer_ur_ls: vec![url.clone()],
+        });
+        let (tx, mut updated) = oneshot::channel();
+        node.cluster_request(update.clone(), Default::default(), tx)
+            .unwrap();
+        let refused: Outcome<Value> =
+            serde_json::from_value(updated.try_recv().unwrap().unwrap()).unwrap();
+        let refused = refused.result.unwrap_err();
+        assert_eq!(
+            refused.code,
+            Code::Unavailable as i32,
+            "{}",
+            refused.message
+        );
+        commit_with_peer(&mut node).await;
+        added.try_recv().unwrap().unwrap();
+        // Applied: the proposal check refuses the URL.
+        let refused = cluster(&mut node, update).await.unwrap_err();
+        assert_eq!(refused.code, Code::AlreadyExists as i32);
+        let owners = node
+            .state
+            .members
+            .listed()
+            .into_iter()
+            .filter(|member| member.peer_ur_ls.contains(&url))
+            .count();
+        assert_eq!(owners, 1);
+    }
 }

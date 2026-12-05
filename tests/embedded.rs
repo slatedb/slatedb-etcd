@@ -570,7 +570,7 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
 async fn observer_add_takes_an_administrator_token() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::single_node(dir.path());
-    config.max_observers = 1;
+    config.max_observers = 2;
     let server = Server::start(config).await.unwrap();
     ready(&server).await;
     let mut auth = AuthClient::connect(server.client_url()).await.unwrap();
@@ -630,5 +630,25 @@ async fn observer_add_takes_an_administrator_token() {
     let member = &added["result"]["Ok"]["member"];
     assert_eq!(member["client_ur_ls"][0], "http://127.0.0.1:8", "{added}");
     assert_eq!(member["is_learner"], true, "{added}");
+    // A client URL that is not a service URL is refused before it reaches MemberList.
+    let refused: serde_json::Value = reqwest::Client::new()
+        .post(format!("http://{}/members/observers", server.client_addr()))
+        .header("token", token("root").await)
+        .json(&serde_json::json!({
+            "peer_urls": ["http://127.0.0.1:7"],
+            "client_urls": ["not a url"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        refused["result"]["Err"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("invalid client URL")),
+        "{refused}"
+    );
     server.shutdown().await.unwrap();
 }
