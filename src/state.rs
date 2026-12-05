@@ -138,6 +138,45 @@ impl Default for StateCache {
     }
 }
 
+/// The smallest automatic metadata budget: the fixed default before it scaled.
+const META_CACHE_MIN: u64 = 64 * 1024 * 1024;
+/// The largest automatic metadata budget.
+const META_CACHE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The default budget for SST indexes, filters, and stats: 1/16 of the memory that this process
+/// may use, between 64 MiB and 4 GiB.
+///
+/// SST metadata is about 1.5-2% of SST data. A point read that misses the metadata cache reads
+/// the whole index of its SST, about 1 MB for a 64 MiB SST, so a budget below the metadata makes
+/// cold reads expensive. The cache fills as SSTs are written and read, and it keeps the metadata of
+/// SSTs that compaction replaced until it evicts them, so it can reach the bound even when the live
+/// data is small. With 16 GiB, the bound is 1 GiB, enough for about 50 GiB of SST data.
+pub fn auto_meta_cache_bytes() -> u64 {
+    meta_cache_bytes_for(memory_limit())
+}
+
+fn meta_cache_bytes_for(limit: Option<u64>) -> u64 {
+    limit.map_or(META_CACHE_MIN, |limit| {
+        (limit / 16).clamp(META_CACHE_MIN, META_CACHE_MAX)
+    })
+}
+
+/// The memory this process may use: the memory limit of its cgroup, as `sysinfo` reads it at the
+/// cgroup root that the process sees, else the host memory. A container sees its own cgroup there.
+/// A limit on a systemd unit or slice of the host is not seen; set `--state-meta-cache-bytes`.
+fn memory_limit() -> Option<u64> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    // `cgroup_limits` panics without the host memory.
+    if system.total_memory() == 0 {
+        return None;
+    }
+    let limit = system
+        .cgroup_limits()
+        .map_or(system.total_memory(), |cgroup| cgroup.total_memory);
+    Some(limit)
+}
+
 impl StateCache {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -616,3 +655,22 @@ fn data_key(key: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod meta_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_meta_cache_default_is_a_bounded_sixteenth_of_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(meta_cache_bytes_for(None), META_CACHE_MIN);
+        assert_eq!(
+            meta_cache_bytes_for(Some(512 * 1024 * 1024)),
+            META_CACHE_MIN
+        );
+        assert_eq!(meta_cache_bytes_for(Some(16 * GIB)), GIB);
+        assert_eq!(meta_cache_bytes_for(Some(32 * GIB)), 2 * GIB);
+        assert_eq!(meta_cache_bytes_for(Some(256 * GIB)), META_CACHE_MAX);
+        assert!(auto_meta_cache_bytes() >= META_CACHE_MIN);
+    }
+}

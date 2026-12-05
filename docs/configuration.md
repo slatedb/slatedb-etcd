@@ -129,14 +129,23 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-read-bytes` | 16777216 | Budget for asynchronous log read results. |
 | `--log-term-bytes` | 1048576 | Budget for compressed term metadata. |
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
-| `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
+| `--state-meta-cache-bytes` | auto (see below) | Budget for SST indexes, filters, and stats. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
 | `--state-disk-cache-dir` | data directory | Directory that holds the disk cache in `sst-cache`. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
-The two memory caches of the state add up to 128 MiB by default. Both budgets must be positive.
-Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
-metadata is about 2% of live SST data.
+Both state cache budgets must be positive. The block cache is 64 MiB by default. The metadata
+budget defaults to 1/16 of the memory limit of the process, between 64 MiB and 4 GiB. The limit is
+the memory limit of the cgroup at the root of `/sys/fs/cgroup`, else the host memory. A container
+with its own cgroup namespace, the default for Docker and Kubernetes on cgroup v2, sees its own
+limit there. A limit set lower in the hierarchy, such as a systemd `MemoryMax` on the service or its
+slice, does not count; set `--state-meta-cache-bytes` there. The member logs the
+budget at start. The metadata cache fills as SSTs are read or written, so its
+memory grows with the data up to the budget. The metadata of an SST that compaction replaced stays
+until the cache evicts it, so a small database with many updates can also fill the budget. SST
+metadata is about 1.5-2% of SST data. A point read whose SST index is not cached reads the whole
+index, about 1 MB for a 64 MiB SST, so keep the budget above the metadata: about 1.5 GiB for 10M
+keys of 1 KiB. Set `--state-meta-cache-bytes` to bound it explicitly.
 
 The disk cache keeps SST parts in `sst-cache` under the data directory, or under
 `--state-disk-cache-dir` when it is set. The member writes each new

@@ -774,8 +774,9 @@ marker, or when it has no count per row kind. A build with debug assertions also
 matching counter and compares the two. A release build uses a matching, complete counter.
 Snapshot replacement uses the same batch path.
 Snapshot import accepts only the current format, version 4.
-Each member caches immutable SST data in two weighted Moka caches. Each has 64 MiB by default.
-One holds data blocks. The other holds SST indexes, filters, and stats. A local disk cache holds
+Each member caches immutable SST data in two weighted Moka caches. One holds data blocks, 64 MiB
+by default. The other holds SST indexes, filters, and stats; the server sizes it from the memory
+limit (see [configuration](configuration.md)). A local disk cache holds
 SST parts.
 Moka admits an entry only if it is more frequent than all entries it would evict together.
 A shared cache full of 4 KiB blocks thus rejects every multi-MiB SST index.
