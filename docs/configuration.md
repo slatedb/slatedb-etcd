@@ -136,8 +136,10 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
 Both state cache budgets must be positive. The block cache is 64 MiB by default. The metadata
 budget defaults to 1/16 of the memory limit of the process, between 64 MiB and 4 GiB. The limit is
-the memory limit of the container's cgroup, else the host memory. A systemd `MemoryMax` on the
-service or its slice does not count; set `--state-meta-cache-bytes` there. The member logs the
+the memory limit of the cgroup at the root of `/sys/fs/cgroup`, else the host memory. A container
+with its own cgroup namespace, the default for Docker and Kubernetes on cgroup v2, sees its own
+limit there. A limit set lower in the hierarchy, such as a systemd `MemoryMax` on the service or its
+slice, does not count; set `--state-meta-cache-bytes` there. The member logs the
 budget at start. The metadata cache fills as SSTs are read or written, so its
 memory grows with the data up to the budget. The metadata of an SST that compaction replaced stays
 until the cache evicts it, so a small database with many updates can also fill the budget. SST
