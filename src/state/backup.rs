@@ -431,7 +431,12 @@ impl<R: Read> Read for Hashing<R> {
 
 /// Return true for the rows that a restore replaces instead of copying.
 pub(super) fn replaced(key: &[u8]) -> bool {
-    key == APPLIED || derived_key(key) || key == crate::cluster::KEY
+    key == APPLIED
+        || derived_key(key)
+        || key == crate::cluster::KEY
+        // A restore makes a new cluster with the supplied membership; the observers of the
+        // source cluster are not part of it.
+        || key == crate::cluster::OBSERVERS_KEY
 }
 
 /// A native image file that passed `check`.
