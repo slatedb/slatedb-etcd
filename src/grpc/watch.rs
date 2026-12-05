@@ -52,13 +52,26 @@ const OUTPUT_BYTES: usize = 64 << 10;
 struct Output {
     tx: mpsc::Sender<Queued>,
     budget: Arc<tokio::sync::Semaphore>,
+    /// The bytes of `budget`. A larger response takes all of it.
+    capacity: usize,
 }
 
 impl Output {
     fn new() -> (Self, mpsc::Receiver<Queued>) {
+        Self::with_budget(OUTPUT_BYTES)
+    }
+
+    /// An output queue of `bytes`. Tests that read the output only after a delivery use a
+    /// large one.
+    fn with_budget(bytes: usize) -> (Self, mpsc::Receiver<Queued>) {
         let (tx, rx) = mpsc::channel(OUTPUT_DEPTH);
-        let budget = Arc::new(tokio::sync::Semaphore::new(OUTPUT_BYTES));
-        (Self { tx, budget }, rx)
+        let budget = Arc::new(tokio::sync::Semaphore::new(bytes));
+        let output = Self {
+            tx,
+            budget,
+            capacity: bytes,
+        };
+        (output, rx)
     }
 
     async fn send(
@@ -66,7 +79,7 @@ impl Output {
         item: Result<WatchResponse, Status>,
     ) -> Result<(), mpsc::error::SendError<Queued>> {
         let size = item.as_ref().map_or(0, |response| response.encoded_len());
-        let permit = match size.min(OUTPUT_BYTES) {
+        let permit = match size.min(self.capacity) {
             0 => None,
             size => self
                 .budget
@@ -1451,7 +1464,7 @@ mod tests {
             state.watch_capture = Some(Default::default());
             let (feed, changes) = watch::channel(feed_state(&state));
             let feed = Arc::new(feed);
-            let (tx, output) = Output::new();
+            let (tx, output) = Output::with_budget(64 << 20);
             let stream = Stream::new(
                 tx,
                 false,
