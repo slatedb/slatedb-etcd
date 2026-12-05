@@ -798,6 +798,56 @@ async fn a_leader_whose_log_write_stalls_steps_down() {
     }
 }
 
+#[tokio::test]
+async fn a_lone_voter_whose_log_write_stalls_stays_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = RaftStorage::open(&dir.path().join("raft"), 1, "worker-test", vec![1]).unwrap();
+    let hard_state = HardState {
+        term: 1,
+        vote: 1,
+        commit: 1,
+    };
+    let entry = Entry {
+        index: 1,
+        term: 1,
+        ..Default::default()
+    };
+    store.persist(&[entry], Some(&hard_state), None).unwrap();
+    drop(store);
+    let mut config = options(dir.path());
+    config.peers.retain(|id, _| *id == 1);
+    let (events, _) = mpsc::channel(256);
+    let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
+        .await
+        .unwrap();
+    node.raw.campaign().unwrap();
+    node.drive_ready().await.unwrap();
+    node.drain_log().await.unwrap();
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    let (tx, reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "stalled-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    // Stepping down would make it elect itself before the write ends, which raft-rs forbids.
+    node.log.backdate(log::STALL);
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+    }
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    node.drain_log().await.unwrap();
+    node.drain_apply().await.unwrap();
+    assert!(reply.await.unwrap().is_ok());
+}
+
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
 async fn tick_leader(node: &mut Node, messages: &mut mpsc::Receiver<Message>) -> bool {
     node.tick_raft().unwrap();
@@ -963,6 +1013,11 @@ async fn follower_responses_wait_for_their_write_but_heartbeat_responses_do_not(
     let responses = sent(MessageType::MsgHeartbeatResponse);
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].context, b"read round");
+    // A follower whose write is stalled cannot keep up, so it answers no more heartbeats.
+    node.log.backdate(log::STALL);
+    node.step_peer(leader(MessageType::MsgHeartbeat)).unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(sent(MessageType::MsgHeartbeatResponse).is_empty());
     assert_eq!(node.raw.raft.raft_log.persisted, 1);
     // Each response waits for the write that makes its entries durable.
     let completed = node.log_worker.step().unwrap().unwrap();

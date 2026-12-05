@@ -23,9 +23,14 @@ impl Node {
                 .collect();
         }
         self.raw.tick();
-        if self.raw.raft.state == StateRole::Leader && self.log.stalled() {
-            // Append responses would keep a stalled leader in its quorum check, and it can
-            // commit nothing. Stepping down in its term changes no persisted state.
+        // A lone voter would elect itself at once, before its write ends, so it stays.
+        if self.raw.raft.state == StateRole::Leader
+            && self.log.stalled()
+            && !self.raw.raft.prs().is_singleton()
+        {
+            // Append responses would keep a stalled leader in its quorum check, while its own
+            // write holds up every later Ready. Stepping down in its term changes no persisted
+            // state.
             tracing::warn!(node = self.options.id, stall = ?crate::node::log::STALL,
                 "a log write is stalled; stepping down");
             let term = self.raw.raft.term;
