@@ -1418,25 +1418,33 @@ async fn a_step_down_during_defragment_storage_work_is_retryable() {
 }
 
 /// A read replica that becomes a voter stops before it campaigns, also when a leadership transfer
-/// comes before its next tick.
+/// comes before its next tick, alone or in a `Flow` batch.
 #[tokio::test]
 async fn a_replica_made_a_voter_refuses_a_leadership_transfer() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut node = super::super::tests::leader_node(dir.path()).await;
-    let term = node.raw.raft.term;
-    node.raw.raft.become_follower(term, 2);
-    node.options.replica = true;
-    let message = raft::eraftpb::Message {
-        msg_type: raft::eraftpb::MessageType::MsgTimeoutNow as i32,
-        from: 2,
-        to: 1,
-        term,
-        ..Default::default()
-    };
-    let (tx, _reply) = tokio::sync::oneshot::channel();
-    let stopped = node.handle(Event::Step(message, tx), &mut vec![]).await;
-    assert!(stopped.is_err());
-    assert_eq!(node.raw.raft.state, raft::StateRole::Follower);
+    for batched in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = super::super::tests::leader_node(dir.path()).await;
+        let term = node.raw.raft.term;
+        node.raw.raft.become_follower(term, 2);
+        node.options.replica = true;
+        let message = raft::eraftpb::Message {
+            msg_type: raft::eraftpb::MessageType::MsgTimeoutNow as i32,
+            from: 2,
+            to: 1,
+            term,
+            ..Default::default()
+        };
+        let stopped = if batched {
+            let (tx, _reply) = tokio::sync::oneshot::channel();
+            let event = Event::PeerBatch(vec![message], 0, tx);
+            node.handle(event, &mut vec![]).await
+        } else {
+            let (tx, _reply) = tokio::sync::oneshot::channel();
+            node.handle(Event::Step(message, tx), &mut vec![]).await
+        };
+        assert!(stopped.is_err(), "batched: {batched}");
+        assert_eq!(node.raw.raft.state, raft::StateRole::Follower);
+    }
 }
 
 /// An adopt across membership changes leaves Raft with the checkpoint's ConfState, also
