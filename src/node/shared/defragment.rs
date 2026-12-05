@@ -8,6 +8,8 @@ pub(in crate::node) struct Defragment {
     pub(super) admin: Arc<slatedb::admin::Admin>,
     /// The SlateDB clock of `db`. No compaction job is submitted after its term ends.
     pub(super) owner: Option<Arc<clock::Gate>>,
+    /// Shared by the Defragments of this writer, so a retry joins a job that still runs.
+    pub(super) last_rewrite: Arc<crate::state::maintenance::LastRewrite>,
     pub(super) progress: Arc<Progress>,
     /// The newest applied announcement on this member.
     pub(super) announced: tokio::sync::watch::Receiver<Option<uuid::Uuid>>,
@@ -104,8 +106,12 @@ impl Defragment {
             true => Ok(()),
             false => Err(anyhow::Error::new(TermEnded)),
         };
-        let compacted =
-            crate::state::maintenance::compact_all(&self.admin, &allowed, self.compact_wait);
+        let compacted = crate::state::maintenance::compact_all(
+            &self.admin,
+            &allowed,
+            &self.last_rewrite,
+            self.compact_wait,
+        );
         let compacted_manifest_id = match compacted.await {
             Ok(id) => id,
             Err(error) => return Err(failed(&self.leadership, error)),

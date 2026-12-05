@@ -11,6 +11,17 @@ impl Node {
         if self.installing() {
             self.hold_campaign();
         }
+        if self.raw.raft.state == StateRole::Leader {
+            self.learner_beats = self
+                .raw
+                .raft
+                .prs()
+                .conf()
+                .learners()
+                .iter()
+                .copied()
+                .collect();
+        }
         self.raw.tick();
         if let Some(tail) = &self.tail {
             tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);

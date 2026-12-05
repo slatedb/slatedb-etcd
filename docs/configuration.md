@@ -131,21 +131,32 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
 | `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
+| `--state-disk-cache-dir` | data directory | Directory that holds the disk cache in `sst-cache`. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
 The two memory caches of the state add up to 128 MiB by default. Both budgets must be positive.
 Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
 metadata is about 2% of live SST data.
 
-The disk cache keeps SST parts in `sst-cache` under the data directory. The member writes each new
+The disk cache keeps SST parts in `sst-cache` under the data directory, or under
+`--state-disk-cache-dir` when it is set. The member writes each new
 SST to it, and reads that miss the memory caches use it before the object store. Without it, a
 random read of data larger than the block cache goes to the object store. On a 1M-key random-read
 benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A block cache
 that holds the read set raised it to about 27k ops/s.
 
-The budget is per member, on the volume of the data directory. Leave space for the Raft log
-beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
-it does not delete the files that are already in `sst-cache`.
+The budget is per member, on the volume of the cache directory. Leave space for the Raft log
+when both share a volume. The cache keeps at most 64 part files open. A budget of zero stops the
+caching, but it does not delete the files that are already in `sst-cache`.
+
+The cache writes each new SST without syncing it, so the kernel writes it back in bursts. On a
+shared disk the Raft log syncs wait behind those bursts, which raises write tail latency, much as
+etcd recommends a dedicated disk for its WAL. `--state-disk-cache-dir` puts the cache on another
+disk or filesystem. Give each member its own directory. While its cache is enabled, a member
+locks the `sst-cache` directory and refuses to start when another member holds it, whatever path
+or link names it. The cache evicts any file under `sst-cache`, so keep the data directory and other
+files out of that tree. The cache is only a copy of the object store, so the directory can be
+empty or lost at a restart. Moving the cache does not delete the files in the old location.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.

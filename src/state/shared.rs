@@ -1165,15 +1165,40 @@ async fn disk_cache(
 /// Open part files of the SST disk cache.
 const DISK_CACHE_FILES: usize = 64;
 
-/// The directory of the SST disk cache in the data directory.
+/// The subdirectory of the SST disk cache, in the data directory or in `--state-disk-cache-dir`.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
+
+/// Create the SST disk cache directory, `sst-cache` in `dir` or in the data directory `data`,
+/// and lock it for as long as the node holds the returned file. The lock is on the directory
+/// itself, so a second member fails here whatever path names the same cache.
+pub(crate) fn lock_disk_cache(
+    dir: Option<&std::path::Path>,
+    data: &std::path::Path,
+) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let cache = dir.unwrap_or(data).join(DISK_CACHE);
+    std::fs::create_dir_all(&cache)
+        .with_context(|| format!("create the disk cache directory {}", cache.display()))?;
+    let file = std::fs::File::open(&cache).with_context(|| format!("open {}", cache.display()))?;
+    // SAFETY: the descriptor belongs to `file` for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        bail!(
+            "the disk cache {} is in use by another member: {error}",
+            cache.display()
+        );
+    }
+    Ok(file)
+}
 
 impl StateMachine {
     /// Bind the data directory `dir` to its namespace in `config`, and open the shared state
     /// with the quota and the store ID of the cluster claim.
+    /// The SST disk cache lives in `cache_dir`, or in `dir` without one.
     pub(crate) async fn open_bound(
         config: &crate::object::Config,
         dir: &std::path::Path,
+        cache_dir: Option<&std::path::Path>,
         cluster: &str,
         member: u64,
         cache: StateCache,
@@ -1197,7 +1222,7 @@ impl StateMachine {
             }
             None => options.clone(),
         };
-        let store = disk_cache(bound.store, dir, cache.disk_bytes).await?;
+        let store = disk_cache(bound.store, cache_dir.unwrap_or(dir), cache.disk_bytes).await?;
         Self::open_shared(store, &bound.root, cluster, cache, &options).await
     }
 
