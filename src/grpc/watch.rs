@@ -39,10 +39,13 @@ type Queued = (
 );
 
 /// Responses that a stream holds for the gRPC encoder. A turn of the encoder takes every
-/// response that waits, so a deeper queue gives bigger writes and fewer wakeups of the
-/// connection task. Bytes bound the queue; one response larger than the budget still goes.
+/// response that waits, up to 32 KiB, so a queue of two such writes keeps the encoder busy
+/// with full writes and fewer wakeups of the connection task. Bytes bound the queue at 64 KiB
+/// per stream, so 1,000 streams whose clients stop reading hold at most about 64 MiB more than
+/// before; one response larger than the budget still goes alone, as any response did with the
+/// old bound of 32 responses.
 const OUTPUT_DEPTH: usize = 1024;
-const OUTPUT_BYTES: usize = 4 << 20;
+const OUTPUT_BYTES: usize = 64 << 10;
 
 /// The sending side of a stream's responses.
 #[derive(Clone)]
