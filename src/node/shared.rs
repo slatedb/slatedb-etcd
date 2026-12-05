@@ -1755,6 +1755,8 @@ pub(super) use writer::{next, Gauges, Writer};
 #[cfg(test)]
 mod materialize_tests;
 #[cfg(test)]
+mod observer_tests;
+#[cfg(test)]
 mod record_tests;
 
 #[cfg(test)]

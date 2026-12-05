@@ -209,10 +209,20 @@ struct Args {
     /// can hold. 0, the default, turns observers off. The leader's value applies.
     #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_OBSERVERS)]
     max_observers: u32,
+    /// The bytes of recent committed entries that this member keeps for observers to tail. An
+    /// observer further behind starts again from a checkpoint.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_OBSERVER_TAIL_BYTES)]
+    observer_tail_bytes: usize,
     /// Run as a read replica: a learner that serves reads and Watch and is never promoted. It
     /// fails the leader's write probe, so `member promote` refuses it.
     #[arg(long)]
     replica: bool,
+    /// Run as an observer: a read replica outside the Raft configuration that follows the
+    /// committed log from these members (comma-separated peer URLs; it moves to the next after a
+    /// failed request). Add it first with
+    /// `POST /members/observers`, then start it with `--join` and the returned ID.
+    #[arg(long, requires = "join")]
+    observe_from: Option<String>,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -318,7 +328,9 @@ async fn run(args: Args) -> Result<()> {
         strict_reconfiguration: args.strict_reconfig_check,
         max_learners: args.max_learners,
         max_observers: args.max_observers,
+        observer_tail_bytes: args.observer_tail_bytes,
         replica: args.replica,
+        observe_from: args.observe_from,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
         view_max_age: args.view_max_age,

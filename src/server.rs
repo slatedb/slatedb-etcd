@@ -70,9 +70,14 @@ pub struct ServerConfig {
     pub max_learners: u32,
     /// The most observers that an observer add can leave. The leader's value applies.
     pub max_observers: u32,
+    /// The bytes of committed entries that this member keeps for observers.
+    pub observer_tail_bytes: usize,
     /// A read replica: this member refuses the write probe before a promotion, and stops if it is
     /// a voter. See `--replica`.
     pub replica: bool,
+    /// Run as an observer that follows the committed log from the member at this peer URL. See
+    /// `crate::observer`.
+    pub observe_from: Option<String>,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
@@ -94,6 +99,12 @@ pub struct ServerConfig {
     /// Tests: the shared writer compacts only the jobs that a test submits.
     #[cfg(test)]
     pub(crate) manual_compaction: bool,
+    /// Tests: while set, the observer does not tail. See `crate::observer`.
+    #[cfg(test)]
+    pub(crate) observer_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: the observer sets it while paused with no tail request outstanding.
+    #[cfg(test)]
+    pub(crate) observer_pause_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -149,7 +160,9 @@ impl ServerConfig {
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
             max_observers: crate::cluster::DEFAULT_MAX_OBSERVERS,
+            observer_tail_bytes: crate::node::DEFAULT_OBSERVER_TAIL_BYTES,
             replica: false,
+            observe_from: None,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -162,6 +175,10 @@ impl ServerConfig {
             now_ms: None,
             #[cfg(test)]
             manual_compaction: false,
+            #[cfg(test)]
+            observer_paused: Default::default(),
+            #[cfg(test)]
+            observer_pause_seen: Default::default(),
         }
     }
 }
@@ -258,6 +275,16 @@ impl Server {
         }
         for address in config.client_peers.values() {
             crate::tls::validate_url(address, config.allow_remote, client_secure)?;
+        }
+        if let Some(upstreams) = &config.observe_from {
+            // An observer starts as a joining member and never seeds a configuration of its
+            // own, so it cannot elect itself. Check before opening storage.
+            ensure!(config.join, "an observer starts with --join");
+            let upstreams = crate::observer::upstreams(upstreams);
+            ensure!(!upstreams.is_empty(), "--observe-from names no peer URL");
+            for address in &upstreams {
+                crate::tls::validate_url(address, config.allow_remote, peer_secure)?;
+            }
         }
         ensure!(
             !config.allow_remote
@@ -363,7 +390,9 @@ impl Server {
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
                 max_observers: config.max_observers,
+                observer_tail_bytes: config.observer_tail_bytes,
                 replica: config.replica,
+                observer: config.observe_from.is_some(),
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,
@@ -372,7 +401,7 @@ impl Server {
                 overlay_max_bytes: config.overlay_max_bytes,
                 view_retention: config.view_retention,
                 restore,
-                transport,
+                transport: transport.clone(),
                 raft_timing: config.raft_timing,
             },
             events.clone(),
@@ -389,6 +418,30 @@ impl Server {
         };
         #[cfg(test)]
         let apply_hold = node.apply_hold();
+        let mut node = node;
+        let registered = node.registered();
+        let observer = match (&config.observe_from, node.observer_reads()) {
+            (Some(upstream), Some(reads)) => Some((
+                crate::observer::Observer {
+                    id: config.id,
+                    upstreams: crate::observer::upstreams(upstream),
+                    current: Default::default(),
+                    wanted: Default::default(),
+                    empty: Default::default(),
+                    max_tail_bytes: config.log_memory.pending_bytes / 4,
+                    #[cfg(test)]
+                    paused: config.observer_paused.clone(),
+                    #[cfg(test)]
+                    pause_seen: config.observer_pause_seen.clone(),
+                    events: peer_events.clone(),
+                    shared: node.shared_source(),
+                    transport: transport.clone(),
+                    identity: node.identity(),
+                },
+                reads,
+            )),
+            _ => None,
+        };
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
@@ -451,19 +504,28 @@ impl Server {
             ));
         }
         tasks.spawn(node.run_until(receiver, peer_receiver, stopped(stop.subscribe())));
-        tasks.spawn(crate::tls::serve_until(
-            listener,
-            client_app,
-            client_tls,
-            stopped(stop.subscribe()),
-        ));
+        if let Some((observer, reads)) = observer {
+            tasks.spawn(observer.run(reads, stop.subscribe()));
+        }
+        // An observer serves clients only once its applied membership lists it: before that it
+        // has no state of the cluster to serve. The listener stays bound meanwhile.
+        // Both listeners carry the KV and Watch services, so both wait.
+        let (until, wait) = (stopped(stop.subscribe()), stop.subscribe());
+        let client_registered = registered.clone();
+        tasks.spawn(async move {
+            if !once_registered(client_registered, wait).await {
+                return Ok(());
+            }
+            crate::tls::serve_until(listener, client_app, client_tls, until).await
+        });
         if let Some(listener) = peer_listener {
-            tasks.spawn(crate::tls::serve_until(
-                listener,
-                peer_app,
-                peer_tls,
-                stopped(stop.subscribe()),
-            ));
+            let (until, wait) = (stopped(stop.subscribe()), stop.subscribe());
+            tasks.spawn(async move {
+                if !once_registered(registered, wait).await {
+                    return Ok(());
+                }
+                crate::tls::serve_until(listener, peer_app, peer_tls, until).await
+            });
         }
         let shutdown = stop.clone();
         let task = tokio::spawn(async move {
@@ -576,6 +638,17 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.send_replace(true);
+    }
+}
+
+/// Wait until the member may serve (`Node::registered`); false if the server stops first.
+async fn once_registered(
+    mut registered: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        result = registered.wait_for(|registered| *registered) => result.is_ok(),
+        _ = stop.wait_for(|stopped| *stopped) => false,
     }
 }
 

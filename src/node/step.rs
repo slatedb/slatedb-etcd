@@ -26,6 +26,10 @@ impl Node {
         if let Some(tail) = &self.tail {
             tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);
         }
+        if self.raw.raft.state != StateRole::Leader {
+            // A former leader cannot prove these reads; the observers ask the new leader.
+            self.observer_read_replies.clear();
+        }
         self.propose_term_start()
     }
 
@@ -36,6 +40,26 @@ impl Node {
             "member {} is a voter and cannot run as a read replica (--replica). Restart it without \
              the flag",
             self.options.id
+        );
+        self.check_observer(&self.state.members)
+    }
+
+    /// Stop an observer that `members` lists in the Raft configuration (a voter's or a
+    /// learner's ID), or that it removed: it must not serve reads or Watch of a cluster it does
+    /// not observe. Apply checks the membership of a completion before it publishes any of it.
+    pub(super) fn check_observer(&self, members: &crate::cluster::Store) -> Result<()> {
+        if !self.options.observer {
+            return Ok(());
+        }
+        let id = self.options.id;
+        ensure!(
+            !members.members.contains_key(&id),
+            "member {id} is in the cluster's Raft configuration and cannot run as an observer \
+             (--observe-from)"
+        );
+        ensure!(
+            !members.removed_observers.contains(&id),
+            "observer {id} was removed from the cluster"
         );
         Ok(())
     }

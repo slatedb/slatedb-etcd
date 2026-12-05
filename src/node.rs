@@ -55,6 +55,7 @@ mod schedule;
 mod shared;
 mod step;
 mod tail;
+pub use tail::DEFAULT_RING_BYTES as DEFAULT_OBSERVER_TAIL_BYTES;
 pub(crate) use tail::{Tail, TailSource, REPLY_BYTES as TAIL_REPLY_BYTES, TAIL_ROUTE};
 mod timing;
 mod watch;
@@ -74,6 +75,17 @@ pub type KvResponse = oneshot::Sender<Result<KvReply, ApiError>>;
 pub(crate) const MAX_REQUEST_BYTES: usize = 1536 * 1024;
 /// Typed lease reply. It skips the JSON round trip on the KeepAlive path.
 pub type LeaseResponse = oneshot::Sender<Result<crate::mvcc::Outcome<LeaseReply>, ApiError>>;
+
+/// The log position of an observer, for its tail requests.
+#[derive(Clone, Debug, Default)]
+pub struct ObserverPosition {
+    pub last_index: u64,
+    pub last_term: u64,
+    pub term: u64,
+    pub leader: u64,
+    /// The peer URL of the leader in the applied membership.
+    pub leader_url: Option<String>,
+}
 
 pub enum Event {
     SubscribeWatch(oneshot::Sender<crate::watch::Subscription>),
@@ -111,6 +123,19 @@ pub enum Event {
     LogStats(Response),
     Checkpoint(Response),
     LocalValue(String, Response),
+    /// Observer: the local log position, the term, and the leader. See `crate::observer`.
+    ObserverPosition(oneshot::Sender<ObserverPosition>),
+    /// The snapshot record that an observer starts from, as a `MsgSnapshot` from the leader this
+    /// member knows. `None` when the member has none.
+    ObserverRecord(oneshot::Sender<Option<Message>>),
+    /// Observer: a message that the observer task made from its upstream's tail or record, or
+    /// the leader's ReadIndex reply. It comes from this process, not from the network, so the
+    /// network peer checks do not apply: the sender can be a leader that this observer's
+    /// membership does not list yet.
+    ObserverStep(Message, Response),
+    /// Leader: a ReadIndex request of an observer. The reply is the `MsgReadIndexResp` of the
+    /// round that confirms it.
+    ObserverReadIndex(Message, oneshot::Sender<Message>),
     BlockPeers(BTreeSet<u64>, Response),
     SnapshotBuilt(apply::Built),
     SnapshotDelay(u64, Response),
@@ -199,8 +224,13 @@ pub struct NodeOptions {
     pub max_learners: u32,
     /// The most observers that an observer add can leave. See `--max-observers`.
     pub max_observers: u32,
+    /// The bytes of committed entries that this member keeps for observers. See `tail`.
+    pub observer_tail_bytes: usize,
     /// This member is a read replica and stops if it is a voter. See `--replica`.
     pub replica: bool,
+    /// This member is an observer: not in the Raft configuration, it follows the committed log
+    /// from another member and sends no Raft message. See `crate::observer`.
+    pub observer: bool,
     pub join: bool,
     pub client_peers: BTreeMap<u64, String>,
     pub transport: crate::tls::Transport,
@@ -298,6 +328,16 @@ pub struct Node {
     /// The committed entries that this member serves to observers. `None` unless
     /// `--max-observers` allows observers. See `tail`.
     tail: Option<std::sync::Arc<TailSource>>,
+    /// Observer: the ReadIndex requests that Raft sends to the leader. The observer task posts
+    /// them. See `crate::observer`.
+    observer_reads: Option<mpsc::UnboundedSender<Message>>,
+    /// Leader: the observer ReadIndex requests that wait for their round, by observer and
+    /// context.
+    observer_read_replies: HashMap<(u64, Vec<u8>), oneshot::Sender<Message>>,
+    /// Observer: whether the applied membership lists this member as an observer. The server
+    /// serves clients only from then on, so an observer that is not registered yet never serves
+    /// its empty view. Always true for other members.
+    registered: tokio::sync::watch::Sender<bool>,
     /// Leader: the learners that may still get a heartbeat in this tick. See `Node::send`.
     learner_beats: BTreeSet<u64>,
     state: AppliedState,
@@ -603,6 +643,9 @@ impl Node {
             log: ready::pipeline::LogPipeline::new(),
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
+            observer_reads: None,
+            observer_read_replies: HashMap::new(),
+            registered: tokio::sync::watch::channel(!options.observer).0,
             tail: None,
             learner_beats: BTreeSet::new(),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
@@ -640,15 +683,16 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
+        // Only the observer check: a voter with --replica starts and then stops (#280).
+        node.check_observer(&node.state.members)?;
+        node.note_registration();
         if node.options.max_observers > 0 {
             // The ring starts empty above the recovered index: it serves nothing at or below it.
             let applied = node.state.applied;
             let term = node.raw.raft.raft_log.term(applied).unwrap_or(0);
-            node.tail = Some(std::sync::Arc::new(TailSource::new(
-                tail::DEFAULT_RING_BYTES,
-                applied,
-                term,
-            )));
+            let tail = TailSource::new(node.options.observer_tail_bytes, applied, term);
+            tail.set_membership(&node.state.members);
+            node.tail = Some(std::sync::Arc::new(tail));
         }
         Ok(node)
     }
@@ -708,6 +752,30 @@ impl Node {
     }
 
     /// Shared mode: the write probes that this member runs for the leader.
+    /// Whether this member may serve clients: always, except an observer that its applied
+    /// membership does not list yet. See `registered`.
+    pub(crate) fn registered(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.registered.subscribe()
+    }
+
+    /// Observer: mark the member registered once the applied membership lists it. It stays
+    /// registered; a removal stops the member instead (`check_observer`).
+    pub(super) fn note_registration(&self) {
+        if self.options.observer && self.state.members.observers.contains_key(&self.options.id) {
+            self.registered.send_replace(true);
+        }
+    }
+
+    /// Observer: take the channel of the ReadIndex requests that Raft sends to the leader.
+    pub(crate) fn observer_reads(&mut self) -> Option<mpsc::UnboundedReceiver<Message>> {
+        if !self.options.observer {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.observer_reads = Some(tx);
+        Some(rx)
+    }
+
     /// The committed-entry tail that this member serves to observers, if it allows them.
     pub(crate) fn tail_source(&self) -> Option<std::sync::Arc<TailSource>> {
         self.tail.clone()
@@ -952,12 +1020,14 @@ impl Node {
                     )?,
                     _ => {
                         let status = crate::proto::etcdserverpb::StatusResponse {
-                            is_learner: self
-                                .state
-                                .members
-                                .members
-                                .get(&self.options.id)
-                                .is_some_and(|member| member.is_learner),
+                            // MemberList lists an observer as a learner.
+                            is_learner: self.options.observer
+                                || self
+                                    .state
+                                    .members
+                                    .members
+                                    .get(&self.options.id)
+                                    .is_some_and(|member| member.is_learner),
                             db_size_quota: self.status_quota(),
                             leader: self.raw.raft.leader_id,
                             raft_index: self.raw.store().commit_index(),
@@ -1125,6 +1195,43 @@ impl Node {
                 // create covers a Put this member already answered.
                 self.early_puts.watch_barrier(self.state.applied, response);
             }
+            Event::ObserverPosition(response) => {
+                let log = &self.raw.raft.raft_log;
+                let last_index = log.last_index();
+                let _ = response.send(ObserverPosition {
+                    last_index,
+                    last_term: log.term(last_index).unwrap_or(0),
+                    term: self.raw.raft.term,
+                    leader: self.raw.raft.leader_id,
+                    leader_url: self
+                        .state
+                        .members
+                        .members
+                        .get(&self.raw.raft.leader_id)
+                        .and_then(|member| member.peer_ur_ls.first().cloned()),
+                });
+            }
+            Event::ObserverRecord(response) => self.observer_record(response),
+            Event::ObserverStep(message, response) => {
+                self.check_replica()?;
+                let refused = !self.options.observer
+                    // Before its first record installs, an observer takes no entries.
+                    || (self.state.applied == 0
+                        && self.raw.store().snapshot_index() == 0
+                        && message.get_msg_type() == MessageType::MsgAppend)
+                    // The pending log quota, as for an append from the network: while apply
+                    // lags, the observer waits instead of overfilling the log cache.
+                    || !self.admits_peer(&message);
+                if refused {
+                    let _ = response.send(Ok(json!({"accepted": false})));
+                } else {
+                    let accepted = self.step_peer(message).is_ok();
+                    let _ = response.send(Ok(json!({ "accepted": accepted })));
+                }
+            }
+            Event::ObserverReadIndex(message, response) => {
+                self.observer_read_index(message, response)
+            }
             Event::Health(response) => {
                 // Answer from the published applied state, so that a slow apply cannot fail it.
                 let _ = response.send(HealthView {
@@ -1143,12 +1250,13 @@ impl Node {
                 let _ = response.send(crate::metrics::Sample {
                     id,
                     leader: self.raw.raft.leader_id,
-                    learner: self
-                        .state
-                        .members
-                        .members
-                        .get(&id)
-                        .is_some_and(|m| m.is_learner),
+                    learner: self.options.observer
+                        || self
+                            .state
+                            .members
+                            .members
+                            .get(&id)
+                            .is_some_and(|m| m.is_learner),
                     committed: self.raw.raft.raft_log.committed,
                     applied: self.state.applied,
                     pending: self.pending.len(),
@@ -1478,8 +1586,30 @@ impl Node {
     }
 
     fn send(&mut self, messages: Vec<Message>) {
+        if self.options.observer {
+            // An observer is not a Raft peer. Only its ReadIndex requests leave, through the
+            // observer task.
+            for message in messages {
+                if message.get_msg_type() == MessageType::MsgReadIndex {
+                    if let Some(reads) = &self.observer_reads {
+                        let _ = reads.send(message);
+                    }
+                }
+            }
+            return;
+        }
         let leads = self.raw.raft.state == StateRole::Leader;
         for mut message in messages {
+            if leads
+                && message.get_msg_type() == MessageType::MsgReadIndexResp
+                && self.state.members.observers.contains_key(&message.to)
+            {
+                let key = observer_read_key(message.to, &message);
+                if let Some(reply) = self.observer_read_replies.remove(&key) {
+                    let _ = reply.send(message);
+                }
+                continue;
+            }
             if leads
                 && message.get_msg_type() == MessageType::MsgHeartbeat
                 && self.raw.raft.prs().conf().learners().contains(&message.to)
@@ -1728,5 +1858,94 @@ impl Node {
             "overlay_bytes": self.backlog_rejects[6],
         });
         Ok(status)
+    }
+}
+
+/// The key of an observer ReadIndex request: the observer and the request context.
+fn observer_read_key(observer: u64, message: &Message) -> (u64, Vec<u8>) {
+    let context = message.entries.first().map(|entry| entry.data.to_vec());
+    (observer, context.unwrap_or_default())
+}
+
+impl Node {
+    /// The record that an observer starts from: the base snapshot of this member, as a leader
+    /// certifies it for a follower's snapshot request (`StateMachine::base_snapshot`): the
+    /// ConfState of the checkpoint itself, and the row when the base index is above it. The
+    /// apply worker reads it; the node adds the Raft term at the base index, and the leader and
+    /// term it knows. `None` before the first base, when the log no longer holds the term at the
+    /// base index, or when the base moved meanwhile (the observer asks again).
+    fn observer_record(&mut self, response: oneshot::Sender<Option<Message>>) {
+        let (index, _, _) = self.state.view;
+        let term = self
+            .raw
+            .raft
+            .raft_log
+            .term(index)
+            .ok()
+            .filter(|&term| term > 0);
+        let (leader, raft_term) = (self.raw.raft.leader_id, self.raw.raft.term);
+        let (tx, rx) = oneshot::channel();
+        self.enqueue_query(Query::ObserverRecord(tx));
+        tokio::spawn(async move {
+            let record = match (term, rx.await) {
+                (Some(term), Ok(Some((base, data, conf)))) if base == index => {
+                    let mut snapshot = raft::eraftpb::Snapshot {
+                        data,
+                        ..Default::default()
+                    };
+                    let metadata = snapshot.mut_metadata();
+                    metadata.index = index;
+                    metadata.term = term;
+                    metadata.set_conf_state(conf);
+                    let mut message = Message {
+                        from: leader,
+                        term: raft_term,
+                        snapshot: Some(snapshot),
+                        ..Default::default()
+                    };
+                    message.set_msg_type(MessageType::MsgSnapshot);
+                    Some(message)
+                }
+                _ => None,
+            };
+            let _ = response.send(record);
+        });
+    }
+}
+
+/// The longest context of an observer ReadIndex request. The read table's contexts are 24 bytes.
+const MAX_OBSERVER_READ_CONTEXT: usize = 64;
+
+/// The most observer ReadIndex requests that a leader holds.
+const MAX_OBSERVER_READS: usize = 1024;
+
+impl Node {
+    /// Leader: step the ReadIndex request of an observer into Raft. raft-rs starts a Safe
+    /// round for it after it arrived and answers with a `MsgReadIndexResp` at the commit index
+    /// of that round, which `send` hands to `response`. That is the proof a follower gets: every
+    /// write acknowledged before the request is at or below the index. A request that gets no
+    /// round (no leader, no entry of this term yet) gets no reply, and the observer asks again.
+    fn observer_read_index(&mut self, mut message: Message, response: oneshot::Sender<Message>) {
+        let from = message.from;
+        if self.raw.raft.state != StateRole::Leader
+            || !self.state.members.observers.contains_key(&from)
+            || message.entries.len() != 1
+            || message.entries[0].data.len() > MAX_OBSERVER_READ_CONTEXT
+        {
+            return;
+        }
+        self.observer_read_replies
+            .retain(|_, reply| !reply.is_closed());
+        if self.observer_read_replies.len() >= MAX_OBSERVER_READS {
+            return;
+        }
+        message.set_msg_type(MessageType::MsgReadIndex);
+        message.to = self.options.id;
+        message.term = 0;
+        let key = observer_read_key(from, &message);
+        self.observer_read_replies.insert(key.clone(), response);
+        if self.raw.step(message).is_err() {
+            self.observer_read_replies.remove(&key);
+        }
     }
 }

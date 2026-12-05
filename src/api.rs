@@ -110,6 +110,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/raft/view-ack", post(view_ack))
         .route(crate::node::WRITE_PROBE_ROUTE, post(write_probe))
         .route(crate::node::TAIL_ROUTE, get(tail))
+        .route(crate::observer::RECORD_ROUTE, get(observer_record))
+        .route(
+            crate::observer::READ_INDEX_ROUTE,
+            // A ReadIndex request is one short context.
+            post(observer_read_index).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/status", get(status))
         .route("/debug/log-stats", get(log_stats))
         .route("/checkpoint", post(checkpoint))
@@ -344,6 +350,8 @@ async fn checkpoint(State(state): State<ApiState>) -> Result<Json<Value>, ApiErr
 #[derive(Deserialize)]
 struct TailQuery {
     from: u64,
+    /// The most charged entry bytes the receiver takes in one reply. At most `TAIL_REPLY_BYTES`.
+    max_bytes: Option<usize>,
 }
 
 /// Serve committed entries from `from` on to an observer. The reply is a `MsgAppend` message:
@@ -362,10 +370,17 @@ async fn tail(
     let Some(source) = &state.tail else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut reply = source.read(query.from, crate::node::TAIL_REPLY_BYTES);
+    if let Err(refusal) = registered(source, &headers) {
+        return refusal.into_response();
+    }
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(usize::MAX)
+        .min(crate::node::TAIL_REPLY_BYTES);
+    let mut reply = source.read(query.from, max_bytes);
     if matches!(&reply, crate::node::Tail::Entries { entries, .. } if entries.is_empty()) {
         source.wait(query.from, Duration::from_secs(1)).await;
-        reply = source.read(query.from, crate::node::TAIL_REPLY_BYTES);
+        reply = source.read(query.from, max_bytes);
     }
     let (prev_term, entries) = match reply {
         crate::node::Tail::Gone { first } => {
@@ -391,6 +406,98 @@ async fn tail(
     (
         [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
         prost::Message::encode_to_vec(&message),
+    )
+        .into_response()
+}
+
+/// The snapshot record that an observer starts from, as a `MsgSnapshot` from the leader this
+/// member knows. 404 when the member has no record yet.
+async fn observer_record(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = admit(&state, &headers) {
+        return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    let Some(source) = &state.tail else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Err(refusal) = registered(source, &headers) {
+        return refusal.into_response();
+    }
+    let (tx, rx) = oneshot::channel();
+    if state
+        .peer_events
+        .try_send(Event::ObserverRecord(tx))
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match rx.await {
+        Ok(Some(message)) => protobuf(&message),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Leader: the ReadIndex request of an observer. The reply is the `MsgReadIndexResp` of the
+/// round that confirmed it. 503 when no round confirms it within five seconds; the observer
+/// asks again.
+async fn observer_read_index(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(refusal) = admit(&state, &headers) {
+        return (StatusCode::FORBIDDEN, refusal).into_response();
+    }
+    let Ok(message) = crate::peer::decode_message(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if message.get_msg_type() != raft::eraftpb::MessageType::MsgReadIndex {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (tx, rx) = oneshot::channel();
+    if state
+        .peer_events
+        .try_send(Event::ObserverReadIndex(message, tx))
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(reply)) => protobuf(&reply),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Admit a tail or record request only from an observer of this member's applied membership,
+/// so an unknown ID gets no data (403, retryable: an upstream can apply the registration late).
+/// A member of the Raft configuration and a removed observer get 409: they never run as one.
+fn registered(
+    source: &crate::node::TailSource,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    let id = headers
+        .get(crate::observer::OBSERVER_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    match id {
+        Some(id) if source.serves(id) => Ok(()),
+        Some(id) if source.is_member(id) => Err((
+            StatusCode::CONFLICT,
+            "a member of the Raft configuration cannot run as an observer",
+        )),
+        // Terminal too: the observer learns its removal even if it never applies it.
+        Some(id) if source.removed(id) => Err((
+            StatusCode::CONFLICT,
+            "the observer was removed from the cluster",
+        )),
+        _ => Err((StatusCode::FORBIDDEN, "not a registered observer")),
+    }
+}
+
+fn protobuf(message: &raft::eraftpb::Message) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        prost::Message::encode_to_vec(message),
     )
         .into_response()
 }

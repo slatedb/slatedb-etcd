@@ -113,6 +113,9 @@ pub(super) enum Query {
     Read(RequestOp, Option<crate::auth::Credentials>, ClientResponse),
     Linear(RequestOp, Option<crate::auth::Credentials>, u64),
     Local(String, Response),
+    /// The base snapshot of this member for an observer: index, descriptor, and the ConfState of
+    /// the checkpoint. See `StateMachine::base_snapshot`.
+    ObserverRecord(tokio::sync::oneshot::Sender<Option<(u64, Vec<u8>, raft::eraftpb::ConfState)>>),
     /// Start a native backup at the applied boundary. The image streams outside the worker.
     Snapshot(
         crate::auth::Credentials,
@@ -160,6 +163,11 @@ impl Query {
             Self::Snapshot(_, response) => {
                 let error = crate::mvcc::KvError::new(tonic::Code::Unavailable, &error.error);
                 let _ = response.send(Err(error));
+                return;
+            }
+            Self::ObserverRecord(response) => {
+                // No record now; the observer asks again.
+                let _ = response.send(None);
                 return;
             }
             Self::Maintenance(_, _, _, response)
@@ -493,6 +501,18 @@ impl Executor {
                 },
                 Query::Linear(..) | Query::Read(..) => {
                     anyhow::bail!("read reached the apply worker")
+                }
+                Query::ObserverRecord(response) => {
+                    let base = match self.state.base_snapshot().await {
+                        Ok(base) => base,
+                        Err(error) => {
+                            tracing::warn!(%error, "the base snapshot for an observer failed");
+                            None
+                        }
+                    };
+                    let _ = response.send(base);
+                    // The reply went out above; the node has nothing to finish.
+                    Output::Reads(vec![])
                 }
                 Query::Local(key, response) => {
                     // A storage error of this diagnostic read fails only its request.

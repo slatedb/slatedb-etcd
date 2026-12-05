@@ -24,7 +24,7 @@ pub(crate) const TAIL_ROUTE: &str = "/raft/tail";
 /// The most entry bytes in one tail reply.
 pub(crate) const REPLY_BYTES: usize = 4 << 20;
 /// The default size of the ring.
-pub(crate) const DEFAULT_RING_BYTES: usize = 64 << 20;
+pub const DEFAULT_RING_BYTES: usize = 64 << 20;
 
 /// The reply to a tail request.
 #[derive(Debug, PartialEq)]
@@ -103,6 +103,9 @@ pub(crate) struct TailSource {
     /// knows where to forward writes and ReadIndex requests. Zero when unknown.
     leader: AtomicU64,
     term: AtomicU64,
+    /// The observers, the Raft members, and the removed observers of this member's applied
+    /// membership. Only observers get entries or a record.
+    observers: Mutex<[std::collections::BTreeSet<u64>; 3]>,
 }
 
 impl TailSource {
@@ -119,7 +122,33 @@ impl TailSource {
             last: watch::channel(floor).0,
             leader: AtomicU64::new(0),
             term: AtomicU64::new(0),
+            observers: Mutex::default(),
         }
+    }
+
+    /// Record the observers, the Raft members, and the removed observers of the applied
+    /// membership.
+    pub(crate) fn set_membership(&self, members: &crate::cluster::Store) {
+        *self.observers.lock().unwrap() = [
+            members.observers.keys().copied().collect(),
+            members.members.keys().copied().collect(),
+            members.removed_observers.clone(),
+        ];
+    }
+
+    /// Whether `id` is an observer of the applied membership.
+    pub(crate) fn serves(&self, id: u64) -> bool {
+        self.observers.lock().unwrap()[0].contains(&id)
+    }
+
+    /// Whether `id` is in the Raft configuration of the applied membership.
+    pub(crate) fn is_member(&self, id: u64) -> bool {
+        self.observers.lock().unwrap()[1].contains(&id)
+    }
+
+    /// Whether `id` is a removed observer of the applied membership.
+    pub(crate) fn removed(&self, id: u64) -> bool {
+        self.observers.lock().unwrap()[2].contains(&id)
     }
 
     /// Record the leader and the term that this member knows.
