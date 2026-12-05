@@ -267,6 +267,16 @@ impl Server {
         for address in config.client_peers.values() {
             crate::tls::validate_url(address, config.allow_remote, client_secure)?;
         }
+        if let Some(upstreams) = &config.observe_from {
+            // An observer starts as a joining member and never seeds a configuration of its
+            // own, so it cannot elect itself. Check before opening storage.
+            ensure!(config.join, "an observer starts with --join");
+            let upstreams = crate::observer::upstreams(upstreams);
+            ensure!(!upstreams.is_empty(), "--observe-from names no peer URL");
+            for address in &upstreams {
+                crate::tls::validate_url(address, config.allow_remote, peer_secure)?;
+            }
+        }
         ensure!(
             !config.allow_remote
                 || config
@@ -403,13 +413,11 @@ impl Server {
             (Some(upstream), Some(reads)) => Some((
                 crate::observer::Observer {
                     id: config.id,
-                    upstreams: upstream
-                        .split(',')
-                        .map(|url| url.trim().to_owned())
-                        .filter(|url| !url.is_empty())
-                        .collect(),
+                    upstreams: crate::observer::upstreams(upstream),
                     current: Default::default(),
                     wanted: Default::default(),
+                    empty: Default::default(),
+                    max_tail_bytes: config.log_memory.pending_bytes / 4,
                     #[cfg(test)]
                     paused: config.observer_paused.clone(),
                     events: peer_events.clone(),

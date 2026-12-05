@@ -15,6 +15,10 @@ impl Node {
         if let Some(tail) = &self.tail {
             tail.set_leader(self.raw.raft.leader_id, self.raw.raft.term);
         }
+        if self.raw.raft.state != StateRole::Leader {
+            // A former leader cannot prove these reads; the observers ask the new leader.
+            self.observer_read_replies.clear();
+        }
         self.propose_term_start()
     }
 
@@ -26,6 +30,23 @@ impl Node {
              the flag",
             self.options.id
         );
+        if self.options.observer {
+            let id = self.options.id;
+            let members = &self.state.members;
+            // The observer's local Raft lists it as a learner, but the cluster's membership row
+            // must not: a voter's or a learner's data directory cannot run as an observer.
+            ensure!(
+                !members.members.contains_key(&id),
+                "member {id} is in the cluster's Raft configuration and cannot run as an \
+                 observer (--observe-from)"
+            );
+            // MemberRemove of an observer ends it: it must not serve reads or Watch of a
+            // cluster it left.
+            ensure!(
+                !members.removed_observers.contains(&id),
+                "observer {id} was removed from the cluster"
+            );
+        }
         Ok(())
     }
 

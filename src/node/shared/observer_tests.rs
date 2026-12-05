@@ -33,6 +33,15 @@ impl Pool {
 
     /// Start with `tweak` applied to each voter's configuration.
     async fn start_with(voters: u64, tweak: impl Fn(&mut crate::server::ServerConfig)) -> Self {
+        Self::start_full(voters, tweak, |_| {}).await
+    }
+
+    /// Start with `tweak` applied to each voter's configuration and `observe` to the observer's.
+    async fn start_full(
+        voters: u64,
+        tweak: impl Fn(&mut crate::server::ServerConfig),
+        observe: impl FnOnce(&mut crate::server::ServerConfig),
+    ) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = tempfile::tempdir().unwrap();
         let mut peers: BTreeMap<u64, String> = (1..=voters)
@@ -91,6 +100,7 @@ impl Pool {
         config.client_peers = peers;
         config.join = true;
         config.observe_from = Some(upstreams.join(","));
+        observe(&mut config);
         let observer = Server::start(config.clone()).await.unwrap();
         Self {
             voters: servers,
@@ -246,6 +256,13 @@ async fn an_observer_serves_linearizable_reads() {
         .into_inner()
         .members;
     assert!(members.iter().any(|m| m.id == pool.id && m.is_learner));
+    // etcdctl endpoint status agrees with MemberList.
+    let status = MaintenanceClient::new(channel(&pool.observer).await)
+        .status(crate::proto::etcdserverpb::StatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(status.is_learner);
     pool.assert_outside().await;
     pool.shutdown().await;
 }
@@ -434,7 +451,16 @@ async fn a_deposed_leader_cannot_answer_an_observer_read() {
 async fn a_restarted_observer_catches_up() {
     let mut pool = Pool::start_with(3, |config| config.observer_tail_bytes = 4096).await;
     pool.check_reads("k", 3).await;
+    // A restart on an idle cluster: the first operation is a linearizable read, with no write to
+    // teach the observer the leader through new entries.
     pool.restart_observer(async |_| {}).await;
+    let mut seen = None;
+    eventually("a read after an idle restart", async || {
+        seen = pool.read("k").await.ok();
+        seen.is_some()
+    })
+    .await;
+    assert_eq!(seen.unwrap(), Some(b"k-2".to_vec()));
     pool.check_reads("k", 3).await;
     pool.restart_observer(async |pool| {
         for n in 0..200 {
@@ -497,5 +523,193 @@ async fn an_observer_recovers_from_an_object_store_outage() {
     pool.observer_faults.set(0);
     pool.check_reads("k", 5).await;
     pool.assert_outside().await;
+    pool.shutdown().await;
+}
+
+/// An observer's configuration is checked before storage opens: it needs --join, at least one
+/// upstream, and upstream URLs that pass the same checks as peer URLs. A voter's data directory
+/// cannot start as an observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_configuration_is_checked() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(FaultStore::new(store.clone()));
+    let config = shared_config(&dir.path().join("1"), &faults);
+    let observer = |join: bool, upstreams: &str| {
+        let mut config = config.clone();
+        config.join = join;
+        config.observe_from = Some(upstreams.into());
+        config
+    };
+    // Each refused start must leave the data directory untouched.
+    for (join, upstreams) in [
+        (false, "http://127.0.0.1:1"),
+        (true, ","),
+        (true, "http://10.1.2.3:2380"),
+        (true, "not a url"),
+    ] {
+        let error = Server::start(observer(join, upstreams))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{join} {upstreams}: an observer started"));
+        eprintln!("refused {join} {upstreams}: {error:#}");
+        assert!(
+            !dir.path().join("1").exists(),
+            "{join} {upstreams}: the refused start opened storage"
+        );
+    }
+    // A voter's directory: the member is in the cluster's configuration.
+    let voter = Server::start(config.clone()).await.unwrap();
+    voter.wait_ready(Duration::from_secs(20)).await.unwrap();
+    voter.shutdown().await.unwrap();
+    let error = Server::start(observer(true, "http://127.0.0.1:1"))
+        .await
+        .err()
+        .expect("a voter's directory started as an observer");
+    // The log identity or the membership check refuses it, before the member serves anything.
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("cannot run as an observer") || error.contains("another format"),
+        "{error}"
+    );
+}
+
+/// MemberRemove of an observer stops it: after the removal, a write on the voters never reaches
+/// a read on the observer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_observer_stops_serving() {
+    let pool = Pool::start(3).await;
+    pool.check_reads("k", 3).await;
+    let leader = pool.leader().await;
+    ClusterClient::new(channel(pool.voter(leader)).await)
+        .member_remove(MemberRemoveRequest { id: pool.id })
+        .await
+        .unwrap();
+    pool.put("k", "after-removal").await;
+    for _ in 0..20 {
+        let mut request = tonic::Request::new(RangeRequest {
+            key: "k".into(),
+            serializable: true,
+            ..Default::default()
+        });
+        request.set_timeout(Duration::from_secs(2));
+        let read = match tonic::transport::Endpoint::from_shared(pool.observer.client_url())
+            .unwrap()
+            .connect()
+            .await
+        {
+            Ok(channel) => KvClient::new(channel).range(request).await.ok(),
+            Err(_) => None,
+        };
+        let value = read.and_then(|r| r.into_inner().kvs.first().map(|kv| kv.value.clone()));
+        assert_ne!(
+            value,
+            Some(b"after-removal".to_vec()),
+            "a removed observer served"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The observer stopped with an error that names the removal.
+    let stopped = pool.observer.shutdown().await.unwrap_err();
+    assert!(
+        format!("{stopped:#}").contains("was removed"),
+        "{stopped:#}"
+    );
+    for server in pool.voters {
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// The first upstream does not answer; the observer moves to the next and serves reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_moves_past_a_dead_upstream() {
+    let dead = crate::server::test_port();
+    let pool = Pool::start_full(
+        3,
+        |_| {},
+        |config| {
+            let upstreams = config.observe_from.take().unwrap();
+            config.observe_from = Some(format!("http://{dead},{upstreams}"));
+        },
+    )
+    .await;
+    pool.check_reads("k", 5).await;
+    pool.shutdown().await;
+}
+
+/// A backlog of many small Puts drains into an observer with a low pending log quota: each
+/// tail reply fits a part of that quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_drains_into_a_low_quota_observer() {
+    let pool = Pool::start_full(
+        3,
+        |_| {},
+        |config| config.log_memory.pending_bytes = 9 << 20,
+    )
+    .await;
+    pool.check_reads("k", 2).await;
+    let paused = pool.observer_config.observer_paused.clone();
+    paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    let leader = pool.leader().await;
+    let mut kv = KvClient::new(channel(pool.voter(leader)).await);
+    for n in 0..3000 {
+        kv.put(PutRequest {
+            key: format!("small-{n}").into(),
+            value: b"v".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    pool.check_reads("k", 2).await;
+    assert_eq!(pool.read("small-2999").await.unwrap(), Some(b"v".to_vec()));
+    pool.shutdown().await;
+}
+
+/// The leader takes only a short ReadIndex context, and a short request body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_read_index_route_takes_only_short_requests() {
+    let pool = Pool::start(1).await;
+    pool.check_reads("k", 1).await;
+    let leader = pool.voter(1);
+    let store = status(leader).await["shared_state"]["store_id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let post = async |context: Vec<u8>| {
+        let mut request = raft::eraftpb::Message {
+            from: pool.id,
+            to: 1,
+            entries: vec![raft::eraftpb::Entry {
+                data: context,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        request.set_msg_type(raft::eraftpb::MessageType::MsgReadIndex);
+        reqwest::Client::new()
+            .post(format!(
+                "http://{}{}",
+                leader.client_addr(),
+                crate::observer::READ_INDEX_ROUTE
+            ))
+            .header(crate::peer::CLUSTER, &leader.config().cluster_id)
+            .header(crate::peer::STORE, store.clone())
+            .body(prost::Message::encode_to_vec(&request))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(post(vec![1; 24]).await, reqwest::StatusCode::OK);
+    assert_eq!(
+        post(vec![1; 1000]).await,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post(vec![1; 8000]).await,
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
     pool.shutdown().await;
 }

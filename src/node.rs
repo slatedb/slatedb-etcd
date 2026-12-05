@@ -128,6 +128,11 @@ pub enum Event {
     /// The snapshot record that an observer starts from, as a `MsgSnapshot` from the leader this
     /// member knows. `None` when the member has none.
     ObserverRecord(oneshot::Sender<Option<Message>>),
+    /// Observer: a message that the observer task made from its upstream's tail or record, or
+    /// the leader's ReadIndex reply. It comes from this process, not from the network, so the
+    /// network peer checks do not apply: the sender can be a leader that this observer's
+    /// membership does not list yet.
+    ObserverStep(Message, Response),
     /// Leader: a ReadIndex request of an observer. The reply is the `MsgReadIndexResp` of the
     /// round that confirms it.
     ObserverReadIndex(Message, oneshot::Sender<Message>),
@@ -655,6 +660,7 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
+        node.check_replica()?;
         if node.options.max_observers > 0 {
             // The ring starts empty above the recovered index: it serves nothing at or below it.
             let applied = node.state.applied;
@@ -977,12 +983,14 @@ impl Node {
                     )?,
                     _ => {
                         let status = crate::proto::etcdserverpb::StatusResponse {
-                            is_learner: self
-                                .state
-                                .members
-                                .members
-                                .get(&self.options.id)
-                                .is_some_and(|member| member.is_learner),
+                            // MemberList lists an observer as a learner.
+                            is_learner: self.options.observer
+                                || self
+                                    .state
+                                    .members
+                                    .members
+                                    .get(&self.options.id)
+                                    .is_some_and(|member| member.is_learner),
                             db_size_quota: self.status_quota(),
                             leader: self.raw.raft.leader_id,
                             raft_index: self.raw.store().commit_index(),
@@ -1166,8 +1174,20 @@ impl Node {
                         .and_then(|member| member.peer_ur_ls.first().cloned()),
                 });
             }
-            Event::ObserverRecord(response) => {
-                let _ = response.send(self.observer_record());
+            Event::ObserverRecord(response) => self.observer_record(response),
+            Event::ObserverStep(message, response) => {
+                self.check_replica()?;
+                let refused = !self.options.observer
+                    // Before its first record installs, an observer takes no entries.
+                    || (self.state.applied == 0
+                        && self.raw.store().snapshot_index() == 0
+                        && message.get_msg_type() == MessageType::MsgAppend);
+                if refused {
+                    let _ = response.send(Ok(json!({"accepted": false})));
+                } else {
+                    let accepted = self.step_peer(message).is_ok();
+                    let _ = response.send(Ok(json!({ "accepted": accepted })));
+                }
             }
             Event::ObserverReadIndex(message, response) => {
                 self.observer_read_index(message, response)
@@ -1190,12 +1210,13 @@ impl Node {
                 let _ = response.send(crate::metrics::Sample {
                     id,
                     leader: self.raw.raft.leader_id,
-                    learner: self
-                        .state
-                        .members
-                        .members
-                        .get(&id)
-                        .is_some_and(|m| m.is_learner),
+                    learner: self.options.observer
+                        || self
+                            .state
+                            .members
+                            .members
+                            .get(&id)
+                            .is_some_and(|m| m.is_learner),
                     committed: self.raw.raft.raft_log.committed,
                     applied: self.state.applied,
                     pending: self.pending.len(),
@@ -1783,11 +1804,13 @@ fn observer_read_key(observer: u64, message: &Message) -> (u64, Vec<u8>) {
 }
 
 impl Node {
-    /// The record that an observer starts from: the base checkpoint of this member at its row,
-    /// as a leader certifies it for a follower's snapshot request. `None` before the first
-    /// base, or when the log no longer holds the term at the base row.
-    fn observer_record(&self) -> Option<Message> {
-        let checkpoint = self.state.base_checkpoint?;
+    /// The record that an observer starts from: the base snapshot of this member, as a leader
+    /// certifies it for a follower's snapshot request (`StateMachine::base_snapshot`): the
+    /// ConfState of the checkpoint itself, and the row when the base index is above it. The
+    /// apply worker reads it; the node adds the Raft term at the base index, and the leader and
+    /// term it knows. `None` before the first base, when the log no longer holds the term at the
+    /// base index, or when the base moved meanwhile (the observer asks again).
+    fn observer_record(&mut self, response: oneshot::Sender<Option<Message>>) {
         let (index, _, _) = self.state.view;
         let term = self
             .raw
@@ -1795,28 +1818,39 @@ impl Node {
             .raft_log
             .term(index)
             .ok()
-            .filter(|&term| term > 0)?;
-        let data = crate::state::transfer::ViewDescriptor::new(checkpoint)
-            .encode()
-            .ok()?;
-        let mut snapshot = raft::eraftpb::Snapshot {
-            data,
-            ..Default::default()
-        };
-        let metadata = snapshot.mut_metadata();
-        metadata.index = index;
-        metadata.term = term;
-        metadata.set_conf_state(self.raw.raft.prs().conf().to_conf_state());
-        let mut message = Message {
-            from: self.raw.raft.leader_id,
-            term: self.raw.raft.term,
-            snapshot: Some(snapshot),
-            ..Default::default()
-        };
-        message.set_msg_type(MessageType::MsgSnapshot);
-        Some(message)
+            .filter(|&term| term > 0);
+        let (leader, raft_term) = (self.raw.raft.leader_id, self.raw.raft.term);
+        let (tx, rx) = oneshot::channel();
+        self.enqueue_query(Query::ObserverRecord(tx));
+        tokio::spawn(async move {
+            let record = match (term, rx.await) {
+                (Some(term), Ok(Some((base, data, conf)))) if base == index => {
+                    let mut snapshot = raft::eraftpb::Snapshot {
+                        data,
+                        ..Default::default()
+                    };
+                    let metadata = snapshot.mut_metadata();
+                    metadata.index = index;
+                    metadata.term = term;
+                    metadata.set_conf_state(conf);
+                    let mut message = Message {
+                        from: leader,
+                        term: raft_term,
+                        snapshot: Some(snapshot),
+                        ..Default::default()
+                    };
+                    message.set_msg_type(MessageType::MsgSnapshot);
+                    Some(message)
+                }
+                _ => None,
+            };
+            let _ = response.send(record);
+        });
     }
 }
+
+/// The longest context of an observer ReadIndex request. The read table's contexts are 24 bytes.
+const MAX_OBSERVER_READ_CONTEXT: usize = 64;
 
 /// The most observer ReadIndex requests that a leader holds.
 const MAX_OBSERVER_READS: usize = 1024;
@@ -1832,6 +1866,7 @@ impl Node {
         if self.raw.raft.state != StateRole::Leader
             || !self.state.members.observers.contains_key(&from)
             || message.entries.len() != 1
+            || message.entries[0].data.len() > MAX_OBSERVER_READ_CONTEXT
         {
             return;
         }

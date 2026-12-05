@@ -111,7 +111,11 @@ pub fn router(state: ApiState) -> Router {
         .route(crate::node::WRITE_PROBE_ROUTE, post(write_probe))
         .route(crate::node::TAIL_ROUTE, get(tail))
         .route(crate::observer::RECORD_ROUTE, get(observer_record))
-        .route(crate::observer::READ_INDEX_ROUTE, post(observer_read_index))
+        .route(
+            crate::observer::READ_INDEX_ROUTE,
+            // A ReadIndex request is one short context.
+            post(observer_read_index).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/status", get(status))
         .route("/debug/log-stats", get(log_stats))
         .route("/checkpoint", post(checkpoint))
@@ -346,6 +350,8 @@ async fn checkpoint(State(state): State<ApiState>) -> Result<Json<Value>, ApiErr
 #[derive(Deserialize)]
 struct TailQuery {
     from: u64,
+    /// The most charged entry bytes the receiver takes in one reply. At most `TAIL_REPLY_BYTES`.
+    max_bytes: Option<usize>,
 }
 
 /// Serve committed entries from `from` on to an observer. The reply is a `MsgAppend` message:
@@ -364,10 +370,14 @@ async fn tail(
     let Some(source) = &state.tail else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut reply = source.read(query.from, crate::node::TAIL_REPLY_BYTES);
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(usize::MAX)
+        .min(crate::node::TAIL_REPLY_BYTES);
+    let mut reply = source.read(query.from, max_bytes);
     if matches!(&reply, crate::node::Tail::Entries { entries, .. } if entries.is_empty()) {
         source.wait(query.from, Duration::from_secs(1)).await;
-        reply = source.read(query.from, crate::node::TAIL_REPLY_BYTES);
+        reply = source.read(query.from, max_bytes);
     }
     let (prev_term, entries) = match reply {
         crate::node::Tail::Gone { first } => {

@@ -238,6 +238,8 @@ impl Node {
         self.raw.mut_store().applied_to(self.state.applied);
         self.note_base();
         if membership_changed {
+            // An observer that the applied membership removed stops here.
+            self.check_replica()?;
             self.sync_members();
             // Each checkpoint must hold the membership that Raft uses.
             self.writer.request_publication(self.state.applied);

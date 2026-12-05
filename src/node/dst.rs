@@ -303,7 +303,8 @@ impl Simulation {
                     crate::cluster::DEFAULT_MAX_OBSERVERS
                 },
                 // A small tail, so the observer also starts again from records.
-                observer_tail_bytes: 1024,
+                // About 25 small entries at the log cache charge.
+                observer_tail_bytes: 8192,
                 replica: false,
                 observer: self.observer == Some(id),
                 join: self.joining == Some(id) || self.observer == Some(id),
@@ -1940,7 +1941,27 @@ impl Simulation {
         };
         match tail {
             Tail::Gone { .. } => {
-                let Some(mut message) = self.nodes[&upstream].observer_record() else {
+                // As the record route asks for it: through the upstream's apply worker.
+                let (tx, mut rx) = oneshot::channel();
+                self.nodes
+                    .get_mut(&upstream)
+                    .unwrap()
+                    .handle(Event::ObserverRecord(tx), &mut vec![])
+                    .await
+                    .unwrap();
+                self.drive().await;
+                let mut record = None;
+                for _ in 0..50 {
+                    match rx.try_recv() {
+                        Ok(reply) => {
+                            record = reply;
+                            break;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => tokio::task::yield_now().await,
+                        Err(oneshot::error::TryRecvError::Closed) => break,
+                    }
+                }
+                let Some(mut message) = record else {
                     return;
                 };
                 let snapshot = message.snapshot.as_mut().unwrap();
@@ -1998,7 +2019,7 @@ impl Simulation {
         let id = self.observer.unwrap();
         let (tx, _rx) = oneshot::channel();
         let node = self.nodes.get_mut(&id).unwrap();
-        node.handle(Event::Step(message, tx), &mut vec![])
+        node.handle(Event::ObserverStep(message, tx), &mut vec![])
             .await
             .unwrap();
         self.drive().await;
@@ -2069,7 +2090,7 @@ async fn observer_reads_stay_linearizable_under_faults() {
                 sim.publish_view(&mut writers).await;
             }
             if step == 200 {
-                // The observer stops tailing while the voters write past their 1 KiB tail, and a
+                // The observer stops tailing while the voters write past their 8 KiB tail, and a
                 // newer checkpoint is published: the observer must start again from it.
                 sim.write(80).await;
                 sim.publish_view(&mut writers).await;

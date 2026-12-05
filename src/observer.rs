@@ -27,6 +27,8 @@ use prost::Message as _;
 use raft::eraftpb::{Message, MessageType};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use crate::node::{Event, ObserverPosition};
 
 /// The peer route of the snapshot record that an observer starts from.
@@ -37,6 +39,9 @@ pub(crate) const READ_INDEX_ROUTE: &str = "/raft/read-index";
 const BACKOFF: Duration = Duration::from_millis(200);
 /// The longest wait for a reply. A tail request itself waits up to a second for new entries.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Empty tail replies in a row after which the observer also tries the next upstream: one that
+/// is cut off from the cluster serves nothing but answers.
+const EMPTY_TAILS: u32 = 10;
 
 pub(crate) struct Observer {
     pub id: u64,
@@ -54,6 +59,11 @@ pub(crate) struct Observer {
     /// while a read waits for an index above the observer's log is behind (it can be cut off
     /// from the cluster), so the observer moves to the next one.
     pub wanted: std::sync::atomic::AtomicU64,
+    /// Empty tail replies in a row from the current upstream.
+    pub empty: std::sync::atomic::AtomicU32,
+    /// The most charged entry bytes in one tail reply: a part of the node's pending log quota,
+    /// so one reply always fits it.
+    pub max_tail_bytes: usize,
     /// Tests: while set, the observer does not tail, so it falls behind.
     #[cfg(test)]
     pub paused: Arc<std::sync::atomic::AtomicBool>,
@@ -74,7 +84,8 @@ impl Observer {
                 result = this.follow_once() => {
                     if let Err(error) = result {
                         tracing::debug!(%error, upstream = this.upstream(), "observer tail");
-                        this.current.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        this.current.fetch_add(1, Relaxed);
+                        this.empty.store(0, Relaxed);
                         tokio::time::sleep(BACKOFF).await;
                     }
                 }
@@ -98,9 +109,10 @@ impl Observer {
         }
         let from = position.last_index + 1;
         let url = format!(
-            "{}{}?from={from}",
+            "{}{}?from={from}&max_bytes={}",
             crate::cluster::url(self.upstream()),
-            crate::node::TAIL_ROUTE
+            crate::node::TAIL_ROUTE,
+            self.max_tail_bytes
         );
         let response = self.get(&url).await?;
         if response.status() == reqwest::StatusCode::GONE {
@@ -108,12 +120,6 @@ impl Observer {
         }
         let body = response.error_for_status()?.bytes().await?;
         let mut message = Message::decode(body)?;
-        if message.entries.is_empty() {
-            if self.wanted.load(std::sync::atomic::Ordering::Relaxed) > position.last_index {
-                bail!("the upstream serves nothing while a read waits for a later index");
-            }
-            return Ok(());
-        }
         let Some(leader) = leader(&message, &position) else {
             bail!("the upstream knows no leader yet");
         };
@@ -121,8 +127,30 @@ impl Observer {
         message.to = self.id;
         message.term = message.term.max(position.term);
         message.index = position.last_index;
-        message.log_term = position.last_term;
-        self.step(message).await
+        if message.entries.is_empty() {
+            if self.empty.fetch_add(1, Relaxed) + 1 >= EMPTY_TAILS
+                || self.wanted.load(Relaxed) > position.last_index
+            {
+                bail!("the upstream serves nothing new");
+            }
+            if leader != position.leader || message.term > position.term {
+                // A leader or term the local Raft does not know yet, as after a restart on an
+                // idle cluster: an empty append teaches it. It commits nothing.
+                message.log_term = position.last_term;
+                message.commit = 0;
+                return self.step(message).await;
+            }
+            return Ok(());
+        }
+        self.empty.store(0, Relaxed);
+        // `log_term` is the upstream's term at our last index: Raft's prefix check compares it
+        // with ours, so a log that differs from the committed log takes nothing.
+        let last = message.entries.last().map_or(0, |entry| entry.index);
+        self.step(message).await?;
+        if self.position().await?.last_index < last {
+            bail!("the upstream's log does not continue this log");
+        }
+        Ok(())
     }
 
     /// Install the upstream's snapshot record.
@@ -143,9 +171,8 @@ impl Observer {
             .context("record without snapshot")?;
         let metadata = snapshot.metadata.get_or_insert_with(Default::default);
         if metadata.index <= position.last_index {
-            // The upstream has no newer record than this log. Wait for one.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            return Ok(());
+            // This upstream has no record newer than this log; another one may.
+            bail!("the upstream has no newer record");
         }
         // Only in this local copy: raft-rs takes a snapshot only for a member it lists.
         let conf = metadata.conf_state.get_or_insert_with(Default::default);
@@ -232,7 +259,7 @@ impl Observer {
     async fn step(&self, message: Message) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.events
-            .send(Event::Step(message, tx))
+            .send(Event::ObserverStep(message, tx))
             .await
             .context("node stopped")?;
         rx.await?
@@ -249,6 +276,14 @@ impl Observer {
             .send()
             .await?)
     }
+}
+
+/// The peer URLs of `--observe-from`: comma-separated, empty items dropped.
+pub(crate) fn upstreams(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty())
+        .collect()
 }
 
 /// The leader that a reply names, or the one the observer knows.
