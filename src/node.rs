@@ -672,6 +672,7 @@ impl Node {
         if self.raw.raft.prs().is_singleton()
             && self.raw.raft.promotable()
             && !self.installing()
+            && !self.lone_voter_writing()
             && self.raw.store().has_control_room()
         {
             self.raw.campaign()?;

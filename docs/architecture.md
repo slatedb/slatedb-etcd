@@ -437,9 +437,14 @@ Slow reads share the FIFO disk worker with writes, but do not stop Raft ticks or
 The owner takes no Ready while the queue holds 64 jobs, 1024 Readys, 16 MiB of entries,
 deferred messages, and read contexts, or 64 MiB of snapshots. raft-rs keeps a 56-byte record for
 each Ready until `on_persist_ready`, so the Ready limit bounds that memory. Ready jobs alone do
-not fill the 64 job slots. At any limit, a leader sends no heartbeat until the log worker
-completes the job that fills the queue. One heartbeat Ready for each default 100 ms tick reaches
-the Ready limit in 102 seconds. Proposals and messages also make Readys, so the limit sets no time.
+not fill the 64 job slots. Proposals and messages make Readys, so the limit sets no time.
+Heartbeats and heartbeat responses leave before each Ready, also at a limit, and a follower's
+response does not wait for its write. They acknowledge no entry and no vote, as in etcd's Raft,
+so a slow fsync does not make the leader's quorum check step it down. While the owner takes no
+Ready, only the last queued probe for each follower stays. A member whose log worker has run one
+job for 10 seconds sends no heartbeat or heartbeat response, and a leader with other voters steps
+down in its term, so a member that can write takes the lead. A lone voter campaigns only once its
+log is durable, as raft-rs requires of a new leader.
 
 Each fetch carries a cache generation. Overwrite, compaction, and snapshot replacement advance it.
 The owner discards results from old generations before they can enter the cache.
