@@ -303,7 +303,13 @@ impl RaftStorage {
         if must_sync {
             crate::failpoint::hit("wal-before-sync");
         }
+        let write_started = std::time::Instant::now();
         let written = self.engine.write(&mut batch, must_sync)?;
+        let write_ms = write_started.elapsed().as_millis();
+        if write_ms >= 100 {
+            tracing::info!(target: "s3r", write_ms, written, entries = entries.len(), must_sync,
+                "slow raft log write");
+        }
         if written <= 512 * 1024 {
             self.ready_batch = Some(batch);
         }

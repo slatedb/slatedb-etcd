@@ -22,7 +22,31 @@ impl Node {
                 .copied()
                 .collect();
         }
+        let before = (self.raw.raft.state == raft::StateRole::Leader).then(|| {
+            self.raw
+                .raft
+                .prs()
+                .iter()
+                .map(|(id, pr)| {
+                    format!(
+                        "{id}:match={} next={} state={:?} active={} paused={} inflight_full={}",
+                        pr.matched,
+                        pr.next_idx,
+                        pr.state,
+                        pr.recent_active,
+                        pr.is_paused(),
+                        pr.ins.full()
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         self.raw.tick();
+        if let Some(progress) = before {
+            if self.raw.raft.state != raft::StateRole::Leader {
+                tracing::info!(target: "s3r", ?progress, last = self.raw.raft.raft_log.last_index(),
+                    "leader progress before the quorum check stepped it down");
+            }
+        }
         self.propose_term_start()
     }
 
