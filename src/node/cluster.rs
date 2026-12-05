@@ -848,4 +848,56 @@ mod tests {
             .count();
         assert_eq!(owners, 1);
     }
+
+    /// Under backpressure a member update fails at once instead of waiting in the queue, where
+    /// it would later enter the log without its peer URL check, after an observer add claimed
+    /// the URL. The observer add then owns the URL alone.
+    #[tokio::test]
+    async fn a_member_update_under_backpressure_cannot_take_an_observer_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = leader_node_with(dir.path(), |config| config.max_observers = 1).await;
+        let (tx, _queued) = oneshot::channel();
+        node.defer_command(
+            "queued".into(),
+            put(1).encode().unwrap(),
+            ClientResponse::Kv(tx),
+        );
+        assert!(node.must_wait());
+        let url = "http://127.0.0.1:9".to_owned();
+        let update = C::Update(crate::proto::etcdserverpb::MemberUpdateRequest {
+            id: 2,
+            peer_ur_ls: vec![url.clone()],
+        });
+        let (tx, mut updated) = oneshot::channel();
+        node.cluster_request(update, Default::default(), tx)
+            .unwrap();
+        let refused = updated.try_recv().unwrap().unwrap_err();
+        assert!(
+            refused.error.contains("too many pending requests"),
+            "{}",
+            refused.error
+        );
+        let observer = crate::proto::etcdserverpb::Member {
+            id: 9,
+            peer_ur_ls: vec![url.clone()],
+            ..Default::default()
+        };
+        cluster(
+            &mut node,
+            C::AddObserver {
+                member: observer,
+                max: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let owners = node
+            .state
+            .members
+            .listed()
+            .into_iter()
+            .filter(|member| member.peer_ur_ls.contains(&url))
+            .count();
+        assert_eq!(owners, 1);
+    }
 }

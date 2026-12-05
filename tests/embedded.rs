@@ -614,7 +614,7 @@ async fn observer_add_takes_an_administrator_token() {
             .post(format!("http://{}/members/observers", server.client_addr()))
             .json(&serde_json::json!({
                 "peer_urls": ["http://127.0.0.1:9"],
-                "client_urls": ["http://127.0.0.1:8"],
+                "client_urls": ["127.0.0.1:8"],
             }));
         if let Some(token) = token {
             request = request.header("token", token);
