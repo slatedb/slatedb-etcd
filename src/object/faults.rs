@@ -369,9 +369,7 @@ impl ObjectStore for FaultStore {
     }
 }
 
-/// Tests: `len` bytes of printable text that does not compress, different for each `seed`. SSTs
-/// use 16 KiB blocks, so a fixture that needs a row in its own block, or several blocks of rows,
-/// needs values that compression cannot shrink.
+/// Tests: `len` bytes of deterministic printable text, different for each `seed`.
 pub(crate) fn incompressible(len: usize, seed: u64) -> String {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)

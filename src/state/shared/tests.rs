@@ -767,7 +767,8 @@ async fn a_skipped_snapshot_releases_its_receipt() {
     state.close().await.unwrap();
 }
 
-/// A shared state whose base holds 64 rows of 1 KiB, behind a store that can delay SST reads.
+/// A shared state whose base holds 64 rows of 16 KiB, so each row has its own SST block, behind a
+/// store that can delay SST reads.
 /// Reads hold their view for at most 20 ms.
 async fn slow_base() -> (StateMachine, Arc<crate::object::faults::FaultStore>) {
     use crate::object::faults::FaultStore;
@@ -1668,9 +1669,9 @@ async fn epoch(state: &StateMachine) -> u64 {
 }
 
 /// After an upgrade, SSTs that an older build wrote with SlateDB's 4 KiB blocks sit next to SSTs
-/// of the production writer. The writer's SSTs carry about a quarter of the index per data byte,
-/// and every row reads back from the writer and from a reader, before and after a compaction
-/// that merges both block sizes.
+/// of the production writer. The writer's SSTs carry about a quarter of the index per data byte.
+/// Before and after a compaction that merges both block sizes, the writer reads every row, and a
+/// reader reads an old row, an overwritten row, and a new row.
 #[tokio::test]
 async fn ssts_with_old_and_new_block_sizes_read_together() {
     use slatedb::config::SstBlockSize;
@@ -1689,10 +1690,10 @@ async fn ssts_with_old_and_new_block_sizes_read_together() {
     let value = |i: usize| format!("value-{i}-{}", "x".repeat(400));
     let new_value = |i: usize| format!("new-{}", value(i));
     let expected = |i: usize| {
-        if i < 500 || i >= 3000 {
-            new_value(i)
-        } else {
+        if (500..3000).contains(&i) {
             value(i)
+        } else {
+            new_value(i)
         }
     };
     // Index bytes per SST byte of the newest L0 SST.

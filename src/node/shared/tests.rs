@@ -349,11 +349,11 @@ async fn a_restart_refuses_a_base_with_another_term_at_the_record() {
 /// One key changes 16 times. A Watch with prev_kv catches up from the base with a short pin
 /// and slow object reads. It receives every revision once, each with its previous value.
 ///
-/// Each value fills a 4 KiB block, so every history read gets its block from the store, and each
-/// store read takes 40 ms. One response then takes about 80 ms and fits the 600 ms pin with room
-/// for a busy host, while the page of 16 does not: the first page stops at its pin, and the
-/// catch-up resumes on a fresh view. The values stay below the batch byte limit, so only the pin
-/// stops a page.
+/// The 4 KiB values span several 16 KiB SST blocks, so the catch-up reads several blocks from the
+/// store, and each store read takes 90 ms. The first response fits the 600 ms pin with room for a
+/// busy host, while the page of 16 does not: the first page stops at its pin, and the catch-up
+/// resumes on a fresh view. At 40 ms the page finished before the pin; at 150 ms no response was
+/// ready in time. The values stay below the batch byte limit, so only the pin stops a page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_prev_kv_catch_up_makes_progress() {
     // A key that no other test watches, for `PARTIAL_PAGE_STOPS`.
@@ -385,7 +385,7 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         .await
         .unwrap();
     let mut kv = KvClient::new(channel.clone());
-    // Incompressible values, so the 16 revisions span several SST blocks and the catch-up pays
+    // Distinct 4 KiB values, so the 16 revisions span several SST blocks and the catch-up pays
     // several store reads.
     let value = |n: usize| {
         let mut value = format!("v{n}-").into_bytes();

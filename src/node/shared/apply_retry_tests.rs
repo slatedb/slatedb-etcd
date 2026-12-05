@@ -21,7 +21,8 @@ const HEADER: Header = Header {
     term: 1,
 };
 
-/// A large value fills its own SST block, so a read of it after a restart reads the store.
+/// A large value. Two share a 16 KiB SST block, so a read after a restart reads the store unless
+/// the read before it loaded the same block.
 const VALUE: [u8; 8 << 10] = [b'v'; 8 << 10];
 
 fn put(key: &str) -> RequestOp {
