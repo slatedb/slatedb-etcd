@@ -199,6 +199,10 @@ impl Store {
                     return Err(KvError::new(Code::AlreadyExists, "member ID already exist"));
                 }
                 self.check_urls(member.id, &member.peer_ur_ls, true)?;
+                for url in &member.client_ur_ls {
+                    crate::tls::validate_url(url, true, false)
+                        .map_err(|_| KvError::new(Code::InvalidArgument, "invalid client URL"))?;
+                }
                 if self.observers.len() >= *max as usize {
                     return Err(KvError::new(
                         Code::FailedPrecondition,
@@ -357,10 +361,12 @@ impl Command {
             Self::Remove(id) => (*id, ConfChangeType::RemoveNode),
             Self::Promote(id) => (*id, ConfChangeType::AddNode),
             Self::Update(r) => (r.id, ConfChangeType::AddNode),
-            Self::List(_)
-            | Self::Publish { .. }
-            | Self::AddObserver { .. }
-            | Self::RemoveObserver(_) => (0, ConfChangeType::AddNode),
+            // An observer change goes through the log as a configuration change of no node:
+            // Raft then admits it only when no other configuration change is pending, so a
+            // member add or update and an observer add cannot claim the same peer URL between
+            // their checks and their apply. A new leader waits for the changes of its log too.
+            Self::AddObserver { .. } | Self::RemoveObserver(_) => (0, ConfChangeType::AddNode),
+            Self::List(_) | Self::Publish { .. } => (0, ConfChangeType::AddNode),
         };
         ConfChange {
             node_id,

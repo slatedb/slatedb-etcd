@@ -1336,8 +1336,6 @@ impl Node {
                     crate::cluster::Command::List(_)
                         | crate::cluster::Command::Update(_)
                         | crate::cluster::Command::Publish { .. }
-                        | crate::cluster::Command::AddObserver { .. }
-                        | crate::cluster::Command::RemoveObserver(_)
                 ) =>
             {
                 Some(request.change())
