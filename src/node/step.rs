@@ -47,7 +47,12 @@ impl Node {
             );
             return Ok(());
         }
+        let beat = message.get_msg_type() == MessageType::MsgHeartbeat
+            && message.term >= self.raw.raft.term;
         self.raw.step(message)?;
+        if beat {
+            self.hb_steps.push_back(std::time::Instant::now());
+        }
         if let Err(error) = self.propose_term_start() {
             tracing::warn!(%error, "cannot propose the term-start entries");
         }

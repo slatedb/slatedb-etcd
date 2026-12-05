@@ -293,6 +293,8 @@ pub struct Node {
     reads: read::table::ReadIndexTable,
     /// Leader: the learners that may still get a heartbeat in this tick. See `Node::send`.
     learner_beats: BTreeSet<u64>,
+    hb_sent: BTreeMap<u64, std::time::Instant>,
+    hb_steps: std::collections::VecDeque<std::time::Instant>,
     state: AppliedState,
     worker: Worker,
     /// The submitted apply jobs, the delivered commit index, and the queued state reads. See
@@ -597,6 +599,8 @@ impl Node {
             read_executor: read::executor::Executor::new(manual_apply),
             reads: read::table::ReadIndexTable::new(),
             learner_beats: BTreeSet::new(),
+            hb_sent: BTreeMap::new(),
+            hb_steps: Default::default(),
             apply: schedule::scheduler::ApplyScheduler::new(applied.applied),
             early_puts: quorum_put::EarlyPuts::default(),
             hold_alarm: false,
@@ -1472,6 +1476,28 @@ impl Node {
                 crate::failpoint::hit("raft-before-leader-send");
             } else {
                 crate::failpoint::hit("raft-before-follower-send");
+            }
+            match message.get_msg_type() {
+                MessageType::MsgHeartbeat => {
+                    let now = std::time::Instant::now();
+                    if let Some(last) = self.hb_sent.insert(message.to, now) {
+                        let gap_ms = now.duration_since(last).as_millis();
+                        if gap_ms >= 300 {
+                            tracing::info!(target: "s3r", to = message.to, gap_ms,
+                                log_room = self.log.takes_ready(), "heartbeat send gap");
+                        }
+                    }
+                }
+                MessageType::MsgHeartbeatResponse => {
+                    if let Some(stepped) = self.hb_steps.pop_front() {
+                        let delay_ms = stepped.elapsed().as_millis();
+                        if delay_ms >= 300 {
+                            tracing::info!(target: "s3r", to = message.to, delay_ms,
+                                log_room = self.log.takes_ready(), "heartbeat response delay");
+                        }
+                    }
+                }
+                _ => {}
             }
             self.links.send(message, &self.blocked);
         }
