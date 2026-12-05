@@ -54,6 +54,24 @@ impl Node {
         Ok(())
     }
 
+    /// Send the heartbeats and heartbeat responses that Raft has queued, ahead of its next
+    /// Ready. They acknowledge no entry and no vote, so they need no log write, as in etcd's Raft.
+    /// In a Ready they would wait for room in the log queue, and a follower's responses also for
+    /// the write. Then a disk write longer than the election timeout would step the leader down
+    /// in its quorum check.
+    pub(super) fn send_heartbeats(&mut self) {
+        let (beats, rest) = std::mem::take(&mut self.raw.raft.msgs)
+            .into_iter()
+            .partition(|message| {
+                matches!(
+                    message.get_msg_type(),
+                    MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+                )
+            });
+        self.raw.raft.msgs = rest;
+        self.send(beats);
+    }
+
     /// Return true when this member leads.
     pub(super) fn acts_as_leader(&mut self) -> bool {
         self.raw.raft.state == StateRole::Leader

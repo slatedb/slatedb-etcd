@@ -23,8 +23,9 @@ impl Node {
                 );
             }
         }
-        // At a limit, the owner takes no Ready. Then a leader sends no heartbeat until the log
-        // worker completes the job that keeps the queue full.
+        self.send_heartbeats();
+        // At a limit, the owner takes no Ready until the log worker completes the job that keeps
+        // the queue full.
         while self.raw.has_ready() && self.log.takes_ready() {
             let mut ready = self.raw.ready();
             if let Some(state) = ready.ss() {
