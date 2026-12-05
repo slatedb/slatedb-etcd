@@ -23,6 +23,14 @@ impl Node {
                 .collect();
         }
         self.raw.tick();
+        if self.raw.raft.state == StateRole::Leader && self.log.stalled() {
+            // Append responses would keep a stalled leader in its quorum check, and it can
+            // commit nothing. Stepping down in its term changes no persisted state.
+            tracing::warn!(node = self.options.id, stall = ?crate::node::log::STALL,
+                "a log write is stalled; stepping down");
+            let term = self.raw.raft.term;
+            self.raw.raft.become_follower(term, raft::INVALID_ID);
+        }
         self.propose_term_start()
     }
 
@@ -58,8 +66,8 @@ impl Node {
     /// Ready. They acknowledge no entry and no vote, so they need no log write, as in etcd's Raft.
     /// In a Ready they would wait for room in the log queue, and a follower's responses also for
     /// the write. Then a disk write longer than the election timeout would step the leader down
-    /// in its quorum check. A leader whose log worker is stalled sends none, so that it does
-    /// step down. See `log::STALL`.
+    /// in its quorum check. A member whose log worker is stalled sends none: it cannot keep up,
+    /// and each response would let the leader resend its probe. See `log::STALL`.
     pub(super) fn send_heartbeats(&mut self) {
         let mut messages = std::mem::take(&mut self.raw.raft.msgs);
         // While the owner takes no Ready, each heartbeat response queues the probe of its
@@ -79,7 +87,7 @@ impl Node {
             )
         });
         self.raw.raft.msgs = rest;
-        if self.raw.raft.state != StateRole::Leader || !self.log.stalled() {
+        if !self.log.stalled() {
             self.send(beats);
         }
     }

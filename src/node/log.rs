@@ -13,9 +13,9 @@ pub(super) const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 /// Heartbeats leave without a Ready, so an idle leader adds none behind a slow write. Proposals
 /// and messages make Readys, so the limit does not set a time.
 pub(super) const MAX_READYS: usize = 1024;
-/// A leader whose log worker has run one job this long sends no heartbeat, so its quorum check
-/// hands the lead to a member that can write. A slow fsync stays far below it: the slowest seen
-/// under 64 KiB write bursts took 2.5 s.
+/// A member whose log worker has run one job this long sends no heartbeat or heartbeat response,
+/// and a leader steps down, so a member that can write takes the lead. A slow fsync stays far
+/// below it: the slowest seen under 64 KiB write bursts took 2.5 s.
 pub(super) const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct Durable {

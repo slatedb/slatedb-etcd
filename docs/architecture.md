@@ -441,8 +441,9 @@ not fill the 64 job slots. Proposals and messages make Readys, so the limit sets
 Heartbeats and heartbeat responses leave before each Ready, also at a limit, and a follower's
 response does not wait for its write. They acknowledge no entry and no vote, as in etcd's Raft,
 so a slow fsync does not make the leader's quorum check step it down. While the owner takes no
-Ready, only the last queued probe for each follower stays. A leader whose log worker has run one
-job for 10 seconds sends no heartbeat, so a member that can write takes the lead.
+Ready, only the last queued probe for each follower stays. A member whose log worker has run one
+job for 10 seconds sends no heartbeat or heartbeat response, and a leader steps down in its term,
+so a member that can write takes the lead.
 
 Each fetch carries a cache generation. Overwrite, compaction, and snapshot replacement advance it.
 The owner discards results from old generations before they can enter the cache.

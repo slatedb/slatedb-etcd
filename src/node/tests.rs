@@ -763,7 +763,7 @@ async fn a_slow_log_write_does_not_stop_leader_heartbeats() {
 }
 
 #[tokio::test]
-async fn a_leader_whose_log_write_stalls_stops_heartbeats() {
+async fn a_leader_whose_log_write_stalls_steps_down() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = leader_node(dir.path()).await;
     let (sender, mut messages) = mpsc::channel(1024);
@@ -784,16 +784,18 @@ async fn a_leader_whose_log_write_stalls_stops_heartbeats() {
     node.log
         .backdate(log::STALL - std::time::Duration::from_millis(100));
     assert!(tick_leader(&mut node, &mut messages).await);
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    // Peer 2 keeps answering, but the stalled leader steps down in its term and sends no more
+    // heartbeats.
+    let term = node.raw.raft.term;
     node.log.backdate(std::time::Duration::from_millis(100));
-    // Without heartbeats, the quorum check steps the leader down.
-    for _ in 0..2 * node.raw.raft.election_timeout() {
-        node.tick_raft().unwrap();
-        node.drive_ready().await.unwrap();
-        while let Ok(message) = messages.try_recv() {
-            assert_ne!(message.get_msg_type(), MessageType::MsgHeartbeat);
-        }
+    node.tick_raft().unwrap();
+    assert_eq!(node.raw.raft.state, StateRole::Follower);
+    assert_eq!(node.raw.raft.term, term);
+    node.drive_ready().await.unwrap();
+    while let Ok(message) = messages.try_recv() {
+        assert_ne!(message.get_msg_type(), MessageType::MsgHeartbeat);
     }
-    assert_ne!(node.raw.raft.state, StateRole::Leader);
 }
 
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
@@ -846,20 +848,37 @@ async fn ready_records_behind_a_slow_log_write_are_bounded() {
     // At the limit the owner takes no Ready, but the heartbeats still go out. Otherwise a slow
     // disk would make the quorum check step the leader down.
     for tick in 0..log::MAX_JOBS {
+        if tick == 1 {
+            // A probe already waits. The next one also holds this entry.
+            let (tx, _later) = oneshot::channel();
+            node.propose(
+                RaftCommand::Lease {
+                    origin: 1,
+                    id: "blocked-write".into(),
+                    lease: LeaseCommand::List,
+                },
+                tx,
+            )
+            .unwrap();
+        }
         assert!(
             tick_leader(&mut node, &mut messages).await,
             "no heartbeat at the limit, tick {tick}"
         );
         assert_eq!(readys(&node), log::MAX_READYS);
         assert!(node.raw.has_ready());
-        // Each heartbeat response queues the probe of peer 2 again. Only the last one waits.
-        let appends = node.raw.raft.msgs.iter();
-        assert!(
-            appends
-                .filter(|m| m.get_msg_type() == MessageType::MsgAppend)
-                .count()
-                <= 1
-        );
+        // Each heartbeat response queues the probe of peer 2 again. Only the last one waits,
+        // and it holds the entry proposed at the limit.
+        let appends: Vec<_> = node
+            .raw
+            .raft
+            .msgs
+            .iter()
+            .filter(|m| m.get_msg_type() == MessageType::MsgAppend)
+            .collect();
+        assert_eq!(appends.len(), 1);
+        let last = node.raw.raft.raft_log.last_index();
+        assert_eq!(appends[0].entries.last().map(|e| e.index), Some(last));
     }
     // A heartbeat that cannot reach its peer reports it, although the owner takes no Ready.
     let (sender, closed) = mpsc::channel(1);
