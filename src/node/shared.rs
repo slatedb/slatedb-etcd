@@ -638,6 +638,7 @@ impl Publication {
     /// call only three times, and a writer that failed here would have to write its overlay
     /// again although its checkpoint exists. The watchdog bounds the retries: a store that
     /// stays down for `fault::STALL` ends the writer.
+    ///
     /// Return the checkpoint with its row `F` and its open base, or `None` when it has no
     /// membership. The caller keeps the base live until the node handles the announcement, so
     /// the leader can offer it to its own base switch. See `Writer::offer_own`.
@@ -690,13 +691,6 @@ impl Publication {
     }
 }
 
-/// Flush the shared `Db` when its oldest write reaches the age limit or on request. Create one
-/// checkpoint for each advance of `last_l0_seq`, and announce it through Raft.
-///
-/// Only state changes write batches, so an announcement never causes the next one. A request
-/// stays until its publication: a failed pass gives it back to the next writer. A `Db` that
-/// SlateDB closed, also an idle one, ends the task with its stored error. A retention error
-/// only skips that retention.
 /// Run `call` again while it fails with a storage error, after 100 ms and then up to 1 s.
 async fn while_unavailable<T, F, Fut>(mut call: F) -> Result<T>
 where
@@ -719,6 +713,13 @@ where
     }
 }
 
+/// Flush the shared `Db` when its oldest write reaches the age limit or on request. Create one
+/// checkpoint for each advance of `last_l0_seq`, and announce it through Raft.
+///
+/// Only state changes write batches, so an announcement never causes the next one. A request
+/// stays until its publication: a failed pass gives it back to the next writer. A `Db` that
+/// SlateDB closed, also an idle one, ends the task with its stored error. A retention error
+/// only skips that retention.
 async fn publish(
     publisher: Publisher,
     db: Arc<slatedb::Db>,
