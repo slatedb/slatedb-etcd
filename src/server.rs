@@ -92,6 +92,9 @@ pub struct ServerConfig {
     /// Tests: the shared writer compacts only the jobs that a test submits.
     #[cfg(test)]
     pub(crate) manual_compaction: bool,
+    /// Tests: the retries of each store call of the shared writer. See `Source::writer_retries`.
+    #[cfg(test)]
+    pub(crate) writer_retries: Option<u32>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -159,6 +162,8 @@ impl ServerConfig {
             now_ms: None,
             #[cfg(test)]
             manual_compaction: false,
+            #[cfg(test)]
+            writer_retries: None,
         }
     }
 }
@@ -381,6 +386,7 @@ impl Server {
                 node.set_clock(now_ms.clone());
             }
             node.set_manual_compaction(config.manual_compaction);
+            node.set_writer_retries(config.writer_retries);
             node
         };
         #[cfg(test)]

@@ -89,6 +89,22 @@ pub(crate) struct Source {
     /// Tests: the next this many base opens fail with a storage error, as in a store outage.
     #[cfg(test)]
     pub(crate) unavailable_opens: std::sync::atomic::AtomicU32,
+    /// Tests: the same for the membership reads of the publisher.
+    #[cfg(test)]
+    pub(crate) unavailable_member_reads: std::sync::atomic::AtomicU32,
+}
+
+/// Tests: fail with a storage error while `left` is not zero, and count it down.
+#[cfg(test)]
+pub(crate) fn injected_outage(left: &std::sync::atomic::AtomicU32) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if left
+        .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+        .is_ok()
+    {
+        return Err(slatedb::Error::unavailable("an injected outage".into()).into());
+    }
+    Ok(())
 }
 
 /// The checkpoints that this member uses, and the ones that retention deletes.
@@ -187,17 +203,7 @@ impl Source {
             "an injected open failure"
         );
         #[cfg(test)]
-        if self
-            .unavailable_opens
-            .fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |left| left.checked_sub(1),
-            )
-            .is_ok()
-        {
-            return Err(slatedb::Error::unavailable("an injected outage".into()).into());
-        }
+        injected_outage(&self.unavailable_opens)?;
         let opening = self.reserve_open(id)?;
         let base = Base::open(
             self.store.clone(),
@@ -695,6 +701,8 @@ pub(crate) fn offline_source(
         writer_retries: Default::default(),
         #[cfg(test)]
         unavailable_opens: Default::default(),
+        #[cfg(test)]
+        unavailable_member_reads: Default::default(),
     }))
 }
 
@@ -1300,6 +1308,8 @@ impl StateMachine {
             writer_retries: Default::default(),
             #[cfg(test)]
             unavailable_opens: Default::default(),
+            #[cfg(test)]
+            unavailable_member_reads: Default::default(),
         });
         ensure!(
             state_root == source.state(),

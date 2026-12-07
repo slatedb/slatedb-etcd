@@ -711,6 +711,12 @@ impl Node {
             .store(manual, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Tests: see `Source::writer_retries`.
+    #[cfg(test)]
+    pub(crate) fn set_writer_retries(&self, retries: Option<u32>) {
+        *self.writer.source().writer_retries.lock().unwrap() = retries;
+    }
+
     /// Tests: the switch that holds apply. While it is true, the apply worker starts no job
     /// that changes the state or prepares puts. Raft still commits entries.
     #[cfg(test)]

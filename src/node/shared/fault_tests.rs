@@ -2030,34 +2030,32 @@ async fn the_publisher_retries_the_reads_of_its_new_checkpoint() {
     leader.lead(2);
     let index = leader.put("k-before").await;
     leader.covered(index, Duration::from_secs(10)).await;
-    leader
-        .handles
-        .source
-        .unavailable_opens
-        .store(5, std::sync::atomic::Ordering::Relaxed);
+    let source = leader.handles.source.clone();
+    let failures = [&source.unavailable_opens, &source.unavailable_member_reads];
+    for left in failures {
+        left.store(5, std::sync::atomic::Ordering::Relaxed);
+    }
     let index = leader.put("k-later").await;
     leader.covered(index, Duration::from_secs(20)).await;
-    let left = leader
-        .handles
-        .source
-        .unavailable_opens
-        .load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(left, 0);
+    for left in failures {
+        assert_eq!(left.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
     assert_eq!(leader.writer().health().total(), 0);
     leader.close().await;
 }
 
 /// An outage of every read, list, and put of the shared database that outlasts the writer's
-/// retries and `STALL`. The writes that the member acks in the outage stay in the Raft log and
-/// the overlay. After the store recovers, a writer publishes them, and both read kinds return
-/// them.
+/// retries, so the writer fails. The writes that the member acks in the outage stay in the Raft
+/// log and the overlay. After the store recovers, a writer publishes them, and both read kinds
+/// return them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_outage_past_the_retries_ends_in_a_publication() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(shared_config(dir.path(), &faults))
-        .await
-        .unwrap();
+    let mut config = shared_config(dir.path(), &faults);
+    // One retry in place of 30, so a store call fails at once and not after the watchdog.
+    config.writer_retries = Some(1);
+    let server = Server::start(config).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     eventually("the first checkpoint", async || {
         status(&server).await["shared_state"]["applied_view_checkpoints"].as_u64() > Some(0)
@@ -2066,14 +2064,18 @@ async fn a_store_outage_past_the_retries_ends_in_a_publication() {
     faults.set(STATE_OUTAGE);
     let mut kv = KvClient::new(channel(&server).await);
     kv.put(put("k-early", "v")).await.unwrap();
-    tokio::time::sleep(STALL + Duration::from_secs(10)).await;
+    // A fault and no stall: the writer used up its retries before the watchdog.
+    until("a writer fault", Duration::from_secs(15), async || {
+        health(&status(&server).await)["faults"].as_u64() > Some(0)
+    })
+    .await;
     kv.put(put("k-late", "v")).await.unwrap();
     let failing = status(&server).await;
-    assert!(health(&failing)["faults"].as_u64() > Some(0), "{failing}");
+    assert_eq!(health(&failing)["stalled"], false, "{failing}");
     faults.set(0);
     until(
         "a publication after the outage",
-        RETRY_CAP + Duration::from_secs(30),
+        Duration::from_secs(20),
         async || {
             let status = status(&server).await;
             status["shared_state"]["overlay_bytes"] == 0 && health(&status)["marked"] == false

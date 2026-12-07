@@ -662,7 +662,11 @@ impl Publication {
         // A pending L0 commit can land first, so `F` comes from the checkpoint itself.
         let base = while_unavailable(|| source.open_base(checkpoint.id)).await?;
         health.progressed();
-        let members = while_unavailable(|| async { Ok(base.get(crate::cluster::KEY).await?) });
+        let members = while_unavailable(|| async {
+            #[cfg(test)]
+            crate::state::shared::injected_outage(&source.unavailable_member_reads)?;
+            Ok(base.get(crate::cluster::KEY).await?)
+        });
         if members.await?.is_none() {
             tracing::error!(checkpoint = %checkpoint.id, "a view checkpoint has no membership");
             admin.delete_checkpoint(checkpoint.id).await?;
