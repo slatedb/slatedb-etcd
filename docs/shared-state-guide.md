@@ -269,7 +269,7 @@ members.
 | The leader stops with unflushed writes | The new leader materializes them from its overlay |
 | The old leader is partitioned | Its writer is fenced. It cannot change the manifest |
 | S3 is slow or down | New writes wait up to 5 s at the overlay limit. Apply pauses at 2x |
-| One member cannot write to S3 | Its writer retries. The lead moves once to a healthy voter |
+| One member cannot write to S3 | The lead moves once after about 30 s (see below) |
 | No member can write to S3 | Each writer retries after at most 5 s. Reads continue |
 | The writer cannot use the data | The writer halts and retries after at most 5 minutes |
 | A writer step hangs for 30 s | The lead moves, or the writer drops the step and opens again |
@@ -281,6 +281,10 @@ members.
 | All members restart | Each member opens the newest checkpoint and replays its log |
 | A member uses another bucket or prefix | Peers refuse its traffic. It cannot join the quorum |
 | The shared database is lost | All members lose state together. Restore from a backup |
+
+When one member alone cannot write to S3, the lead moves after about 30 s (`STALL`) and client
+writes wait at the overlay limit until then: this slower handoff is the price of 30 retries per
+store call, which let a writer ride through a short outage of the whole store.
 
 `/status` reports the writer health under `shared_state.writer.health`: the failures in a row,
 the time since the first one, the class and text of the last error, the fault mark, and the
