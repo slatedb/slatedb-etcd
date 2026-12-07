@@ -19,8 +19,8 @@ use crate::node::{log, Response};
 /// this type gives back as finished.
 pub(in crate::node) struct LogPipeline {
     queue: VecDeque<LogTask>,
-    /// The front job is with the worker.
-    busy: bool,
+    /// The front job is with the worker, since this time.
+    busy: Option<std::time::Instant>,
     sequence: u64,
     /// The bytes of the queued jobs, with their messages and read states.
     bytes: usize,
@@ -69,7 +69,7 @@ impl LogPipeline {
     pub(in crate::node) fn new() -> Self {
         Self {
             queue: VecDeque::new(),
-            busy: false,
+            busy: None,
             sequence: 0,
             bytes: 0,
             snapshot_bytes: 0,
@@ -165,7 +165,7 @@ impl LogPipeline {
     /// While the worker is idle, take the empty Ready job at the front. It only fences earlier
     /// writes and needs no storage work. Give it to `release`.
     pub(in crate::node) fn next_barrier(&mut self) -> Option<LogTask> {
-        if self.busy
+        if self.busy.is_some()
             || !self
                 .queue
                 .front()
@@ -178,7 +178,7 @@ impl LogPipeline {
 
     /// While the worker is idle, give it the front job. Queued Ready jobs join first.
     pub(in crate::node) fn submit(&mut self, worker: &log::Worker) -> Result<()> {
-        if self.busy {
+        if self.busy.is_some() {
             return Ok(());
         }
         // Combine queued Ready work without adding a timer or crossing other job types.
@@ -207,17 +207,17 @@ impl LogPipeline {
                 }),
                 fail: if reading { self.read_fail } else { self.fail },
             })?;
-            self.busy = true;
+            self.busy = Some(std::time::Instant::now());
         }
         Ok(())
     }
 
     /// Take the running job that the worker completed as `id`. Give it to `release`.
     pub(in crate::node) fn complete(&mut self, id: u64) -> Result<LogTask> {
-        ensure!(self.busy, "unexpected log completion");
+        ensure!(self.busy.is_some(), "unexpected log completion");
         let task = self.queue.pop_front().context("missing log job")?;
         ensure!(task.id == id, "log completion is out of order");
-        self.busy = false;
+        self.busy = None;
         Ok(task)
     }
 
@@ -265,7 +265,7 @@ impl LogPipeline {
 
     /// Write the queue and fault fields of the member status.
     pub(in crate::node) fn status(&self, status: &mut Value) {
-        status["log_busy"] = self.busy.into();
+        status["log_busy"] = self.busy.is_some().into();
         status["queued_log_jobs"] = self.queue.len().into();
         status["queued_log_bytes"] = self.bytes.into();
         status["queued_snapshot_bytes"] = self.snapshot_bytes.into();
@@ -275,9 +275,20 @@ impl LogPipeline {
         status["log_read_fail"] = self.read_fail.into();
     }
 
+    /// The worker has run the front job for `limit` or longer.
+    pub(in crate::node) fn stalled(&self, limit: Duration) -> bool {
+        self.busy.is_some_and(|since| since.elapsed() >= limit)
+    }
+
     #[cfg(test)]
     pub(in crate::node) fn busy(&self) -> bool {
-        self.busy
+        self.busy.is_some()
+    }
+
+    /// Tests: let the running job have started `age` earlier.
+    #[cfg(test)]
+    pub(in crate::node) fn backdate(&mut self, age: Duration) {
+        self.busy = self.busy.map(|since| since - age);
     }
 
     #[cfg(test)]

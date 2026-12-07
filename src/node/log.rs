@@ -9,10 +9,15 @@ pub(super) const MAX_JOBS: usize = 64;
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 /// The owner takes no Ready while this many wait for persistence. Joined jobs keep one Ready
-/// number, but raft-rs keeps a 56-byte record for each Ready until `on_persist_ready`. With
-/// one heartbeat Ready for each 100 ms tick, the limit is 102 s behind a slow write. Other
-/// work also makes Readys, so the limit does not set a time.
+/// number, but raft-rs keeps a 56-byte record for each Ready until `on_persist_ready`.
+/// Heartbeats leave without a Ready, so an idle leader adds none behind a slow write. Proposals
+/// and messages make Readys, so the limit does not set a time.
 pub(super) const MAX_READYS: usize = 1024;
+/// A member whose log worker has run one job this long sends no heartbeat or heartbeat response,
+/// and a leader with other voters steps down, so a member that can write takes the lead. A slow fsync stays far
+/// below it: the slowest seen under 64 KiB write bursts took 2.5 s. A longer election timeout
+/// raises it. See `Node::stall_limit`.
+pub(super) const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct Durable {
     pub hard_state: HardState,
