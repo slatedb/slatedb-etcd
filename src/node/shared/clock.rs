@@ -1,19 +1,23 @@
 //! The SlateDB clock of the shared writer. See "Clocks" in `docs/shared-state.md`.
 //!
 //! SlateDB stamps each write, SST ID, and compaction job ID with the clock of its writer, and it
-//! refuses a time below a stored one. So the writer clock is `max(stored time, local clock)`. It
-//! never goes back. A new leader whose clock is behind the stored time writes at once at that
-//! time, and its clock stands still until the local clock passes it.
+//! refuses a time below a stored one. So the writer clock starts at the stored time when the local
+//! clock is behind it, and it never goes back. A new leader whose clock is behind writes at once
+//! at the stored time. Its clock then moves at half the speed of the monotonic clock until the
+//! local clock passes it. It does not stand still, because SlateDB measures timeouts with it, such
+//! as the heartbeat timeout of a compaction whose worker died.
 //!
 //! Members need synchronized clocks, for example with NTP. A leader with a fast clock moves the
-//! stored time ahead. It stays ahead until the other clocks pass it, and SlateDB's age limits
-//! for GC and compaction checkpoints are short by that amount. `/status` shows the lag of the
+//! stored time ahead. It stays ahead for twice that lead, and SlateDB's age limits for GC and
+//! compaction checkpoints are short by the remaining lead. `/status` shows the lag of the
 //! local clock as `behind_ms`.
 //!
-//! `Gate` is the SlateDB clock of one writer `Db`. It belongs to the term of its open, and it
-//! freezes when that term ends.
+//! The member keeps this time in `Clock`, which lasts as long as the process. So the progress of a
+//! slow clock adds up across writer reopens and terms. `Gate` is the SlateDB clock of one writer
+//! `Db`. It reads the member's time, belongs to the term of its open, and freezes when that term
+//! ends.
 //!
-//! Lock order: `Clock::lead`, then `Gate::last`.
+//! Lock order: `Clock::lead`, then `Clock::time`, then `Gate::last`.
 
 use super::*;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock, SystemClockTicker};
@@ -21,6 +25,21 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Milliseconds of a clock since the Unix epoch.
 pub(crate) type Millis = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// While the local clock is behind the writer clock, the writer clock moves `AHEAD_RATE` of each
+/// monotonic millisecond. A rate below one lets the local clock catch up, so a lead from a fast
+/// leader ends after `lead / (1 - AHEAD_RATE)`. A rate above zero keeps SlateDB's timeouts
+/// running, at `1 / AHEAD_RATE` of their length.
+const AHEAD_RATE: (i64, i64) = (1, 2);
+
+/// Milliseconds of the monotonic clock since the first call in this process.
+fn monotonic_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64
+}
 
 /// The lead of this member, as the node sets it.
 #[derive(Default)]
@@ -37,12 +56,16 @@ struct Lead {
 pub(in crate::node) struct Clock {
     /// Milliseconds since the Unix epoch. Tests skew it.
     pub now_ms: Millis,
+    /// Milliseconds of a monotonic clock. Tests drive it.
+    pub monotonic_ms: Millis,
     /// Milliseconds that the local clock was behind the stored writer time at the last writer
     /// open, at least zero. It changes only at an open, so it can stay positive after the local
     /// clock catches up.
     pub behind: Arc<AtomicI64>,
     pub gauge: Option<prometheus::IntGauge>,
     lead: Arc<Mutex<Lead>>,
+    /// The writer time of this member, from the first read on.
+    time: Arc<Mutex<Option<Last>>>,
 }
 
 impl Clock {
@@ -53,10 +76,29 @@ impl Clock {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |since| since.as_millis() as i64)
             }),
+            monotonic_ms: Arc::new(monotonic_ms),
             behind: Arc::default(),
             gauge,
             lead: Arc::default(),
+            time: Arc::default(),
         }
+    }
+
+    /// Advance the writer time of this member to now, and return it.
+    fn advance(&self) -> i64 {
+        let mut time = self.time.lock().unwrap();
+        let (now, monotonic) = ((self.now_ms)(), (self.monotonic_ms)());
+        let last = time.get_or_insert_with(|| Last::new(now, monotonic));
+        last.advance(now, monotonic);
+        last.time
+    }
+
+    /// Raise the writer time of this member to the stored time `floor`.
+    fn raise(&self, floor: i64) {
+        let mut time = self.time.lock().unwrap();
+        let (now, monotonic) = ((self.now_ms)(), (self.monotonic_ms)());
+        let last = time.get_or_insert_with(|| Last::new(now, monotonic));
+        last.floor(floor, monotonic);
     }
 
     /// This member leads `term`.
@@ -89,7 +131,7 @@ impl Clock {
         if behind > 1_000 {
             tracing::warn!(
                 behind_ms = behind,
-                "the local clock is behind the shared writer clock; the writer clock waits for it"
+                "the local clock is behind the shared writer clock; that clock runs at half speed"
             );
         }
     }
@@ -153,8 +195,18 @@ pub(super) async fn stored_floor(admin: &slatedb::admin::Admin) -> Result<i64> {
     Ok(manifest.as_ref().map_or(i64::MIN, floor).max(jobs))
 }
 
-/// The SlateDB clock of one writer `Db`: `max(last, now)`, where `last` starts at the stored
-/// floor. So it never steps back, and it stands still while the local clock is behind `last`.
+/// Raise `gate` to the floor of the stored state, before a writer opens on it. Return the floor.
+/// The gate then starts at the later of its member's writer time and that floor.
+pub(super) async fn raise_to_stored(admin: &slatedb::admin::Admin, gate: &Gate) -> Result<i64> {
+    let stored = stored_floor(admin).await?;
+    gate.floor(stored);
+    Ok(stored)
+}
+
+/// The SlateDB clock of one writer `Db`: the writer time of its member, which starts at the stored
+/// floor when the local clock is behind it and never steps back. While the local clock is behind,
+/// it moves `AHEAD_RATE` of the monotonic time. Once the local clock passes it, it follows the
+/// local clock.
 ///
 /// Writes, flushes, checkpoints, the compactor, and GC read `now`. Sleeps and tickers use
 /// SlateDB's default clock, which follows the monotonic clock. A step of the wall clock thus does
@@ -183,12 +235,51 @@ impl std::fmt::Debug for Gate {
     }
 }
 
+/// The writer time of a member, and where it last followed the local clock or rose to a floor.
+#[derive(Debug)]
+struct Last {
+    /// The last writer time, or the floor.
+    time: i64,
+    /// The time and the monotonic time when `time` last followed the local clock or rose to a
+    /// floor. While the local clock is behind, the gate moves from there at `AHEAD_RATE`.
+    base: (i64, i64),
+}
+
+impl Last {
+    fn new(time: i64, monotonic: i64) -> Self {
+        Self {
+            time,
+            base: (time, monotonic),
+        }
+    }
+
+    /// Advance to the local time `now` at the monotonic time `monotonic`.
+    fn advance(&mut self, now: i64, monotonic: i64) {
+        let (base, base_monotonic) = self.base;
+        let elapsed = monotonic.saturating_sub(base_monotonic).max(0);
+        let ahead = base
+            .saturating_add(elapsed * AHEAD_RATE.0 / AHEAD_RATE.1)
+            .max(self.time);
+        match now >= ahead {
+            true => *self = Self::new(now, monotonic),
+            false => self.time = ahead,
+        }
+    }
+
+    /// Rise to the stored time `floor`.
+    fn floor(&mut self, floor: i64, monotonic: i64) {
+        if floor > self.time {
+            *self = Self::new(floor, monotonic);
+        }
+    }
+}
+
 impl Gate {
     fn new(clock: Option<Clock>, term: Option<u64>) -> Self {
         let default = DefaultSystemClock::new();
         // A gate whose term ends before its first read still returns a valid time.
         let start = match &clock {
-            Some(clock) => (clock.now_ms)(),
+            Some(clock) => clock.advance(),
             None => default.now().timestamp_millis(),
         };
         Self {
@@ -217,6 +308,9 @@ impl Gate {
 
     /// Raise `last` to the stored time `tick`. Each later time is at or above it.
     pub(super) fn floor(&self, tick: i64) {
+        if let Some(clock) = &self.clock {
+            clock.raise(tick);
+        }
         let mut last = self.last.lock().unwrap();
         *last = (*last).max(tick);
     }
@@ -224,23 +318,28 @@ impl Gate {
     /// The time that SlateDB reads now, in milliseconds.
     ///
     /// The lead lock is held from the term check through the advance of `last`, so a stand-down
-    /// comes wholly before or after the advance. Lock order: `Clock::lead`, then `Gate::last`.
+    /// comes wholly before or after the advance. Lock order: `Clock::lead`, then `Clock::time`,
+    /// then `Gate::last`.
     fn read(&self) -> i64 {
-        let now = || match &self.clock {
-            Some(clock) => (clock.now_ms)(),
-            None => self.default.now().timestamp_millis(),
-        };
-        let (Some(clock), Some(term)) = (&self.clock, self.term) else {
+        let Some(clock) = &self.clock else {
             let mut last = self.last.lock().unwrap();
-            *last = (*last).max(now());
+            *last = (*last).max(self.default.now().timestamp_millis());
+            return *last;
+        };
+        let Some(term) = self.term else {
+            let now = clock.advance();
+            let mut last = self.last.lock().unwrap();
+            *last = (*last).max(now);
             return *last;
         };
         let lead = clock.lead.lock().unwrap();
-        let mut last = self.last.lock().unwrap();
         if lead.term == Some(term) {
-            *last = (*last).max(now());
+            let now = clock.advance();
+            let mut last = self.last.lock().unwrap();
+            *last = (*last).max(now);
+            return *last;
         }
-        *last
+        *self.last.lock().unwrap()
     }
 
     /// Wait until the materializer can write the next batch. After the term of the gate ends, no

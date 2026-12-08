@@ -704,13 +704,23 @@ these places:
 So a leader with a fast clock wrote ticks and SST IDs in the future. Each later leader with a
 correct clock was behind them, and SlateDB refused its writes.
 
-**Rule.** The writer clock of a leader is `max(last, local clock)`, in `node/shared/clock.rs`.
-`last` starts at the floor of the stored state: the latest of `last_l0_clock_tick`, the time of
-the newest L0 SST ID, and the time of the newest compaction job ID. The writer reads the floor
-before its open and raises `last` to the floor of the opened manifest after it. So the clock
-never goes back, and each SlateDB check passes: each one refuses only a time below a stored
-one. A leader whose clock is behind writes at once. Its clock stands still at `last` until the
-local clock passes it. `/status` shows the lag at the writer open as `clock.behind_ms`.
+**Rule.** Each member keeps a writer time in `node/shared/clock.rs`. It follows the local clock
+and never goes back. Before each writer open it rises to the floor of the stored state: the
+latest of `last_l0_clock_tick`, the time of the newest L0 SST ID, and the time of the newest
+compaction job ID. After the open it rises to the floor of the opened manifest. So each SlateDB
+check passes: each one refuses only a time below a stored one. A leader whose clock is behind
+writes at once. While the local clock is behind, the writer time moves at half the speed of the
+monotonic clock, and once the local clock passes it, it follows the local clock again. `/status`
+shows the lag at the writer open as `clock.behind_ms`.
+
+The writer time does not stand still, because SlateDB measures timeouts with it. The compactor
+takes back a running job when its worker's last heartbeat is older than 30 s at this clock
+(`compactor.rs:829`). A fast leader that dies during a compaction leaves a heartbeat in the
+future. With a clock that stood still, the next leader waited for its local clock to pass that
+heartbeat. Meanwhile the job kept its L0 slot, L0 filled up, and writes stopped (issue #299). The
+writer time lives in the member's `Clock`, not in one writer `Db`. A writer that reopens, for
+example after a stalled flush, goes on from the time of the last one and does not start again at
+the floor.
 
 Three writers can still add a job record after the floor read: the compactor of the old writer,
 which only the new compactor fences, the new compactor, and a Defragment that a submission
@@ -720,16 +730,19 @@ next ID and closes the `Db`. The writer recognises that refusal and opens again 
 same term, above the job. This costs one reopen and no fault. After three such reopens in a row
 without a publication, the next refusal is a clock fault.
 
-**Cost.** Nothing stops a leader with a fast clock from moving the stored time ahead. It stays
-ahead until real time passes it. Until then, SlateDB's age limits are short by that amount: the
+**Cost.** Nothing stops a leader with a fast clock from moving the stored time ahead. It stays ahead
+for twice the lead, because the writer time moves at half speed while it is ahead. While it is
+ahead, each limit that SlateDB times on the writer clock takes twice as long: the 30 s heartbeat
+timeout takes 60 s, and the lifetimes and grace periods below age at half speed. That is the safe
+direction. Until the lead ends, SlateDB's age limits are also short by the remaining lead: the
 5-minute grace of old manifests and compaction records, the 15-minute lifetime of compactor
 checkpoints that protect input SSTs, and the 10-minute lifetime of reader checkpoints. `view-`
 checkpoints have no lifetime, so follower reads keep their data. A manifest read retries when GC
-deletes the listed object. The test `node::shared::fault::clock_skew_tests` makes a member one
-hour and two minutes fast while a compaction runs. A follower read holds at an SST read. The
-fast writer's GC removes a checkpoint that is live in real time, and a member with a correct
-clock leads again. No acknowledged write is lost, the read returns the exact rows, and writes
-resume. Members need synchronized clocks, for example with NTP.
+deletes the listed object. The test `node::shared::fault::clock_skew_tests` makes a member one hour
+and two minutes fast while a compaction runs. A follower read holds at an SST read. The fast
+writer's GC removes a checkpoint that is live in real time, and a member with a correct clock leads
+again. No acknowledged write is lost, the read returns the exact rows, and writes resume. Members
+need synchronized clocks, for example with NTP.
 
 Each gate belongs to the term of its open. When the member stands down or a new term starts, the
 gate stays at `last`, and no batch goes on. So a flush or a compaction that a stopped writer

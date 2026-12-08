@@ -329,8 +329,7 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
 async fn open_writer(publisher: &Publisher, gate: &Arc<clock::Gate>) -> Result<(slatedb::Db, i64)> {
     // The gate starts at the floor of the stored state, so the compactor and the flushes of
     // the new `Db` take no ID time below it. See `clock::stored_floor`.
-    let stored = clock::stored_floor(&publisher.admin).await?;
-    gate.floor(stored);
+    let stored = clock::raise_to_stored(&publisher.admin, gate).await?;
     let db = publisher.source.open_writer_on(gate.clone()).await?;
     Ok((db, stored))
 }
