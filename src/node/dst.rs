@@ -74,8 +74,8 @@ struct Simulation {
     installed_snapshots: u64,
     /// Every value that a client proposed. A read must not return another value.
     proposed: BTreeSet<(String, String)>,
-    /// The keys that a proposed delete can remove. See `deletes`.
-    deleted: BTreeSet<String>,
+    /// The deletes of the clients, and each Put that the cluster acknowledged.
+    deletes: deletes::Deletes,
     /// Shared mode: the one object store of all members.
     shared: std::sync::Arc<crate::object::faults::FaultStore>,
     /// Shared mode and quota checks: the state that applies the committed entries in order.
@@ -219,7 +219,7 @@ impl Simulation {
             trace: vec![],
             installed_snapshots: 0,
             proposed: BTreeSet::new(),
-            deleted: BTreeSet::new(),
+            deletes: Default::default(),
             shared: std::sync::Arc::new(crate::object::faults::FaultStore::new(
                 std::sync::Arc::new(slatedb::object_store::memory::InMemory::new()),
             )),
@@ -440,7 +440,7 @@ impl Simulation {
                         });
                     }
                     self.trace.push(format!("ack {}", request.key));
-                    if !self.deleted.contains(&request.key) {
+                    if self.deletes.record(&request.key, &request.value, revision) {
                         self.acknowledged.insert(request.key, request.value);
                     }
                 }
@@ -1090,6 +1090,7 @@ impl Simulation {
         self.requests.clear();
         self.reads.clear();
         self.revisions.clear();
+        self.deletes.drop_clients();
         self.trace.push("drop clients".into());
         self.drive().await;
     }
@@ -1386,6 +1387,7 @@ impl Simulation {
                 "seed {seed}: lost acknowledged {key}={value}"
             );
         }
+        sim.assert_durable().await;
         for (_, mut writer) in writers {
             writer.close().await;
         }
