@@ -26,6 +26,7 @@ mod adopt;
 mod restore;
 #[cfg(test)]
 pub(crate) mod tests;
+mod writeback;
 pub use restore::Restore;
 pub(crate) use restore::{claim_bootstrap, not_restored, BootstrapOp, PROGRESS};
 #[cfg(test)]
@@ -1184,21 +1185,21 @@ async fn disk_cache(
     if bytes == 0 {
         return Ok(store);
     }
+    let root = dir.join(DISK_CACHE);
     #[allow(deprecated)]
-    let cached =
-        slatedb::cached_object_store::CachedObjectStore::builder(dir.join(DISK_CACHE), store)
-            .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
-            .with_cache_on_flush(true)
-            .with_cache_on_compaction(false)
-            // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
-            // part files open by default.
-            .with_max_open_file_handles(DISK_CACHE_FILES)
-            // A periodic scan task keeps the cache and its open files alive after the store
-            // closes. The scan at open still runs, and the member evicts by the bytes it caches.
-            .with_scan_interval(None)
-            .build()
-            .await?;
-    Ok(cached)
+    let cached = slatedb::cached_object_store::CachedObjectStore::builder(root.clone(), store)
+        .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
+        .with_cache_on_flush(true)
+        .with_cache_on_compaction(false)
+        // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
+        // part files open by default.
+        .with_max_open_file_handles(DISK_CACHE_FILES)
+        // A periodic scan task keeps the cache and its open files alive after the store
+        // closes. The scan at open still runs, and the member evicts by the bytes it caches.
+        .with_scan_interval(None)
+        .build()
+        .await?;
+    Ok(Arc::new(writeback::PacedCache::new(cached, root)))
 }
 
 /// Open part files of the SST disk cache.

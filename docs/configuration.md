@@ -168,6 +168,11 @@ directory and other files out of that tree. The cache is only a copy of the obje
 directory can be empty or lost at a restart. Moving the cache does not delete the files in the old
 location.
 
+The cache writes each part without a sync, and the kernel would write it back in large bursts.
+A Raft log sync on the same disk then waits behind such a burst. So after each store call that
+can write parts, one background thread writes that object's parts back one file at a time with
+`sync_file_range`. Nothing waits for it, and the cache content does not change.
+
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.
 Small writes therefore keep more log between truncations, and each synced flush covers about one
