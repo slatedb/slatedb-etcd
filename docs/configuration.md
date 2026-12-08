@@ -148,8 +148,9 @@ index, about 1 MB for a 64 MiB SST, so keep the budget above the metadata: about
 keys of 1 KiB. Set `--state-meta-cache-bytes` to bound it explicitly.
 
 The disk cache keeps SST parts in `sst-cache` under the data directory, or under
-`--state-disk-cache-dir` when it is set. The member writes each new
-SST to it, and reads that miss the memory caches use it before the object store. Without it, a
+`--state-disk-cache-dir` when it is set. The leader writes each new
+L0 SST to it, but not compaction output, and reads that miss the memory caches use it before
+the object store and fill it. Without it, a
 random read of data larger than the block cache goes to the object store. On a 1M-key random-read
 benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A block cache
 that holds the read set raised it to about 27k ops/s.

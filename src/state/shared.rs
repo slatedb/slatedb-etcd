@@ -1169,6 +1169,11 @@ pub(crate) struct Handles {
 /// member read through it. SSTs never change, so a cached part stays valid. SlateDB reads
 /// manifests and other objects without a cache tag, so these reads skip the cache.
 ///
+/// The leader also writes each new L0 SST to the cache, so the newest data is local. It does not
+/// write compaction output: that is a second local copy of data that the compactor already
+/// rewrote, and with large values the extra disk writes cut Put throughput (#209). Reads of a
+/// compacted SST fill the cache on demand, as on a follower.
+///
 /// SlateDB 0.18 deprecates `CachedObjectStore` for `slatedb_mirror::ObjectStoreMirror`. The mirror
 /// keeps every SST of the database on disk and has no size bound, so this cache stays for now.
 async fn disk_cache(
@@ -1184,7 +1189,7 @@ async fn disk_cache(
         slatedb::cached_object_store::CachedObjectStore::builder(dir.join(DISK_CACHE), store)
             .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
             .with_cache_on_flush(true)
-            .with_cache_on_compaction(true)
+            .with_cache_on_compaction(false)
             // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
             // part files open by default.
             .with_max_open_file_handles(DISK_CACHE_FILES)
