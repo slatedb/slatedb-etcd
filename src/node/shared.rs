@@ -1578,6 +1578,11 @@ impl DstWriter {
         self.open.as_ref().map(|open| open.db.clone())
     }
 
+    /// The admin of the open writer. Its clock is the writer clock.
+    pub(super) fn admin(&self) -> Option<Arc<slatedb::admin::Admin>> {
+        self.open.as_ref().map(|open| open.admin.clone())
+    }
+
     pub(super) async fn close(&mut self) {
         if let Some(open) = std::mem::take(self).open {
             let _ = open
@@ -1757,6 +1762,21 @@ impl Node {
     /// The checkpoints that this member pins, as its `ViewAck` reports them.
     pub(super) fn dst_pins(&self) -> HashSet<uuid::Uuid> {
         self.pinned_checkpoints()
+    }
+
+    /// The writer time of the stored state. See `clock::stored_floor`.
+    pub(super) async fn dst_stored_time(&self) -> Result<i64> {
+        clock::stored_floor(self.writer.admin()).await
+    }
+
+    /// An admin at the later of the machine clock and the stored writer time. A writer that
+    /// opens now starts at that time or later, and its GC reads that clock.
+    pub(super) async fn dst_writer_admin(&self) -> Result<slatedb::admin::Admin> {
+        let gate = clock::Gate::unchecked();
+        clock::raise_to_stored(self.writer.admin(), &gate).await?;
+        let source = self.writer.source();
+        let builder = slatedb::admin::Admin::builder(source.state(), source.store.clone());
+        Ok(builder.with_system_clock(gate).build())
     }
 }
 

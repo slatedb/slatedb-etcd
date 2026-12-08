@@ -25,6 +25,8 @@ async fn rows_digest(state: &impl StateRead) -> std::result::Result<u32, slatedb
     Ok(digest)
 }
 
+#[path = "shared/dst_clock.rs"]
+mod clocks;
 #[path = "shared/dst_tests.rs"]
 mod coverage;
 #[path = "shared/dst_reference.rs"]
@@ -118,6 +120,8 @@ struct Simulation {
     delivered_views: Vec<uuid::Uuid>,
     /// Opens and installs of stopped members that raised a base above its row.
     extended: u64,
+    /// The wall clock of each member.
+    skews: clocks::Skews,
 }
 
 impl Drop for Simulation {
@@ -243,6 +247,7 @@ impl Simulation {
             delivered_views: vec![],
             extended: 0,
             timing,
+            skews: clocks::Skews::new(seed),
         };
         for id in 1..=sim.members {
             sim.start(id).await;
@@ -273,7 +278,7 @@ impl Simulation {
         let store = self.shared.clone();
         let flag = self.quotas.get(&id).copied().unwrap_or(0);
         // Box the large open future, so the schedule future fits the test thread stack.
-        let node = Box::pin(Node::open_with_transport(
+        let mut node = Box::pin(Node::open_with_transport(
             NodeOptions {
                 client_peers: client_urls(id, self.members),
                 transport: crate::tls::Transport::default(),
@@ -320,6 +325,7 @@ impl Simulation {
         ))
         .await
         .unwrap();
+        node.set_clock(self.skews.clock(id));
         // The compactor runs only on request, so GC removes the same SSTs on every replay.
         let compaction = &node.writer.source().manual_compaction;
         compaction.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -903,13 +909,14 @@ pub(super) async fn dst_compact(admin: &slatedb::admin::Admin, limit: usize) -> 
 }
 
 /// Flush the open writer of a checkpoint step. Then compact the L0 SSTs on request before SlateDB
-/// would stop writes for them.
-async fn flush(node: &Node, writer: &shared::DstWriter) -> Result<()> {
-    let Some(db) = writer.db() else {
+/// would stop writes for them. The job takes its ID at the writer clock, as a Defragment does:
+/// SlateDB refuses an output SST whose ID time is below its job.
+async fn flush(writer: &shared::DstWriter) -> Result<()> {
+    let (Some(db), Some(admin)) = (writer.db(), writer.admin()) else {
         return Ok(());
     };
     db.flush().await?;
-    dst_compact(node.writer.admin(), 4).await
+    dst_compact(&admin, 4).await
 }
 
 /// Return true when member `id` has an open writer.
@@ -963,7 +970,7 @@ impl Simulation {
         let result = match step {
             WriterStep::Open => node.dst_open(writer, false).await.map(drop),
             WriterStep::Materialize => node.dst_materialize(writer).await,
-            WriterStep::Checkpoint => match flush(node, writer).await {
+            WriterStep::Checkpoint => match flush(writer).await {
                 Ok(()) => node.dst_checkpoint(writer).await,
                 error => error,
             },
@@ -971,7 +978,12 @@ impl Simulation {
             WriterStep::Retain => node.dst_retain(writer, &pins).await,
         };
         match result {
-            Ok(()) => self.trace.push(format!("writer {id} {step:?}")),
+            Ok(()) => {
+                self.trace.push(format!("writer {id} {step:?}"));
+                if matches!(step, WriterStep::Open) {
+                    self.note_open(id);
+                }
+            }
             Err(error) if shared::fenced(&error) => {
                 writer.close().await;
                 self.trace.push(format!("writer {id} {step:?} fenced"));
@@ -984,11 +996,13 @@ impl Simulation {
                 self.trace
                     .push(format!("writer {id} {step:?} failed {fault:?}"));
                 tracing::debug!(%error, id, "writer step failed");
+                self.check_fault(id, fault, &error);
                 if fault == shared::Fault::Invariant {
                     self.stop(id);
                 }
             }
         }
+        self.check_stored_time().await;
         self.drive().await;
     }
 
@@ -1088,33 +1102,11 @@ impl Simulation {
         self.drive().await;
     }
 
-    /// Run GC once on the shared database, after its minimum age.
-    async fn collect_garbage(&mut self) {
-        let Some(node) = self.nodes.values().next() else {
-            return;
-        };
-        let writer = &node.writer;
-        let directory = slatedb::config::GarbageCollectorDirectoryOptions {
-            interval: None,
-            min_age: std::time::Duration::from_millis(200),
-            dry_run: false,
-        };
-        let options = slatedb::config::GarbageCollectorOptions {
-            manifest_options: Some(directory),
-            compacted_options: Some(directory),
-            ..Default::default()
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let admin = writer.admin().clone();
-        let _ = admin.run_gc_once(options).await;
-        self.trace.push("gc".into());
-        self.drive().await;
-    }
-
     /// A shared-mode schedule: one store, writer steps at random points, leader changes,
     /// crashes between writer steps, late opens of deposed writers, partitions, object store
-    /// failures, retention with GC, small overlay limits, and reads on old views.
-    async fn run_shared(seed: u64, timing: RaftTiming) -> Vec<String> {
+    /// failures, retention with GC, small overlay limits, and reads on old views. With `skewed`,
+    /// the wall clocks of the members also move. See `clocks`.
+    async fn run_shared(seed: u64, timing: RaftTiming, skewed: bool) -> Vec<String> {
         let mut sim = Self::shared(seed, timing).await;
         let mut writers = BTreeMap::new();
         for _ in 0..100 {
@@ -1129,6 +1121,9 @@ impl Simulation {
             // clients give up at fixed steps, so no request lives long enough to expire on time.
             if step % 40 == 39 {
                 sim.drop_clients().await;
+            }
+            if skewed && step % 16 == 8 {
+                sim.skew();
             }
             let leader = sim.leader();
             match sim.choose(35) {
@@ -1409,6 +1404,9 @@ impl Simulation {
             sim.acknowledged.len(),
             sim.view_checks
         ));
+        if skewed {
+            sim.trace.push(sim.skew_summary());
+        }
         let compared = sim.reference.as_ref().unwrap().compared;
         eprintln!(
             "shared DST seed {seed}: {compared} reference indexes equal, {} views checked again \
@@ -1427,8 +1425,8 @@ async fn shared_store_schedules_replay_identically() {
     let mut extended = 0;
     for seed in seeds.split(',').map(|s| s.parse::<u64>().unwrap()) {
         eprintln!("shared DST seed {seed}: starting");
-        let first = Simulation::run_shared(seed, RaftTiming::default()).await;
-        let second = Simulation::run_shared(seed, RaftTiming::default()).await;
+        let first = Simulation::run_shared(seed, RaftTiming::default(), false).await;
+        let second = Simulation::run_shared(seed, RaftTiming::default(), false).await;
         let trace_dir =
             std::env::var("SLATEDB_DST_TRACE_DIR").unwrap_or_else(|_| "target/dst".into());
         std::fs::create_dir_all(&trace_dir).unwrap();
@@ -1467,7 +1465,7 @@ async fn shared_store_schedules_with_slow_raft_timing() {
     let timing = RaftTiming::new(200, 5000).unwrap();
     let seeds = std::env::var("SLATEDB_DST_TIMING_SEEDS").unwrap_or_else(|_| "1,2".into());
     for seed in seeds.split(',').map(|s| s.parse::<u64>().unwrap()) {
-        let trace = Simulation::run_shared(seed, timing).await;
+        let trace = Simulation::run_shared(seed, timing, false).await;
         eprintln!("timing DST seed {seed}: {} events", trace.len());
     }
 }
