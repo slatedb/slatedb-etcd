@@ -253,6 +253,16 @@ const READER_STORE_RETRIES: u32 = 3;
 /// makes no progress for `STALL` (30 s), whichever comes first.
 pub(crate) const WRITER_STORE_RETRIES: u32 = 30;
 
+/// L0 SSTs, in total and over any key, at which the writer stops writing memtables to L0.
+///
+/// SlateDB defaults to 8 for both. Each L0 SST of this state holds keys from the whole key
+/// space, so the per-key count equals the total. With large values the writer fills 8 L0 SSTs
+/// while a sorted-run merge holds the disk. The memtables then wait, and so does the next view
+/// checkpoint. Client writes wait at the overlay limit until that checkpoint, and fail after the
+/// request timeout (#210). A higher limit lets the uploads go on during the merge. A read then
+/// checks the filters of up to this many L0 SSTs.
+const L0_MAX_SSTS: usize = 24;
+
 /// SlateDB settings for the state machine.
 pub(crate) fn slatedb_settings() -> Settings {
     let mut settings = Settings {
@@ -260,6 +270,8 @@ pub(crate) fn slatedb_settings() -> Settings {
         flush_interval: None,
         object_store_max_retries: Some(READER_STORE_RETRIES),
         manifest_poll_interval: Duration::from_millis(100),
+        l0_max_ssts: L0_MAX_SSTS,
+        l0_max_ssts_per_key: L0_MAX_SSTS,
         ..Settings::default()
     };
     // Frequent checkpoints need prompt L0 compaction and manifest refreshes.

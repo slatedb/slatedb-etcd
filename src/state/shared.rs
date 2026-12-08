@@ -390,7 +390,7 @@ impl Source {
                     .scheduler_options
                     .insert("min_compaction_sources".into(), "1000000".into());
             }
-            // Without its own compactions the writer would stop flushing at the default 8 L0
+            // Without its own compactions the writer would stop flushing at `L0_MAX_SSTS` L0
             // SSTs and wait for a compaction that only the test submits.
             settings.l0_max_ssts = 256;
             settings.l0_max_ssts_per_key = 256;
