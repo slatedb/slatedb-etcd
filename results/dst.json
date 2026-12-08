@@ -1,25 +1,25 @@
 {
-  "created_at": "2026-11-27T04:53:05.755732+00:00",
+  "created_at": "2026-12-08T12:21:54.823207+00:00",
   "passed": true,
   "replays_per_seed": 2,
   "seeds": [
     {
       "seed": 1,
       "trace": "<repo>/target/dst/shared-seed-1.json",
-      "events": 1999,
-      "sha256": "de1b1562fde50e45956e23876e12cdec75eec0611c3ad7e55929ed9fab4c70f5"
+      "events": 2708,
+      "sha256": "65dfa7196c580205f55da9ab5494f45b8c28198da99d430bfc61aed2f77bb12a"
     },
     {
       "seed": 2,
       "trace": "<repo>/target/dst/shared-seed-2.json",
-      "events": 2045,
-      "sha256": "e20c78b4fdff52d6d234121415a19f6f59383c6db1a1a33db92d9f1e91434ff8"
+      "events": 2349,
+      "sha256": "9f893d4aced4f64573c4918bc24c9cea26e67c457fbdbf5ff207df908a094aa4"
     },
     {
       "seed": 3,
       "trace": "<repo>/target/dst/shared-seed-3.json",
-      "events": 2236,
-      "sha256": "53173d7ab80efa0472b477398a4665b2740e698e11ba5743b92b804e1340398a"
+      "events": 2704,
+      "sha256": "28b9f2016d41f1848a02c1b788d0e1f81466c6362373a6a04693845a32a25256"
     }
   ]
 }
