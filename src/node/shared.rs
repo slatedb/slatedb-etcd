@@ -113,6 +113,7 @@ pub(super) struct Open {
     pub(super) db: Arc<crate::state::shared::WriterDb>,
     pub(super) admin: Arc<slatedb::admin::Admin>,
     pub(super) gate: Arc<clock::Gate>,
+    pub(super) last_rewrite: Arc<crate::state::maintenance::LastRewrite>,
 }
 
 type OpenWriter = Arc<Mutex<Option<Open>>>;
@@ -331,8 +332,7 @@ async fn open_writer(
 ) -> Result<(crate::state::shared::WriterDb, i64)> {
     // The gate starts at the floor of the stored state, so the compactor and the flushes of
     // the new `Db` take no ID time below it. See `clock::stored_floor`.
-    let stored = clock::stored_floor(&publisher.admin).await?;
-    gate.floor(stored);
+    let stored = clock::raise_to_stored(&publisher.admin, gate).await?;
     let db = publisher.source.open_writer_on(gate.clone()).await?;
     Ok((db, stored))
 }
@@ -366,6 +366,7 @@ fn start(
             db: db.clone(),
             admin: Arc::new(admin),
             gate: gate.clone(),
+            last_rewrite: Default::default(),
         });
         owner
     })
@@ -634,6 +635,12 @@ impl Publication {
     }
 
     /// Create the checkpoint of `last`, check its membership, and write the bootstrap marker.
+    ///
+    /// The reads of the new checkpoint retry a storage error. A base reader retries each store
+    /// call only three times, and a writer that failed here would have to write its overlay
+    /// again although its checkpoint exists. The watchdog bounds the retries: a store that
+    /// stays down for `fault::STALL` ends the writer.
+    ///
     /// Return the checkpoint with its row `F` and its open base, or `None` when it has no
     /// membership. The caller keeps the base live until the node handles the announcement, so
     /// the leader can offer it to its own base switch. See `Writer::offer_own`.
@@ -655,9 +662,14 @@ impl Publication {
         health.progressed();
         self.published = last;
         // A pending L0 commit can land first, so `F` comes from the checkpoint itself.
-        let base = source.open_base(checkpoint.id).await?;
+        let base = while_unavailable(|| source.open_base(checkpoint.id)).await?;
         health.progressed();
-        if base.get(crate::cluster::KEY).await?.is_none() {
+        let members = while_unavailable(|| async {
+            #[cfg(test)]
+            crate::state::shared::injected_outage(&source.unavailable_member_reads)?;
+            Ok(base.get(crate::cluster::KEY).await?)
+        });
+        if members.await?.is_none() {
             tracing::error!(checkpoint = %checkpoint.id, "a view checkpoint has no membership");
             admin.delete_checkpoint(checkpoint.id).await?;
             return Ok(None);
@@ -682,6 +694,28 @@ impl Publication {
         reported: &HashSet<uuid::Uuid>,
     ) -> Result<()> {
         crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, self.epoch).await
+    }
+}
+
+/// Run `call` again while it fails with a storage error, after 100 ms and then up to 1 s.
+async fn while_unavailable<T, F, Fut>(mut call: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut wait = Duration::from_millis(100);
+    loop {
+        match call().await {
+            Err(error) if fault::classify(&error) == fault::Fault::Unavailable => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "a read of the new checkpoint failed; retry"
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -1547,6 +1581,11 @@ impl DstWriter {
         self.open.as_ref().map(|open| open.db.clone())
     }
 
+    /// The admin of the open writer. Its clock is the writer clock.
+    pub(super) fn admin(&self) -> Option<Arc<slatedb::admin::Admin>> {
+        self.open.as_ref().map(|open| open.admin.clone())
+    }
+
     pub(super) async fn close(&mut self) {
         if let Some(open) = std::mem::take(self).open {
             let _ = open
@@ -1726,6 +1765,21 @@ impl Node {
     /// The checkpoints that this member pins, as its `ViewAck` reports them.
     pub(super) fn dst_pins(&self) -> HashSet<uuid::Uuid> {
         self.pinned_checkpoints()
+    }
+
+    /// The writer time of the stored state. See `clock::stored_floor`.
+    pub(super) async fn dst_stored_time(&self) -> Result<i64> {
+        clock::stored_floor(self.writer.admin()).await
+    }
+
+    /// An admin at the later of the machine clock and the stored writer time. A writer that
+    /// opens now starts at that time or later, and its GC reads that clock.
+    pub(super) async fn dst_writer_admin(&self) -> Result<slatedb::admin::Admin> {
+        let gate = clock::Gate::unchecked();
+        clock::raise_to_stored(self.writer.admin(), &gate).await?;
+        let source = self.writer.source();
+        let builder = slatedb::admin::Admin::builder(source.state(), source.store.clone());
+        Ok(builder.with_system_clock(gate).build())
     }
 }
 

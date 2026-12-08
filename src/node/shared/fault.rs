@@ -14,9 +14,12 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-/// The first wait after a storage error or a clock refusal. It doubles up to `RETRY_CAP`.
+/// The first wait after a storage error or a clock refusal. It doubles up to `RETRY_CAP`. A
+/// writer that fails a SlateDB storage call already retried it 30 times, see
+/// `state::WRITER_STORE_RETRIES`. A short cap lets the new writer drain the overlay soon after a
+/// long outage ends. One open every 5 s is little load on a failing store.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_CAP: Duration = Duration::from_secs(30);
+const RETRY_CAP: Duration = Duration::from_secs(5);
 /// The first wait after a data error. It doubles up to `DATA_RETRY_CAP`.
 const DATA_RETRY_FIRST: Duration = Duration::from_secs(30);
 const DATA_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
