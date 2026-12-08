@@ -1066,8 +1066,8 @@ snapshot above the held entry. See [Read faults](#read-faults).
 - **Clocks:** `shared_store_schedules_with_skewed_clocks` skews the wall clocks of the members
   in DST: up to one hour ahead and behind, with steps forward and back during a term. SlateDB
   refuses no writer time, the stored writer time never goes back, and the schedule takes the
-  same steps as with correct clocks. GC runs at the stored writer time. Not covered in DST: the
-  term of a gate and the half speed of the writer time. `clock_tests` covers both.
+  same steps as with correct clocks. GC runs at the clock of the open writer. Not covered in
+  DST: the term of a gate and the half speed of the writer time. `clock_tests` covers both.
 - **Invariants in DST:** each member's view at `S` equals a reference state at `S`, and HashKV
   agrees on all members. No read returns a value that the reference does not hold.
 - **Integration:** three members on RustFS or MinIO. Run the linearizability checks during kill,

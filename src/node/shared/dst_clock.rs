@@ -36,6 +36,9 @@ pub(super) struct Skews {
     ahead: u64,
     /// Writer opens of a member whose wall clock was at least `LEAD_MS` behind the stored time.
     behind: u64,
+    /// GC runs of an open writer whose wall clock was at least `LEAD_MS` ahead of the stored
+    /// time: the clock moved ahead during the term, and no flush stored the new time yet.
+    jumped: u64,
 }
 
 impl Skews {
@@ -47,6 +50,7 @@ impl Skews {
             stored: None,
             ahead: 0,
             behind: 0,
+            jumped: 0,
         }
     }
 
@@ -61,6 +65,15 @@ impl Skews {
     pub(super) fn clock(&mut self, id: u64) -> shared::Millis {
         let offset = self.offsets.entry(id).or_default().clone();
         Arc::new(move || machine_ms() + offset.load(Ordering::SeqCst))
+    }
+
+    /// Milliseconds that the wall clock of member `id` is ahead of the last stored writer time.
+    fn lead(&self, id: u64) -> i64 {
+        let offset = self
+            .offsets
+            .get(&id)
+            .map_or(0, |offset| offset.load(Ordering::SeqCst));
+        (machine_ms() + offset).saturating_sub(self.stored.unwrap_or(i64::MAX))
     }
 
     /// Move the wall clock of one of `members` voters, half of the time that of `leader`. Return
@@ -127,18 +140,37 @@ impl Simulation {
 
     /// The last event of a skewed schedule: how often the skew reached the writer.
     pub(super) fn skew_summary(&self) -> String {
-        let Skews { ahead, behind, .. } = self.skews;
-        format!("skew checks ahead {ahead} opens behind {behind}")
+        let Skews {
+            ahead,
+            behind,
+            jumped,
+            ..
+        } = self.skews;
+        format!("skew checks ahead {ahead} opens behind {behind} collections jumped {jumped}")
     }
 
     /// Run GC once on the shared database, after its minimum age. GC runs in the writer `Db`, so
-    /// it reads the writer clock. After a leader with a fast clock, that clock is ahead of the
-    /// machine clock, and each object looks older by that lead.
-    pub(super) async fn collect_garbage(&mut self) {
+    /// it reads the writer clock. With a fast clock, each object looks older by the lead.
+    ///
+    /// The open writer of the leader runs it at its own clock, which a wall clock step ahead
+    /// moves at once. With no open writer, GC runs at the least time of a writer that opens now.
+    pub(super) async fn collect_garbage(&mut self, writers: &BTreeMap<u64, shared::DstWriter>) {
         let Some(node) = self.nodes.values().next() else {
             return;
         };
-        let admin = node.dst_writer_admin().await;
+        let open = self
+            .leader()
+            .and_then(|leader| Some((leader, writers.get(&leader)?.admin()?)));
+        let admin = match open {
+            Some((leader, admin)) => {
+                self.skews.jumped += u64::from(self.skews.lead(leader) >= LEAD_MS);
+                admin
+            }
+            None => {
+                let admin = node.dst_writer_admin().await;
+                Arc::new(admin.expect("GC reads the stored writer time"))
+            }
+        };
         let directory = slatedb::config::GarbageCollectorDirectoryOptions {
             interval: None,
             min_age: std::time::Duration::from_millis(200),
@@ -150,9 +182,7 @@ impl Simulation {
             ..Default::default()
         };
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if let Ok(admin) = admin {
-            let _ = admin.run_gc_once(options).await;
-        }
+        let _ = admin.run_gc_once(options).await;
         self.trace.push("gc".into());
         self.drive().await;
     }
@@ -165,12 +195,16 @@ impl Simulation {
 ///
 /// Wall clocks do not belong to the schedule, so the skewed schedule must take the same steps
 /// as the plain schedule of its seed. A writer step that fails only with skew shows here.
+///
+/// The default seeds must also reach each skewed case. Other seeds, from
+/// `SLATEDB_DST_CLOCK_SEEDS`, need not, so each seed replays alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_store_schedules_with_skewed_clocks() {
-    let seeds = std::env::var("SLATEDB_DST_CLOCK_SEEDS").unwrap_or_else(|_| "1,2".into());
-    // Over all seeds: checks of a stored time ahead of the machine clock, and writer opens behind
-    // the stored time.
-    let mut reached = [0, 0];
+    let chosen = std::env::var("SLATEDB_DST_CLOCK_SEEDS").ok();
+    let seeds = chosen.clone().unwrap_or_else(|| "4,8".into());
+    // Over all seeds: checks of a stored time ahead of the machine clock, writer opens behind the
+    // stored time, and GC runs after a clock step ahead that no flush stored.
+    let mut reached = [0, 0, 0];
     for seed in seeds.split(',').map(|s| s.parse::<u64>().unwrap()) {
         let plain = Simulation::run_shared(seed, RaftTiming::default(), false).await;
         let mut skewed = Simulation::run_shared(seed, RaftTiming::default(), true).await;
@@ -189,7 +223,7 @@ async fn shared_store_schedules_with_skewed_clocks() {
         );
     }
     assert!(
-        reached.iter().all(|count| *count > 0),
-        "the skew did not reach the writer: {reached:?} checks ahead and opens behind"
+        chosen.is_some() || reached.iter().all(|count| *count > 0),
+        "the default seeds miss a case: {reached:?} checks ahead, opens behind, collections jumped"
     );
 }

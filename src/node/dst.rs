@@ -1316,7 +1316,7 @@ impl Simulation {
                 _ => {
                     if collections < 3 {
                         collections += 1;
-                        sim.collect_garbage().await;
+                        sim.collect_garbage(&writers).await;
                     }
                 }
             }
