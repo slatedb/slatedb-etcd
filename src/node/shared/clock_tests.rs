@@ -553,4 +553,9 @@ async fn a_new_gate_starts_at_the_later_of_the_member_time_and_the_floor() {
     let gate = clock.gate().await;
     gate.floor(START + 1_000);
     assert_eq!(read(&gate), START + 61_000);
+    // The low floor did not move the member's time back: the next gate starts there too.
+    clock.stand_down();
+    clock.lead(5);
+    let gate = clock.gate().await;
+    assert_eq!(read(&gate), START + 61_000);
 }

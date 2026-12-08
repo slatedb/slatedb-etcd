@@ -249,10 +249,10 @@ The writer clock follows these rules:
 - The leader opens the writer when it takes the lead. The open fences the old writer. The leader
   then checks that it still leads the same term. A fence while it still leads opens the writer
   again.
-- Members need synchronized clocks, for example with NTP. The writer clock is the later of the
-  stored writer time and the local clock. A leader whose clock is behind writes at the stored
-  time, and `/status` shows the lag at the writer open as `clock.behind_ms`. See
-  [Clocks](shared-state.md#clocks).
+- Members need synchronized clocks, for example with NTP. The writer clock follows the local
+  clock and never goes below the stored writer time. A leader whose clock is behind writes at the
+  stored time, and its clock runs at half speed until the local clock passes it. `/status` shows
+  the lag at the writer open as `clock.behind_ms`. See [Clocks](shared-state.md#clocks).
 
 ## Environment
 

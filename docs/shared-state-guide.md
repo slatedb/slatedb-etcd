@@ -146,14 +146,15 @@ Manual cleanup with `off`:
 
 ## Clocks
 
-The writer clock is the later of the stored writer time and the local clock. It never goes
-back. A new leader whose clock is behind writes at once at the stored time. Its clock stands
-still until the local clock passes it. `/status` shows the lag at the writer open as
-`clock.behind_ms`, and `slatedb_etcd_shared_clock_skew_milliseconds` exports it.
+The writer clock follows the local clock and never goes back. A new leader whose clock is behind
+the stored writer time writes at once at the stored time. Its clock then runs at half speed until
+the local clock passes it, so SlateDB's timeouts still run, at twice their length. `/status`
+shows the lag at the writer open as `clock.behind_ms`, and
+`slatedb_etcd_shared_clock_skew_milliseconds` exports it.
 
 Keep host clocks synchronized with NTP, also on the host of a snapshot restore. A leader with a
-fast clock moves the stored time ahead, and SlateDB's GC and checkpoint age limits are short by
-that amount until real time catches up. See [Clocks](shared-state.md#clocks).
+fast clock moves the stored time ahead for twice that lead. Until then, SlateDB's GC and
+checkpoint age limits are short by the remaining lead. See [Clocks](shared-state.md#clocks).
 
 ## Memory
 
