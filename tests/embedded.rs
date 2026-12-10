@@ -669,3 +669,84 @@ async fn three_members_serve_on_a_plaintext_remote_address() {
         server.shutdown().await.unwrap();
     }
 }
+
+/// With separate plaintext listeners on a remote address, every initial member needs an
+/// advertised client URL. A client reaches the cluster through the client URLs of MemberList.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_plaintext_listeners_advertise_client_urls() {
+    use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberListRequest};
+    let Some(ip) = remote_ip() else {
+        eprintln!("skipped: this host has no non-loopback address");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut reservations = vec![];
+    let (mut peers, mut clients) = (BTreeMap::new(), BTreeMap::new());
+    for id in 1..=3u64 {
+        let client = TcpListener::bind((ip, 0)).await.unwrap();
+        let peer = TcpListener::bind((ip, 0)).await.unwrap();
+        clients.insert(id, format!("http://{}", client.local_addr().unwrap()));
+        peers.insert(id, format!("http://{}", peer.local_addr().unwrap()));
+        reservations.push((id, client, peer));
+    }
+    let mut configs = vec![];
+    for (id, client, peer) in &reservations {
+        let mut config = common::single_node(dir.path().join(id.to_string()));
+        config.id = *id;
+        config.allow_insecure_remote = true;
+        config.listen = client.local_addr().unwrap();
+        config.peer_listen = Some(peer.local_addr().unwrap());
+        config.peers = peers.clone();
+        config.client_peers = clients.clone();
+        config.object_store = common::object_store(&dir.path().join("cluster"));
+        configs.push(config);
+    }
+    // A missing client URL of any initial member fails before storage opens.
+    for missing in [1, 2] {
+        let mut config = configs[0].clone();
+        config.client_peers.remove(&missing);
+        let error = Server::start(config).await.err().unwrap();
+        assert!(
+            error.to_string().contains("require a client URL"),
+            "{error:#}"
+        );
+    }
+    assert!(!configs[0].dir.exists());
+    drop(reservations);
+    let mut servers = vec![];
+    for config in configs {
+        servers.push(Server::start(config).await.unwrap());
+    }
+    for server in &servers {
+        ready(server).await;
+    }
+    put(&servers[0], b"advertised", b"client").await;
+    let members = ClusterClient::connect(servers[1].client_url())
+        .await
+        .unwrap()
+        .member_list(MemberListRequest { linearizable: true })
+        .await
+        .unwrap()
+        .into_inner()
+        .members;
+    assert_eq!(members.len(), 3);
+    for member in members {
+        assert_eq!(member.client_ur_ls, [clients[&member.id].clone()]);
+        assert_ne!(member.client_ur_ls, member.peer_ur_ls);
+        let mut kv = KvClient::connect(member.client_ur_ls[0].clone())
+            .await
+            .unwrap();
+        let reply = kv
+            .range(RangeRequest {
+                key: b"advertised".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.kvs[0].value, b"client");
+    }
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}

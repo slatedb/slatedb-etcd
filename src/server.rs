@@ -271,13 +271,16 @@ impl Server {
         for address in config.client_peers.values() {
             crate::tls::validate_url(address, remote, client_secure)?;
         }
+        // With separate listeners, a peer URL is not a client URL. The bootstrap membership and
+        // the member publication fall back to the peer URL, so require each client URL. Remote
+        // mode always has separate listeners.
         ensure!(
-            !config.allow_remote
+            config.peer_listen.is_none()
                 || config
                     .peers
                     .keys()
                     .all(|id| config.client_peers.contains_key(id)),
-            "remote mode requires a client URL for every initial peer"
+            "separate client and peer listeners require a client URL for every initial peer"
         );
         let own_peer = config.peers.get(&config.id).context("missing local peer")?;
         let own_peer = reqwest::Url::parse(&crate::cluster::url(own_peer))?;
