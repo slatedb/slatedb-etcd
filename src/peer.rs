@@ -30,7 +30,7 @@ pub(crate) fn decode_message(payload: bytes::Bytes) -> Result<Message> {
 
 const WINDOW: usize = 64;
 const BYTE_TARGET: usize = 16 * 1024 * 1024;
-const FRAME_LIMIT: usize = 8 * 1024 * 1024 + 1024;
+const BATCH_LIMIT: usize = 8 * 1024 * 1024 + 1024;
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Allow time for unconfirmed Raft data to cross a slow peer link.
 const RECEIPT_BYTES_PER_SECOND: u64 = 64 * 1024;
@@ -38,7 +38,7 @@ const RECEIPT_BYTES_PER_SECOND: u64 = 64 * 1024;
 pub(crate) struct Service(ApiState);
 
 pub(crate) fn service(state: ApiState) -> TransportServer<Service> {
-    TransportServer::new(Service(state)).max_decoding_message_size(FRAME_LIMIT)
+    TransportServer::new(Service(state)).max_decoding_message_size(BATCH_LIMIT)
 }
 
 #[tonic::async_trait]
@@ -348,7 +348,7 @@ async fn run_flow(
         url,
         traffic,
     } = link;
-    let mut client = TransportClient::new(channel.clone()).max_encoding_message_size(FRAME_LIMIT);
+    let mut client = TransportClient::new(channel.clone()).max_encoding_message_size(BATCH_LIMIT);
     let (batches, stream) = mpsc::channel::<Batch>(WINDOW);
     // The request stream records each batch that it takes, so the sender sees the progress of a
     // probe behind other batches even while new batches refill the channel.
@@ -412,8 +412,12 @@ async fn run_flow(
                         break;
                     }
                     let size = message.encoded_len();
-                    ensure!(size + 16 <= FRAME_LIMIT, "peer frame is too large");
-                    // Each message fits a frame alone, but two large ones together may not. The
+                    if size + 16 > BATCH_LIMIT {
+                        // The unfinished batch and this message also count as lost.
+                        sent_messages += count + 1;
+                        anyhow::bail!("peer message is too large for a batch");
+                    }
+                    // Each message fits a batch alone, but two large ones together may not. The
                     // next batch takes a message that would pass the target.
                     if count > 0 && bytes + size > BATCH_BYTES {
                         carry = Some(message);

@@ -7,7 +7,7 @@ use std::time::Duration;
 use prometheus::{exponential_buckets, Histogram, HistogramOpts};
 
 const RTT_NAME: &str = "etcd_network_peer_round_trip_time_seconds";
-const RTT_HELP: &str = "Time from a sampled Raft frame to its transport receipt.";
+const RTT_HELP: &str = "Time from a sampled Raft batch to its transport receipt.";
 
 #[derive(Default)]
 pub(crate) struct PeerTraffic {

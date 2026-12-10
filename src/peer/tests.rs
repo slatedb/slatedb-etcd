@@ -168,7 +168,7 @@ async fn receiver_pipelines_with_count_bytes_and_ordered_receipt_limits() {
     for (payload_bytes, window) in [(0, WINDOW), (3 * 1024 * 1024, 6)] {
         let (address, mut received, server) = server().await;
         let channel = crate::tls::Transport::default().channel(&address).unwrap();
-        let mut client = TransportClient::new(channel).max_encoding_message_size(FRAME_LIMIT);
+        let mut client = TransportClient::new(channel).max_encoding_message_size(BATCH_LIMIT);
         let mut message = message(false);
         message.context = vec![0; payload_bytes];
         let batches: Vec<_> = (1..=window + 1)
@@ -625,6 +625,36 @@ async fn flow_refused_batch_fails_the_stream_and_reconnects() {
     let _ = server.await;
 }
 
+#[tokio::test]
+async fn flow_counts_the_unfinished_batch_when_a_message_is_too_large() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(4);
+    let (events, mut completed) = mpsc::channel(4);
+    let traffic = std::sync::Arc::new(crate::metrics::PeerTraffic::default());
+    let sender = tokio::spawn(transport(
+        2,
+        address,
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        traffic.clone(),
+    ));
+    messages.send(message(false)).await.unwrap();
+    batch(&mut received).await.1.send(Ok(())).unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    messages.try_send(message(false)).unwrap();
+    messages.try_send(message(false)).unwrap();
+    messages.try_send(append(BATCH_LIMIT)).unwrap();
+    messages.try_send(message(false)).unwrap();
+
+    assert_eq!(network_result(&mut completed).await, (false, false));
+    assert_eq!(traffic.failures(), 4);
+    drop(messages);
+    sender.await.unwrap();
+    server.abort();
+}
+
 /// The receiver refuses a stream without the cluster ID, checks the batch sequence, refuses an
 /// empty batch that asks for nothing, and confirms an empty batch that asks for a Receipt.
 #[tokio::test]
@@ -704,7 +734,7 @@ fn append(bytes: usize) -> Message {
     }
 }
 
-/// Two messages that each fit a frame, but not together, leave in two batches of one stream.
+/// Two messages that each fit a batch, but not together, leave in two batches of one stream.
 #[tokio::test]
 async fn flow_keeps_large_messages_in_separate_batches() {
     let (address, mut received, server) = server().await;
