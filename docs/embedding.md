@@ -106,6 +106,8 @@ They share one process failure domain. Use separate processes or machines for fa
 
 `Server::raft_state` returns a `tokio::sync::watch::Receiver<RaftState>`.
 `RaftState` holds the member ID, leader ID, term, applied index, and learner and leader flags.
+The first value comes from the recovered Raft state, before `Server::start` returns.
+It holds the recovered term and applied index, and no leader. A joining member is a learner.
 The Raft owner publishes a new value after each change, at the end of an event batch.
 The term in a sequence of values never decreases. A learner is never the leader.
 

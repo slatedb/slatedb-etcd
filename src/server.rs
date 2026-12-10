@@ -96,6 +96,9 @@ pub struct ServerConfig {
     /// Tests: the retries of each store call of the shared writer. See `Source::writer_retries`.
     #[cfg(test)]
     pub(crate) writer_retries: Option<u32>,
+    /// Tests: the Raft loop starts only when this switch is false.
+    #[cfg(test)]
+    pub(crate) hold_raft_loop: Option<watch::Receiver<bool>>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -165,6 +168,8 @@ impl ServerConfig {
             manual_compaction: false,
             #[cfg(test)]
             writer_retries: None,
+            #[cfg(test)]
+            hold_raft_loop: None,
         }
     }
 }
@@ -454,7 +459,18 @@ impl Server {
                 stopped(stop.subscribe()),
             ));
         }
-        tasks.spawn(node.run_until(receiver, peer_receiver, stopped(stop.subscribe())));
+        let run = node.run_until(receiver, peer_receiver, stopped(stop.subscribe()));
+        #[cfg(test)]
+        let run = {
+            let hold = config.hold_raft_loop.clone();
+            async move {
+                if let Some(mut hold) = hold {
+                    let _ = hold.wait_for(|held| !*held).await;
+                }
+                run.await
+            }
+        };
+        tasks.spawn(run);
         tasks.spawn(crate::tls::serve_until(
             listener,
             client_app,
@@ -636,3 +652,6 @@ fn resolve_port(address: &mut String, listener: SocketAddr) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod raft_state_tests;

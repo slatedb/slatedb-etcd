@@ -667,6 +667,9 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
+        // The recovered term, applied index, and membership, before any receiver exists. The
+        // leader is unknown until the Raft loop runs.
+        node.publish_raft_state();
         Ok(node)
     }
 
