@@ -161,6 +161,34 @@ pub struct HealthView {
     pub learner: bool,
 }
 
+/// The Raft role of a member, as its Raft owner last published it. See `Server::raft_state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaftState {
+    /// This member.
+    pub id: u64,
+    /// The leader that this member knows in `term`, or 0 when it knows none.
+    pub leader_id: u64,
+    /// The Raft term of this member. It never decreases.
+    pub term: u64,
+    /// The last log index that this member applied to its state.
+    pub applied_index: u64,
+    /// The member is a learner, or its applied membership does not list it, as a joining
+    /// member before its first snapshot.
+    pub is_learner: bool,
+    /// This member is the leader of `term`. A learner is never the leader.
+    pub is_leader: bool,
+}
+
+impl RaftState {
+    /// The term of this member's leadership, or `None` when it is not the leader.
+    ///
+    /// A member can lose and regain leadership between two observations. Key leader work on
+    /// this value, not on `is_leader`: a new term invalidates the work of an earlier term.
+    pub fn leader_term(&self) -> Option<u64> {
+        self.is_leader.then_some(self.term)
+    }
+}
+
 /// A metrics scrape asks the event loop for a sample.
 impl From<oneshot::Sender<crate::metrics::Sample>> for Event {
     fn from(response: oneshot::Sender<crate::metrics::Sample>) -> Self {
@@ -280,6 +308,8 @@ pub struct Node {
     /// The cluster and the shared store that this member names on its peer traffic.
     peer: crate::peer::Identity,
     last_observed_leader: u64,
+    /// The last published Raft role. See `publish_raft_state`.
+    raft_state: tokio::sync::watch::Sender<RaftState>,
     watch_feed: watch::Publisher,
     forwarding: forwarding::Publisher,
     compaction: compaction::Flush,
@@ -579,6 +609,11 @@ impl Node {
             hold_compact_steps: false,
             metrics,
             last_observed_leader: 0,
+            raft_state: tokio::sync::watch::channel(RaftState {
+                id: options.id,
+                ..RaftState::default()
+            })
+            .0,
             watch_feed: watch::Publisher::new(crate::watch::FeedState {
                 view: applied.read.clone(),
                 header: ResponseHeader::default(),
@@ -635,6 +670,9 @@ impl Node {
         // A request can arrive before the first apply or tick. The log cache must already know
         // the base to judge the record. See `Cache::has_image`.
         node.note_base();
+        // The recovered term, applied index, and membership, before any receiver exists. The
+        // leader is unknown until the Raft loop runs.
+        node.publish_raft_state();
         Ok(node)
     }
 
@@ -727,6 +765,32 @@ impl Node {
         self.worker.hold()
     }
 
+    /// Subscribe to the Raft role of this member. See `Server::raft_state`.
+    pub(crate) fn raft_state(&self) -> tokio::sync::watch::Receiver<RaftState> {
+        self.raft_state.subscribe()
+    }
+
+    /// Publish the Raft role when it changed. The owner calls this after each event batch, so
+    /// a receiver sees every term at its end, but not each intermediate value.
+    fn publish_raft_state(&self) {
+        let state = RaftState {
+            id: self.options.id,
+            leader_id: self.raw.raft.leader_id,
+            term: self.raw.raft.term,
+            applied_index: self.state.applied,
+            is_learner: self
+                .state
+                .members
+                .members
+                .get(&self.options.id)
+                .is_none_or(|member| member.is_learner),
+            is_leader: self.raw.raft.state == StateRole::Leader,
+        };
+        if *self.raft_state.borrow() != state {
+            self.raft_state.send_replace(state);
+        }
+    }
+
     /// Run with no peer queue. Peer frames can still come through `events`.
     pub async fn run(self, events: mpsc::Receiver<Event>) -> Result<()> {
         let (_, peers) = mpsc::channel(1);
@@ -780,6 +844,7 @@ impl Node {
         );
         self.check_replica()?;
         self.campaign_alone()?;
+        self.publish_raft_state();
         loop {
             let mut step_responses = vec![];
             tokio::select! {
@@ -852,6 +917,7 @@ impl Node {
                     leader = role.2, "Raft state changed");
                 old_role = role;
             }
+            self.publish_raft_state();
             self.finish_checkpoint_waiters()?;
         }
     }

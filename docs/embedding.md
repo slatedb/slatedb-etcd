@@ -104,6 +104,41 @@ See [configuration](configuration.md), [administration](administration.md), and
 Multiple members can run in one process with separate directories and ports.
 They share one process failure domain. Use separate processes or machines for failure isolation.
 
+## Follow the Raft role
+
+`Server::raft_state` returns a `tokio::sync::watch::Receiver<RaftState>`.
+`RaftState` holds the member ID, leader ID, term, applied index, and learner and leader flags.
+The first value comes from the recovered Raft state, before `Server::start` returns.
+It holds the recovered term and applied index, and no leader. A joining member is a learner.
+The Raft owner publishes a new value after each change, at the end of an event batch.
+The term in a sequence of values never decreases. A learner is never the leader.
+
+A watch keeps only the latest value. A slow receiver can miss an intermediate leader or term.
+A member can lose and regain leadership between two reads, so `is_leader` can stay true.
+Key leader work on `RaftState::leader_term`, and stop the work of an earlier term:
+
+```rust
+let mut states = server.raft_state();
+let mut leading = None;
+loop {
+    let term = states.borrow_and_update().leader_term();
+    if term != leading {
+        stop_leader_work(leading); // The work of an earlier term is no longer valid.
+        if let Some(term) = term {
+            start_leader_work(term);
+        }
+        leading = term;
+    }
+    if states.changed().await.is_err() {
+        break; // The member stopped.
+    }
+}
+```
+
+`Server::move_leader(target)` transfers leadership to the voter `target`, like etcd's
+Maintenance MoveLeader. The local member must be the leader. The call has root permission.
+It returns when the target leads, or fails after 10 seconds.
+
 ## Integrate clients
 
 Rust callers can use the generated Tonic clients in `proto::etcdserverpb`.

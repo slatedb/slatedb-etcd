@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::{router, ApiState};
 use crate::grpc::app::{App, HostGrpc, Listener};
+pub use crate::node::RaftState;
 use crate::node::{Event, LogMemory, Node, NodeOptions};
 use crate::proto::etcdserverpb::{request_op, RangeRequest, RequestOp};
 
@@ -166,6 +167,9 @@ pub struct ServerConfig {
     /// Tests: the retries of each store call of the shared writer. See `Source::writer_retries`.
     #[cfg(test)]
     pub(crate) writer_retries: Option<u32>,
+    /// Tests: the Raft loop starts only when this switch is false.
+    #[cfg(test)]
+    pub(crate) hold_raft_loop: Option<watch::Receiver<bool>>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -237,6 +241,8 @@ impl ServerConfig {
             manual_compaction: false,
             #[cfg(test)]
             writer_retries: None,
+            #[cfg(test)]
+            hold_raft_loop: None,
         }
     }
 }
@@ -249,6 +255,7 @@ pub struct Server {
     config: ServerConfig,
     events: mpsc::Sender<Event>,
     stop: watch::Sender<bool>,
+    raft_state: watch::Receiver<RaftState>,
     task: Option<JoinHandle<Result<()>>>,
     /// Tests: the switch that holds apply. See `Node::apply_hold`.
     #[cfg(test)]
@@ -470,6 +477,7 @@ impl Server {
         };
         #[cfg(test)]
         let apply_hold = node.apply_hold();
+        let raft_state = node.raft_state();
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
@@ -539,7 +547,18 @@ impl Server {
                 stopped(stop.subscribe()),
             ));
         }
-        tasks.spawn(node.run_until(receiver, peer_receiver, stopped(stop.subscribe())));
+        let run = node.run_until(receiver, peer_receiver, stopped(stop.subscribe()));
+        #[cfg(test)]
+        let run = {
+            let hold = config.hold_raft_loop.clone();
+            async move {
+                if let Some(mut hold) = hold {
+                    let _ = hold.wait_for(|held| !*held).await;
+                }
+                run.await
+            }
+        };
+        tasks.spawn(run);
         tasks.spawn(crate::tls::serve_until(
             listener,
             client_app,
@@ -568,6 +587,7 @@ impl Server {
             config,
             events,
             stop,
+            raft_state,
             task: Some(task),
             #[cfg(test)]
             apply_hold,
@@ -641,6 +661,45 @@ impl Server {
         .context("server readiness timed out")?
     }
 
+    /// Watch the Raft role of this member: its leader, term, applied index, and learner state.
+    ///
+    /// The Raft owner publishes each change after it handles a batch of events. A watch keeps
+    /// only the latest value, so a slow receiver can miss an intermediate leader or term. Key
+    /// leader work on `RaftState::leader_term`. The sender closes when the member stops.
+    pub fn raft_state(&self) -> watch::Receiver<RaftState> {
+        self.raft_state.clone()
+    }
+
+    /// Transfer the leadership of this member to the voter `target`, like etcd's Maintenance
+    /// MoveLeader. This member must be the leader. The call has root permission.
+    ///
+    /// It returns when `target` leads, or fails after 10 seconds. A target equal to this leader
+    /// succeeds at once.
+    pub async fn move_leader(&self, target: u64) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let root = crate::auth::Credentials {
+            user: Some("root".into()),
+            ..Default::default()
+        };
+        let request = Event::Maintenance(crate::maintenance::Command::MoveLeader(target), tx);
+        self.events
+            .send(Event::Authenticated(root, Box::new(request)))
+            .await
+            .context("server stopped")?;
+        let value = rx
+            .await
+            .context("server stopped")?
+            .map_err(|error| match error.leader_id {
+                0 => anyhow::anyhow!("{}", error.error),
+                leader => anyhow::anyhow!("{}: the leader is {leader}", error.error),
+            })?;
+        let outcome: crate::mvcc::Outcome<serde_json::Value> = serde_json::from_value(value)?;
+        outcome
+            .result
+            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("{}", error.message))
+    }
+
     /// Wait for termination and return any server failure. Cancellation leaves the handle usable.
     pub async fn wait(&mut self) -> Result<()> {
         let result = self
@@ -681,3 +740,6 @@ fn resolve_port(address: &mut String, listener: SocketAddr) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod raft_state_tests;
