@@ -647,6 +647,7 @@ async fn every_entry_kind_matches_in_a_shared_cluster() {
     let publish = C::Publish {
         id: follower,
         client_urls: vec![url.clone()],
+        name: None,
     };
     sim.commit(cluster("publish", publish)).await;
     let member = &sim.nodes[&leader].state.members.members[&follower];
