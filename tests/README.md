@@ -105,7 +105,7 @@ reference at the same index. The simulated writer compacts only on request, so G
 same SSTs on every replay. Each run writes `shared-seed-N.json`.
 `shared_store_schedules_with_skewed_clocks` runs the same schedules with skewed wall clocks. A
 member runs up to one hour ahead or behind, and SlateDB must refuse no writer time.
-`SLATEDB_DST_CLOCK_SEEDS`, default `4,8`, selects its seeds. The default seeds reach each skewed
+`SLATEDB_DST_CLOCK_SEEDS`, default `1,4,8`, selects its seeds. The default seeds reach each skewed
 case: a stored time ahead, a writer open behind it, and GC after a clock step ahead.
 The scheduler controls disk execution, completion delivery, and apply jobs.
 A 1 KiB cache forces asynchronous reads. Each schedule checks all four log pool limits.
