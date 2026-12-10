@@ -83,6 +83,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `client_peers` | Map member IDs to their advertised client URLs. |
 | `client_tls`, `peer_tls` | Set certificate, key, and trusted CA paths. |
 | `allow_remote` | Require separate listeners and mutual client and peer TLS for remote hosts. |
+| `allow_insecure_remote` | Permit remote hosts without TLS. It excludes `allow_remote`. |
 | `object_store` | Set `object::Config::S3`. Every member needs an object store. |
 | `log_memory`, `quota_bytes` | Set separate log budgets and the logical data quota. |
 | `snapshot_every` | Set the automatic checkpoint interval. Zero disables it. |
@@ -93,6 +94,11 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `view_max_age` | Set the age of the oldest unflushed write that starts a checkpoint. |
 | `strict_reconfiguration` | Enable quorum health checks for membership changes. |
 | `max_learners` | Most learners that a member add can leave; 1 by default, as in etcd. |
+
+`allow_insecure_remote` permits remote listeners, peer URLs, and client URLs without TLS.
+Use it only on a network that the host protects, such as a private network or a service mesh.
+Any host that can reach a plaintext listener can send Raft messages and use the etcd API.
+The CLI has no flag for it.
 
 Start all initial members before waiting for readiness.
 A three-voter group needs two available voters.

@@ -561,3 +561,111 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
     assert_eq!((reply.count, reply.kvs.len(), reply.more), (72, 72, false));
     assert!(reply.kvs.iter().all(|kv| kv.value == value));
 }
+
+/// A local address that is not loopback: the source address of the default route. A listener on
+/// it is remote, but the test traffic stays on this host. UDP connect sends no packet.
+fn remote_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Remote plaintext listeners and URLs need `allow_insecure_remote`. It excludes `allow_remote`,
+/// and startup checks it before it opens storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plaintext_remote_addresses_need_the_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = common::single_node(dir.path().join("member"));
+    let any: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
+    let remote_url = "http://192.0.2.1:2380".to_owned();
+    let mut cases: Vec<(ServerConfig, &str)> = vec![];
+    let mut config = base.clone();
+    config.listen = any;
+    cases.push((config, "remote listeners require"));
+    let mut config = base.clone();
+    config.peer_listen = Some(any);
+    cases.push((config, "remote peer listeners require"));
+    let mut config = base.clone();
+    config.peers.insert(2, remote_url.clone());
+    cases.push((config, "remote URLs require"));
+    let mut config = base.clone();
+    config.client_peers.insert(2, remote_url.clone());
+    cases.push((config, "remote URLs require"));
+    let mut config = base.clone();
+    config.listen_metrics_urls = vec!["http://0.0.0.0:0".into()];
+    cases.push((config, "remote URLs require"));
+    let mut config = base.clone();
+    config.allow_remote = true;
+    config.allow_insecure_remote = true;
+    cases.push((config, "excludes allow_insecure_remote"));
+    for (config, expected) in cases {
+        let error = Server::start(config).await.err().unwrap();
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+    assert!(!dir.path().join("member").exists());
+
+    // The opt-in accepts each remote address. The member serves on all interfaces.
+    let mut config = base;
+    config.allow_insecure_remote = true;
+    config.listen = any;
+    config.peer_listen = Some(any);
+    config.listen_metrics_urls = vec!["http://0.0.0.0:0".into()];
+    let server = Server::start(config).await.unwrap();
+    ready(&server).await;
+    put(&server, b"remote", b"plaintext").await;
+    assert_eq!(get(&server, b"remote").await, b"plaintext");
+    assert!(server.client_url().starts_with("http://0.0.0.0:"));
+    server.shutdown().await.unwrap();
+}
+
+/// Three members bind a non-loopback address and talk plaintext gRPC on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_members_serve_on_a_plaintext_remote_address() {
+    let Some(ip) = remote_ip() else {
+        eprintln!("skipped: this host has no non-loopback address");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut reservations = vec![];
+    let mut peers = BTreeMap::new();
+    for id in 1..=3u64 {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        peers.insert(id, format!("http://{address}"));
+        reservations.push((id, address, listener));
+    }
+    let mut configs = vec![];
+    for (id, address, _) in &reservations {
+        let mut config = common::single_node(dir.path().join(id.to_string()));
+        config.id = *id;
+        config.listen = *address;
+        config.peers = peers.clone();
+        config.client_peers = peers.clone();
+        config.object_store = common::object_store(&dir.path().join("cluster"));
+        configs.push(config);
+    }
+    // Without the opt-in, each member refuses the remote address.
+    let error = Server::start(configs[0].clone()).await.err().unwrap();
+    assert!(
+        error.to_string().contains("allow_insecure_remote"),
+        "{error:#}"
+    );
+    drop(reservations);
+    let mut servers = vec![];
+    for mut config in configs {
+        config.allow_insecure_remote = true;
+        servers.push(Server::start(config).await.unwrap());
+    }
+    for server in &servers {
+        ready(server).await;
+        assert!(!server.client_addr().ip().is_loopback());
+    }
+    put(&servers[0], b"remote", b"cluster").await;
+    for server in &servers {
+        assert_eq!(get(server, b"remote").await, b"cluster");
+    }
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}

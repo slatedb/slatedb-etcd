@@ -41,6 +41,10 @@ pub struct ServerConfig {
     pub peers: BTreeMap<u64, String>,
     pub client_peers: BTreeMap<u64, String>,
     pub allow_remote: bool,
+    /// Permit remote listeners, peer URLs, and client URLs without TLS. Off by default. The host
+    /// must protect the network, for example with a private network or a service mesh. It
+    /// excludes `allow_remote`, which requires mutual TLS.
+    pub allow_insecure_remote: bool,
     pub client_tls: crate::tls::Options,
     pub peer_tls: crate::tls::Options,
     pub object_store: crate::object::Config,
@@ -133,6 +137,7 @@ impl ServerConfig {
             peers: BTreeMap::from([(1, address.into())]),
             client_peers: BTreeMap::from([(1, address.into())]),
             allow_remote: false,
+            allow_insecure_remote: false,
             client_tls: crate::tls::Options::default(),
             peer_tls: crate::tls::Options::default(),
             object_store,
@@ -237,6 +242,10 @@ impl Server {
             !peer_secure || peer_options.client_auth || peer_auto,
             "peer TLS requires mutual authentication"
         );
+        ensure!(
+            !(config.allow_remote && config.allow_insecure_remote),
+            "allow_remote requires mutual TLS and excludes allow_insecure_remote"
+        );
         if config.allow_remote {
             ensure!(
                 config.peer_listen.is_some()
@@ -247,19 +256,20 @@ impl Server {
                 "remote mode requires separate listeners and mutual client and peer TLS"
             );
         }
+        let remote = config.allow_remote || config.allow_insecure_remote;
         ensure!(
-            config.allow_remote || config.listen.ip().is_loopback(),
-            "remote listeners require allow_remote"
+            remote || config.listen.ip().is_loopback(),
+            "remote listeners require allow_remote or allow_insecure_remote"
         );
         ensure!(
-            config.allow_remote || peer_address.ip().is_loopback(),
-            "remote peer listeners require allow_remote"
+            remote || peer_address.ip().is_loopback(),
+            "remote peer listeners require allow_remote or allow_insecure_remote"
         );
         for address in config.peers.values() {
-            crate::tls::validate_url(address, config.allow_remote, peer_secure)?;
+            crate::tls::validate_url(address, remote, peer_secure)?;
         }
         for address in config.client_peers.values() {
-            crate::tls::validate_url(address, config.allow_remote, client_secure)?;
+            crate::tls::validate_url(address, remote, client_secure)?;
         }
         ensure!(
             !config.allow_remote
@@ -279,7 +289,7 @@ impl Server {
         let mut metrics_listeners = Vec::with_capacity(config.listen_metrics_urls.len());
         for address in &mut config.listen_metrics_urls {
             let url = reqwest::Url::parse(address)?;
-            crate::tls::validate_url(address, config.allow_remote, false)?;
+            crate::tls::validate_url(address, remote, false)?;
             let secure = url.scheme() == "https";
             ensure!(
                 !secure || client_secure,
@@ -295,7 +305,9 @@ impl Server {
             let listener = TcpListener::bind((host, port)).await?;
             let bound = listener.local_addr()?;
             ensure!(
-                bound.ip().is_loopback() || (config.allow_remote && secure),
+                bound.ip().is_loopback()
+                    || (config.allow_remote && secure)
+                    || config.allow_insecure_remote,
                 "remote metrics require remote mode and client TLS"
             );
             *address = format!("{}://{bound}", url.scheme());
