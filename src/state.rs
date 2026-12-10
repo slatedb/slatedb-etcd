@@ -138,6 +138,45 @@ impl Default for StateCache {
     }
 }
 
+/// The smallest automatic metadata budget: the fixed default before it scaled.
+const META_CACHE_MIN: u64 = 64 * 1024 * 1024;
+/// The largest automatic metadata budget.
+const META_CACHE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The default budget for SST indexes, filters, and stats: 1/16 of the memory that this process
+/// may use, between 64 MiB and 4 GiB.
+///
+/// SST metadata is about 1.5-2% of SST data. A point read that misses the metadata cache reads
+/// the whole index of its SST, about 1 MB for a 64 MiB SST, so a budget below the metadata makes
+/// cold reads expensive. The cache fills as SSTs are written and read, and it keeps the metadata of
+/// SSTs that compaction replaced until it evicts them, so it can reach the bound even when the live
+/// data is small. With 16 GiB, the bound is 1 GiB, enough for about 50 GiB of SST data.
+pub fn auto_meta_cache_bytes() -> u64 {
+    meta_cache_bytes_for(memory_limit())
+}
+
+fn meta_cache_bytes_for(limit: Option<u64>) -> u64 {
+    limit.map_or(META_CACHE_MIN, |limit| {
+        (limit / 16).clamp(META_CACHE_MIN, META_CACHE_MAX)
+    })
+}
+
+/// The memory this process may use: the memory limit of its cgroup, as `sysinfo` reads it at the
+/// cgroup root that the process sees, else the host memory. A container sees its own cgroup there.
+/// A limit on a systemd unit or slice of the host is not seen; set `--state-meta-cache-bytes`.
+fn memory_limit() -> Option<u64> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    // `cgroup_limits` panics without the host memory.
+    if system.total_memory() == 0 {
+        return None;
+    }
+    let limit = system
+        .cgroup_limits()
+        .map_or(system.total_memory(), |cgroup| cgroup.total_memory);
+    Some(limit)
+}
+
 impl StateCache {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -202,13 +241,37 @@ fn block_cache_policy() -> slatedb::BlockCachePolicy {
     slatedb::BlockCachePolicy::default().with_flush_targets(&flush_targets())
 }
 
+/// Retries of each object store call of a reader. A base read fails soon, and apply retries it
+/// with its own backoff.
+const READER_STORE_RETRIES: u32 = 3;
+
+/// Retries of each object store call of the shared writer, its compactor, and its collector.
+/// SlateDB waits from 100 ms up to 1 s between them and adds up to 100% jitter, so they take
+/// about 28 to 55 s plus the time of the calls. A writer thus outlives a store outage of some
+/// seconds and keeps its memtables. A failed background task closes the `Db`, and a new writer
+/// must write the overlay batches again. The step watchdog still ends a writer whose due work
+/// makes no progress for `STALL` (30 s), whichever comes first.
+pub(crate) const WRITER_STORE_RETRIES: u32 = 30;
+
+/// L0 SSTs, in total and over any key, at which the writer stops writing memtables to L0.
+///
+/// SlateDB defaults to 8 for both. Each L0 SST of this state holds keys from the whole key
+/// space, so the per-key count equals the total. With large values the writer fills 8 L0 SSTs
+/// while a sorted-run merge holds the disk. The memtables then wait, and so does the next view
+/// checkpoint. Client writes wait at the overlay limit until that checkpoint, and fail after the
+/// request timeout (#210). A higher limit lets the uploads go on during the merge. A read then
+/// checks the filters of up to this many L0 SSTs.
+const L0_MAX_SSTS: usize = 24;
+
 /// SlateDB settings for the state machine.
 pub(crate) fn slatedb_settings() -> Settings {
     let mut settings = Settings {
         wal_enabled: false,
         flush_interval: None,
-        object_store_max_retries: Some(3),
+        object_store_max_retries: Some(READER_STORE_RETRIES),
         manifest_poll_interval: Duration::from_millis(100),
+        l0_max_ssts: L0_MAX_SSTS,
+        l0_max_ssts_per_key: L0_MAX_SSTS,
         ..Settings::default()
     };
     // Frequent checkpoints need prompt L0 compaction and manifest refreshes.
@@ -616,3 +679,22 @@ fn data_key(key: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod meta_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_meta_cache_default_is_a_bounded_sixteenth_of_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(meta_cache_bytes_for(None), META_CACHE_MIN);
+        assert_eq!(
+            meta_cache_bytes_for(Some(512 * 1024 * 1024)),
+            META_CACHE_MIN
+        );
+        assert_eq!(meta_cache_bytes_for(Some(16 * GIB)), GIB);
+        assert_eq!(meta_cache_bytes_for(Some(32 * GIB)), 2 * GIB);
+        assert_eq!(meta_cache_bytes_for(Some(256 * GIB)), META_CACHE_MAX);
+        assert!(auto_meta_cache_bytes() >= META_CACHE_MIN);
+    }
+}

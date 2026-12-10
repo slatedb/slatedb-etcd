@@ -6,7 +6,7 @@ use super::super::tests::{eventually, new_writer, shared_config, status};
 use super::*;
 use crate::object::faults::{
     FaultStore, CORRUPT_MANIFEST, DELAY_SHARED, FAIL_PUT, FAIL_STATE_PUT, PAUSE_PUT,
-    STALL_BOOTSTRAP_READ, STALL_MANIFEST_READ, STALL_STATE_PUT,
+    STALL_BOOTSTRAP_READ, STALL_MANIFEST_READ, STALL_STATE_PUT, STATE_OUTAGE,
 };
 use crate::proto::etcdserverpb::{
     kv_client::KvClient, maintenance_client::MaintenanceClient, MoveLeaderRequest, PutRequest,
@@ -49,7 +49,7 @@ fn the_backoff_doubles_to_its_cap_and_a_publication_ends_the_mark() {
     let delays: Vec<_> = (0..7)
         .map(|_| task.failed(Fault::Unavailable, "throttled"))
         .collect();
-    assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs));
+    assert_eq!(delays, [1, 2, 4, 5, 5, 5, 5].map(Duration::from_secs));
     assert!(health.handoff_due());
     // A writer that opens again is not down. The count stays until a publication.
     task.opened();
@@ -539,6 +539,24 @@ impl Leader {
 
 fn clock() -> Clock {
     Clock::system(None)
+}
+
+/// A store outage shorter than the writer's retries causes no writer fault: the writer keeps its
+/// memtables and flushes them when the store recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_retries_through_a_short_store_outage() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock()).await;
+    leader.lead(2);
+    let index = leader.put("k-before").await;
+    leader.covered(index, Duration::from_secs(10)).await;
+    faults.set(STATE_OUTAGE);
+    let index = leader.put("k-outage").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    faults.set(0);
+    leader.covered(index, Duration::from_secs(20)).await;
+    assert_eq!(leader.writer().health().total(), 0);
+    leader.close().await;
 }
 
 /// Item 1 of the review: the publication of a Defragment fails, and the writer opens again.
@@ -1999,7 +2017,78 @@ async fn a_hung_upload_restarts_the_writer_within_the_bound() {
     server.shutdown().await.unwrap();
 }
 
-/// Liveness (a): one voter whose writes fail for more than 70 s, past the 30 s backoff cap.
+/// The reads of a new checkpoint fail with storage errors, more often than a base reader
+/// retries. The publisher retries them, so the writer stays up and publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_publisher_retries_the_reads_of_its_new_checkpoint() {
+    let mut leader = Leader::open(
+        Arc::new(InMemory::new()),
+        Duration::from_millis(100),
+        clock(),
+    )
+    .await;
+    leader.lead(2);
+    let index = leader.put("k-before").await;
+    leader.covered(index, Duration::from_secs(10)).await;
+    let source = leader.handles.source.clone();
+    let failures = [&source.unavailable_opens, &source.unavailable_member_reads];
+    for left in failures {
+        left.store(5, std::sync::atomic::Ordering::Relaxed);
+    }
+    let index = leader.put("k-later").await;
+    leader.covered(index, Duration::from_secs(20)).await;
+    for left in failures {
+        assert_eq!(left.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    assert_eq!(leader.writer().health().total(), 0);
+    leader.close().await;
+}
+
+/// An outage of every read, list, and put of the shared database that outlasts the writer's
+/// retries, so the writer fails. The writes that the member acks in the outage stay in the Raft
+/// log and the overlay. After the store recovers, a writer publishes them, and both read kinds
+/// return them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_outage_past_the_retries_ends_in_a_publication() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = shared_config(dir.path(), &faults);
+    // One retry in place of 30, so a store call fails at once and not after the watchdog.
+    config.writer_retries = Some(1);
+    let server = Server::start(config).await.unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    eventually("the first checkpoint", async || {
+        status(&server).await["shared_state"]["applied_view_checkpoints"].as_u64() > Some(0)
+    })
+    .await;
+    faults.set(STATE_OUTAGE);
+    let mut kv = KvClient::new(channel(&server).await);
+    kv.put(put("k-early", "v")).await.unwrap();
+    // A fault and no stall: the writer used up its retries before the watchdog.
+    until("a writer fault", Duration::from_secs(15), async || {
+        health(&status(&server).await)["faults"].as_u64() > Some(0)
+    })
+    .await;
+    kv.put(put("k-late", "v")).await.unwrap();
+    let failing = status(&server).await;
+    assert_eq!(health(&failing)["stalled"], false, "{failing}");
+    faults.set(0);
+    until(
+        "a publication after the outage",
+        Duration::from_secs(20),
+        async || {
+            let status = status(&server).await;
+            status["shared_state"]["overlay_bytes"] == 0 && health(&status)["marked"] == false
+        },
+    )
+    .await;
+    let expected = ["k-early", "k-late"].map(|key| (key.to_owned(), "v".to_owned()));
+    assert_eq!(keys(&server, true).await, expected);
+    assert_eq!(keys(&server, false).await, expected);
+    server.shutdown().await.unwrap();
+}
+
+/// Liveness (a): one voter whose writes fail for more than 70 s, past the backoff cap.
 /// After the store recovers, the writer publishes within one backoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_voter_publishes_within_a_backoff_after_a_long_outage() {
@@ -2019,7 +2108,7 @@ async fn one_voter_publishes_within_a_backoff_after_a_long_outage() {
     tokio::time::sleep(Duration::from_secs(75)).await;
     let failing = status(&server).await;
     assert!(health(&failing)["consecutive_failures"].as_u64() >= Some(6));
-    // The 30 s waits of the backoff are no stall.
+    // The waits of the backoff are no stall.
     assert_eq!(health(&failing)["stalled"], false);
     assert_eq!(
         health(&failing)["faults"],
@@ -2054,7 +2143,7 @@ async fn the_last_leader_publishes_within_a_backoff_after_a_long_outage() {
     let failing = status(cluster.member(last)).await;
     let failures = health(&failing)["consecutive_failures"].as_u64();
     assert!(failures >= Some(6), "{failures:?}");
-    // The 30 s waits of the backoff are no stall.
+    // The waits of the backoff are no stall.
     assert_eq!(health(&failing)["stalled"], false);
     // The store recovers with the latency of S3, so each step spans several ticks.
     for id in 1..=3 {

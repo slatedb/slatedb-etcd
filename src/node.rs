@@ -675,6 +675,7 @@ impl Node {
         if self.raw.raft.prs().is_singleton()
             && self.raw.raft.promotable()
             && !self.installing()
+            && !self.lone_voter_writing()
             && self.raw.store().has_control_room()
         {
             self.raw.campaign()?;
@@ -711,6 +712,12 @@ impl Node {
             .source()
             .manual_compaction
             .store(manual, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests: see `Source::writer_retries`.
+    #[cfg(test)]
+    pub(crate) fn set_writer_retries(&self, retries: Option<u32>) {
+        *self.writer.source().writer_retries.lock().unwrap() = retries;
     }
 
     /// Tests: the switch that holds apply. While it is true, the apply worker starts no job

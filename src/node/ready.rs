@@ -23,8 +23,9 @@ impl Node {
                 );
             }
         }
-        // At a limit, the owner takes no Ready. Then a leader sends no heartbeat until the log
-        // worker completes the job that keeps the queue full.
+        self.send_heartbeats();
+        // At a limit, the owner takes no Ready until the log worker completes the job that keeps
+        // the queue full.
         while self.raw.has_ready() && self.log.takes_ready() {
             let mut ready = self.raw.ready();
             if let Some(state) = ready.ss() {
@@ -75,11 +76,12 @@ impl Node {
             self.log.join_queued_ready()?;
             // raft-rs permits leader replication before local persistence.
             self.send(early);
-            for (peer, snapshot) in self.links.take_failures() {
-                self.raw.report_unreachable(peer);
-                if snapshot {
-                    self.raw.report_snapshot(peer, SnapshotStatus::Failure);
-                }
+        }
+        // Heartbeats can fail to send while the owner takes no Ready.
+        for (peer, snapshot) in self.links.take_failures() {
+            self.raw.report_unreachable(peer);
+            if snapshot {
+                self.raw.report_snapshot(peer, SnapshotStatus::Failure);
             }
         }
         if !self.log.jobs_full() {

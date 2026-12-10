@@ -448,9 +448,14 @@ Slow reads share the FIFO disk worker with writes, but do not stop Raft ticks or
 The owner takes no Ready while the queue holds 64 jobs, 1024 Readys, 16 MiB of entries,
 deferred messages, and read contexts, or 64 MiB of snapshots. raft-rs keeps a 56-byte record for
 each Ready until `on_persist_ready`, so the Ready limit bounds that memory. Ready jobs alone do
-not fill the 64 job slots. At any limit, a leader sends no heartbeat until the log worker
-completes the job that fills the queue. One heartbeat Ready for each default 100 ms tick reaches
-the Ready limit in 102 seconds. Proposals and messages also make Readys, so the limit sets no time.
+not fill the 64 job slots. Proposals and messages make Readys, so the limit sets no time.
+Heartbeats and heartbeat responses leave before each Ready, also at a limit, and a follower's
+response does not wait for its write. They acknowledge no entry and no vote, as in etcd's Raft,
+so a slow fsync does not make the leader's quorum check step it down. While the owner takes no
+Ready, only the last queued probe for each follower stays. A member whose log worker has run one
+job for 10 seconds sends no heartbeat or heartbeat response, and a leader with other voters steps
+down in its term, so a member that can write takes the lead. A lone voter campaigns only once its
+log is durable, as raft-rs requires of a new leader.
 
 Each fetch carries a cache generation. Overwrite, compaction, and snapshot replacement advance it.
 The owner discards results from old generations before they can enter the cache.
@@ -785,8 +790,9 @@ marker, or when it has no count per row kind. A build with debug assertions also
 matching counter and compares the two. A release build uses a matching, complete counter.
 Snapshot replacement uses the same batch path.
 Snapshot import accepts only the current format, version 4.
-Each member caches immutable SST data in two weighted Moka caches. Each has 64 MiB by default.
-One holds data blocks. The other holds SST indexes, filters, and stats. A local disk cache holds
+Each member caches immutable SST data in two weighted Moka caches. One holds data blocks, 64 MiB
+by default. The other holds SST indexes, filters, and stats; the server sizes it from the memory
+limit (see [configuration](configuration.md)). A local disk cache holds
 SST parts.
 Moka admits an entry only if it is more frequent than all entries it would evict together.
 A shared cache full of 4 KiB blocks thus rejects every multi-MiB SST index.

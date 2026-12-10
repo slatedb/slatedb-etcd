@@ -22,8 +22,47 @@ impl Node {
                 .copied()
                 .collect();
         }
-        self.raw.tick();
+        if !self.lone_voter_writing() {
+            self.raw.tick();
+        }
+        // A lone voter would elect itself at once, before its write ends, so it stays.
+        if self.raw.raft.state == StateRole::Leader
+            && self.log_stalled()
+            && !self.raw.raft.prs().is_singleton()
+        {
+            // Append responses would keep a stalled leader in its quorum check, while its own
+            // write holds up every later Ready. Stepping down in its term changes no persisted
+            // state.
+            tracing::warn!(node = self.options.id, stall = ?self.stall_limit(),
+                "a log write is stalled; stepping down");
+            let term = self.raw.raft.term;
+            self.raw.raft.become_follower(term, raft::INVALID_ID);
+        }
         self.propose_term_start()
+    }
+
+    /// How long one log job may run before this member counts as stalled: `log::STALL`, or
+    /// the longest randomized election timeout if that is longer, so a stall never ends a
+    /// leadership that the election timeout would keep.
+    pub(super) fn stall_limit(&self) -> Duration {
+        let election =
+            self.options.raft_timing.tick() * 2 * self.raw.raft.election_timeout() as u32;
+        log::STALL.max(election)
+    }
+
+    fn log_stalled(&self) -> bool {
+        self.log.stalled(self.stall_limit())
+    }
+
+    /// This member is the only voter, does not lead, and has writes that are not durable. A lone
+    /// voter wins its own vote at once, and raft-rs starts a leader only on a durable log, so it
+    /// campaigns after its writes end. It can get here when a stalled leader steps down and a
+    /// membership change then removes the other voters.
+    pub(super) fn lone_voter_writing(&self) -> bool {
+        let raft = &self.raw.raft;
+        raft.state != StateRole::Leader
+            && raft.prs().is_singleton()
+            && raft.raft_log.persisted < raft.raft_log.last_index()
     }
 
     /// Stop a read replica that the membership lists as a voter. It must not vote or lead.
@@ -52,6 +91,36 @@ impl Node {
             tracing::warn!(%error, "cannot propose the term-start entries");
         }
         Ok(())
+    }
+
+    /// Send the heartbeats and heartbeat responses that Raft has queued, ahead of its next
+    /// Ready. They acknowledge no entry and no vote, so they need no log write, as in etcd's Raft.
+    /// In a Ready they would wait for room in the log queue, and a follower's responses also for
+    /// the write. Then a disk write longer than the election timeout would step the leader down
+    /// in its quorum check. A member whose log worker is stalled sends none: it cannot keep up,
+    /// and each response would let the leader resend its probe. See `stall_limit`.
+    pub(super) fn send_heartbeats(&mut self) {
+        let mut messages = std::mem::take(&mut self.raw.raft.msgs);
+        // While the owner takes no Ready, each heartbeat response queues the probe of its
+        // follower again. A later probe with the same start holds the earlier one's entries and
+        // a commit index at least as high, so only the last one stays.
+        let mut probes = std::collections::HashSet::new();
+        messages.reverse();
+        messages.retain(|message| {
+            message.get_msg_type() != MessageType::MsgAppend
+                || probes.insert((message.to, message.term, message.index, message.log_term))
+        });
+        messages.reverse();
+        let (beats, rest) = messages.into_iter().partition(|message| {
+            matches!(
+                message.get_msg_type(),
+                MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+            )
+        });
+        self.raw.raft.msgs = rest;
+        if !self.log_stalled() {
+            self.send(beats);
+        }
     }
 
     /// Return true when this member leads.

@@ -99,9 +99,14 @@ It does not simulate lease expiry time.
 `--seeds`, default `1,2,3`, selects the shared state schedules. Three members share one
 in-memory object store, and the simulation drives the leader writer one step at a time. The
 schedules stop members between writer steps, open late writers, fail SST writes, partition a
-member, and run retention and GC. After every step each member's view must equal an apply-only
+member, and run retention and GC. Clients put keys and delete acknowledged keys: one key, a
+range, or one key in a transaction. After every step each member's view must equal an apply-only
 reference at the same index. The simulated writer compacts only on request, so GC deletes the
 same SSTs on every replay. Each run writes `shared-seed-N.json`.
+`shared_store_schedules_with_skewed_clocks` runs the same schedules with skewed wall clocks. A
+member runs up to one hour ahead or behind, and SlateDB must refuse no writer time.
+`SLATEDB_DST_CLOCK_SEEDS`, default `4,8`, selects its seeds. The default seeds reach each skewed
+case: a stored time ahead, a writer open behind it, and GC after a clock step ahead.
 The scheduler controls disk execution, completion delivery, and apply jobs.
 A 1 KiB cache forces asynchronous reads. Each schedule checks all four log pool limits.
 It injects read and write failure, restart, and late read completion after a term change.

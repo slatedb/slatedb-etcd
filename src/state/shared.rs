@@ -83,6 +83,28 @@ pub(crate) struct Source {
     /// every replay.
     #[cfg(test)]
     pub(crate) manual_compaction: std::sync::atomic::AtomicBool,
+    /// Tests: the retries of each store call of the writer, in place of `WRITER_STORE_RETRIES`.
+    #[cfg(test)]
+    pub(crate) writer_retries: Mutex<Option<u32>>,
+    /// Tests: the next this many base opens fail with a storage error, as in a store outage.
+    #[cfg(test)]
+    pub(crate) unavailable_opens: std::sync::atomic::AtomicU32,
+    /// Tests: the same for the membership reads of the publisher.
+    #[cfg(test)]
+    pub(crate) unavailable_member_reads: std::sync::atomic::AtomicU32,
+}
+
+/// Tests: fail with a storage error while `left` is not zero, and count it down.
+#[cfg(test)]
+pub(crate) fn injected_outage(left: &std::sync::atomic::AtomicU32) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if left
+        .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+        .is_ok()
+    {
+        return Err(slatedb::Error::unavailable("an injected outage".into()).into());
+    }
+    Ok(())
 }
 
 /// The checkpoints that this member uses, and the ones that retention deletes.
@@ -180,6 +202,8 @@ impl Source {
             !self.fail_opens.load(std::sync::atomic::Ordering::Relaxed),
             "an injected open failure"
         );
+        #[cfg(test)]
+        injected_outage(&self.unavailable_opens)?;
         let opening = self.reserve_open(id)?;
         let base = Base::open(
             self.store.clone(),
@@ -350,8 +374,12 @@ impl Source {
         if let Some(error) = *self.fail_writers.lock().unwrap() {
             return Err(error());
         }
-        #[cfg(test)]
         let mut settings = settings;
+        settings.object_store_max_retries = Some(WRITER_STORE_RETRIES);
+        #[cfg(test)]
+        if let Some(retries) = *self.writer_retries.lock().unwrap() {
+            settings.object_store_max_retries = Some(retries);
+        }
         #[cfg(test)]
         if self
             .manual_compaction
@@ -362,7 +390,7 @@ impl Source {
                     .scheduler_options
                     .insert("min_compaction_sources".into(), "1000000".into());
             }
-            // Without its own compactions the writer would stop flushing at the default 8 L0
+            // Without its own compactions the writer would stop flushing at `L0_MAX_SSTS` L0
             // SSTs and wait for a compaction that only the test submits.
             settings.l0_max_ssts = 256;
             settings.l0_max_ssts_per_key = 256;
@@ -669,6 +697,12 @@ pub(crate) fn offline_source(
         fail_writers: Default::default(),
         #[cfg(test)]
         manual_compaction: Default::default(),
+        #[cfg(test)]
+        writer_retries: Default::default(),
+        #[cfg(test)]
+        unavailable_opens: Default::default(),
+        #[cfg(test)]
+        unavailable_member_reads: Default::default(),
     }))
 }
 
@@ -1135,6 +1169,11 @@ pub(crate) struct Handles {
 /// member read through it. SSTs never change, so a cached part stays valid. SlateDB reads
 /// manifests and other objects without a cache tag, so these reads skip the cache.
 ///
+/// The leader also writes each new L0 SST to the cache, so the newest data is local. It does not
+/// write compaction output: that is a second local copy of data that the compactor already
+/// rewrote, and with large values the extra disk writes cut Put throughput (#209). Reads of a
+/// compacted SST fill the cache on demand, as on a follower.
+///
 /// SlateDB 0.18 deprecates `CachedObjectStore` for `slatedb_mirror::ObjectStoreMirror`. The mirror
 /// keeps every SST of the database on disk and has no size bound, so this cache stays for now.
 async fn disk_cache(
@@ -1150,7 +1189,7 @@ async fn disk_cache(
         slatedb::cached_object_store::CachedObjectStore::builder(dir.join(DISK_CACHE), store)
             .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
             .with_cache_on_flush(true)
-            .with_cache_on_compaction(true)
+            .with_cache_on_compaction(false)
             // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
             // part files open by default.
             .with_max_open_file_handles(DISK_CACHE_FILES)
@@ -1270,6 +1309,12 @@ impl StateMachine {
             fail_writers: Default::default(),
             #[cfg(test)]
             manual_compaction: Default::default(),
+            #[cfg(test)]
+            writer_retries: Default::default(),
+            #[cfg(test)]
+            unavailable_opens: Default::default(),
+            #[cfg(test)]
+            unavailable_member_reads: Default::default(),
         });
         ensure!(
             state_root == source.state(),

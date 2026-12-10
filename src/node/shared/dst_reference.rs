@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// A digest of every `data/` and `etcd/` row of a state. The length of each key and value comes
+/// before it. Derived meta rows differ between storage modes, so the digest leaves them out.
+pub(super) async fn rows_digest(
+    state: &impl StateRead,
+) -> std::result::Result<u32, slatedb::Error> {
+    let mut digest = 0;
+    for prefix in [&b"data/"[..], b"etcd/"] {
+        let mut scan = state.scan_under(prefix, &Default::default()).await?;
+        while let Some(row) = scan.next().await? {
+            for part in [&row.key, &row.value] {
+                digest = crc32c::crc32c_append(digest, &(part.len() as u64).to_be_bytes());
+                digest = crc32c::crc32c_append(digest, part);
+            }
+        }
+    }
+    Ok(digest)
+}
+
 /// The state that each member view must equal at its applied index.
 ///
 /// The reference applies each committed entry in order with `apply::apply_entries`. It applies

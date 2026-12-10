@@ -1,21 +1,33 @@
-//! The SlateDB clock of the shared writer: `max(stored time, local clock)`.
+//! The SlateDB clock of the shared writer: never below the stored time, and moving at half speed
+//! while the local clock is behind it.
 
+use super::super::tests::eventually;
 use super::*;
 
 /// The wall clock at the start of each test, near the real time.
 const START: i64 = 1_800_000_000_000;
 
-/// A test wall clock.
+/// A test wall clock and a test monotonic clock.
 #[derive(Clone, Default)]
-struct Time(Arc<AtomicI64>);
+struct Time(Arc<AtomicI64>, Arc<AtomicI64>);
 
 impl Time {
+    /// Step the wall clock to `ms`. The monotonic clock does not move.
     fn set(&self, ms: i64) {
         self.0.store(ms, Ordering::SeqCst);
     }
 
+    /// Let `ms` pass: both clocks move.
     fn advance(&self, ms: i64) {
         self.0.fetch_add(ms, Ordering::SeqCst);
+        self.1.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Use these clocks in `clock`.
+    fn drive(&self, clock: &mut Clock) {
+        let (wall, monotonic) = (self.0.clone(), self.1.clone());
+        clock.now_ms = Arc::new(move || wall.load(Ordering::SeqCst));
+        clock.monotonic_ms = Arc::new(move || monotonic.load(Ordering::SeqCst));
     }
 }
 
@@ -24,8 +36,7 @@ fn leader() -> (Clock, Time) {
     let time = Time::default();
     time.set(START);
     let mut clock = Clock::system(None);
-    let wall = time.0.clone();
-    clock.now_ms = Arc::new(move || wall.load(Ordering::SeqCst));
+    time.drive(&mut clock);
     clock.lead(2);
     (clock, time)
 }
@@ -39,8 +50,17 @@ async fn open(
     store: &Arc<dyn slatedb::object_store::ObjectStore>,
     gate: &Arc<Gate>,
 ) -> Arc<slatedb::Db> {
+    open_with(store, gate, crate::state::slatedb_settings()).await
+}
+
+/// A shared `Db` on `store` with `gate` as its clock and `settings`.
+async fn open_with(
+    store: &Arc<dyn slatedb::object_store::ObjectStore>,
+    gate: &Arc<Gate>,
+    settings: slatedb::config::Settings,
+) -> Arc<slatedb::Db> {
     let db = slatedb::Db::builder("state", store.clone())
-        .with_settings(crate::state::slatedb_settings())
+        .with_settings(settings)
         .with_system_clock(gate.clone())
         .build()
         .await
@@ -72,22 +92,53 @@ async fn write(db: &Arc<slatedb::Db>, gate: &Arc<Gate>, seq: u64) {
     task.abort();
 }
 
-/// The clock follows the wall clock, never steps back, and stands still at a floor above it
-/// until the wall clock passes the floor.
+/// The clock follows the wall clock and never steps back. At a floor above the wall clock it moves
+/// at half speed until the wall clock passes it.
 #[tokio::test]
-async fn the_clock_never_steps_back_and_waits_for_a_floor() {
+async fn the_clock_never_steps_back_and_slows_at_a_floor() {
     let (clock, time) = leader();
     let gate = clock.gate().await;
     assert_eq!(read(&gate), START);
     time.advance(100);
     assert_eq!(read(&gate), START + 100);
-    time.advance(-60_000);
+    time.set(START + 100 - 60_000);
     assert_eq!(read(&gate), START + 100, "the clock stepped back");
-    // A stored floor one hour ahead.
+    // A stored floor one hour ahead. The clock starts there and moves at half speed.
+    time.set(START + 100);
     gate.floor(START + 3_600_000);
     assert_eq!(read(&gate), START + 3_600_000);
-    time.set(START + 3_600_000 + 5);
-    assert_eq!(read(&gate), START + 3_600_005);
+    time.advance(1_000);
+    assert_eq!(read(&gate), START + 3_600_500);
+    time.advance(1_000);
+    assert_eq!(read(&gate), START + 3_601_000);
+    // The wall clock passes it, and the clock follows the wall clock again.
+    time.set(START + 3_601_005);
+    assert_eq!(read(&gate), START + 3_601_005);
+    time.advance(10);
+    assert_eq!(read(&gate), START + 3_601_015);
+}
+
+/// Issue #299: a lead of the stored time ends. The writer clock stays ahead of the wall clock
+/// for twice the lead, and then follows it.
+#[tokio::test]
+async fn a_lead_ends_after_twice_its_length() {
+    let (clock, time) = leader();
+    let gate = clock.gate().await;
+    gate.floor(START + 120_000);
+    time.advance(239_000);
+    assert_eq!(
+        read(&gate),
+        START + 239_500,
+        "the clock left the lead early"
+    );
+    time.advance(1_000);
+    assert_eq!(read(&gate), START + 240_000);
+    time.advance(1_000);
+    assert_eq!(
+        read(&gate),
+        START + 241_000,
+        "the clock did not follow the wall clock"
+    );
 }
 
 /// The lag of the local clock behind the stored time shows in `/status`.
@@ -131,8 +182,7 @@ async fn an_unmanaged_clock_follows_its_wall_clock() {
     let time = Time::default();
     time.set(START);
     let mut clock = Clock::system(None);
-    let wall = time.0.clone();
-    clock.now_ms = Arc::new(move || wall.load(Ordering::SeqCst));
+    time.drive(&mut clock);
     let gate = clock.gate().await;
     assert!(gate.current());
     time.advance(5);
@@ -349,4 +399,163 @@ fn a_stand_down_during_gate_construction_freezes_the_start() {
         at_end,
         "the ended gate advanced after the stand-down"
     );
+}
+
+/// Issue #299: a writer one hour ahead dies while its compaction runs. A member whose clock is
+/// behind the stored time leads and reopens its writer again and again, as a writer with a full
+/// L0 does. Its writer time adds up across the reopens, so the heartbeat of the dead writer times
+/// out, a new worker takes the job, and the job completes. Before the fix, the writer clock stood
+/// still at the stored time. With the time in each gate alone, each reopen started it again at
+/// the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_leader_reclaims_the_job_of_a_dead_fast_writer() {
+    use crate::object::faults::{FaultStore, HOLD_SST_GET};
+    use slatedb::compactor::{CompactionSpec, CompactionStatus, SourceId};
+    let faults = Arc::new(FaultStore::new(Arc::new(
+        slatedb::object_store::memory::InMemory::new(),
+    )));
+    let store: Arc<dyn slatedb::object_store::ObjectStore> = faults.clone();
+    // A 2 s heartbeat timeout. At half speed a gate needs 4 s of monotonic time to pass it.
+    let settings = || {
+        let mut settings = crate::state::slatedb_settings();
+        let compactor = settings.compactor_options.as_mut().unwrap();
+        compactor.worker_heartbeat_timeout = Duration::from_secs(2);
+        compactor.worker.as_mut().unwrap().heartbeat_interval = Duration::from_millis(200);
+        settings
+    };
+    let admin = {
+        let store = store.clone();
+        move |gate: &Arc<Gate>| {
+            slatedb::admin::Admin::builder("state", store.clone())
+                .with_system_clock(gate.clone())
+                .build()
+        }
+    };
+    let job_of = |id| {
+        let store = store.clone();
+        async move {
+            let reader = slatedb::admin::Admin::builder("state", store).build();
+            reader.read_compaction(id, None).await.unwrap().unwrap()
+        }
+    };
+
+    // A writer one hour ahead runs on its own runtime, so the test can kill it. It writes two L0
+    // SSTs and submits their compaction, which holds at its first SST read.
+    let (fast, time) = leader();
+    time.set(START + 3_600_000);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (submitted, job) = tokio::sync::oneshot::channel();
+    runtime.spawn({
+        let (store, faults, admin) = (store.clone(), faults.clone(), admin.clone());
+        async move {
+            let gate = fast.gate().await;
+            let db = open_with(&store, &gate, settings()).await;
+            for seq in 1..=2 {
+                write(&db, &gate, seq).await;
+                db.flush().await.unwrap();
+            }
+            let manifest = db.manifest();
+            let sources = manifest.l0().iter().map(|view| SourceId::SstView(view.id));
+            faults.set(HOLD_SST_GET);
+            let job = admin(&gate)
+                .submit_compaction(CompactionSpec::new(sources.collect(), 0))
+                .await
+                .unwrap();
+            submitted.send(job.id()).unwrap();
+            std::future::pending::<()>().await;
+            drop(db);
+        }
+    });
+    let job = tokio::time::timeout(Duration::from_secs(30), job)
+        .await
+        .expect("no compaction was submitted")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), faults.entered.acquire())
+        .await
+        .expect("the compaction read no SST")
+        .unwrap()
+        .forget();
+    let mut dead = None;
+    eventually("a running compaction", async || {
+        let running = job_of(job).await;
+        dead = running.worker().map(|worker| worker.worker_id.clone());
+        running.status() == CompactionStatus::Running && dead.is_some()
+    })
+    .await;
+
+    // The fast writer dies. Its job stays Running, with a heartbeat one hour ahead.
+    runtime.shutdown_background();
+    faults.set(0);
+
+    // A member with a correct clock leads. Each writer lives 1.5 s of its time, less than the
+    // 4 s one gate needs, and then opens again as production does.
+    let (slow, time) = leader();
+    let mut opens = 0;
+    let db = loop {
+        assert!(opens < 20, "the job of the dead writer was never reclaimed");
+        let gate = slow.gate().await;
+        let stored = raise_to_stored(&admin(&gate), &gate).await.unwrap();
+        assert!(stored >= START + 3_600_000, "{}", stored - START);
+        assert!(
+            read(&gate) >= stored,
+            "the gate started below the stored floor"
+        );
+        let db = open_with(&store, &gate, settings()).await;
+        opens += 1;
+        let mut reclaimed = false;
+        for _ in 0..3 {
+            time.advance(500);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let current = job_of(job).await;
+            let worker = current.worker().map(|worker| worker.worker_id.clone());
+            reclaimed |= current.status() != CompactionStatus::Running || worker != dead;
+        }
+        if reclaimed {
+            break db;
+        }
+        db.close().await.unwrap();
+    };
+    assert!(
+        opens >= 3,
+        "the job was reclaimed after {opens} opens, before one gate could"
+    );
+    eventually("the job of the dead writer completes", async || {
+        job_of(job).await.status() == CompactionStatus::Completed
+    })
+    .await;
+    assert!(db.status().close_reason.is_none());
+    db.close().await.unwrap();
+}
+
+/// A member that has not led for a while can be behind what another leader stored. Its new
+/// gate starts at the later of its own writer time and the stored floor.
+#[tokio::test]
+async fn a_new_gate_starts_at_the_later_of_the_member_time_and_the_floor() {
+    let (clock, time) = leader();
+    let gate = clock.gate().await;
+    gate.floor(START + 10_000);
+    time.advance(2_000);
+    assert_eq!(read(&gate), START + 11_000);
+    clock.stand_down();
+    // Another leader stores a later time. This member leads again.
+    clock.lead(3);
+    let gate = clock.gate().await;
+    gate.floor(START + 60_000);
+    assert_eq!(read(&gate), START + 60_000);
+    // A floor below the member's time does not hold it back.
+    clock.stand_down();
+    clock.lead(4);
+    time.advance(2_000);
+    let gate = clock.gate().await;
+    gate.floor(START + 1_000);
+    assert_eq!(read(&gate), START + 61_000);
+    // The low floor did not move the member's time back: the next gate starts there too.
+    clock.stand_down();
+    clock.lead(5);
+    let gate = clock.gate().await;
+    assert_eq!(read(&gate), START + 61_000);
 }
