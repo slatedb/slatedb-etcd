@@ -347,8 +347,13 @@ impl RaftStorage {
     /// - If the term differs at or below the commit index, two committed prefixes disagree.
     ///   Return an error and change nothing.
     ///
-    /// One synced batch stores the record, its ConfState, the commit `max(commit, index)`, and
-    /// the log change. A crash leaves the old log or the new boundary.
+    /// If the snapshot term is higher than the term, the term changes to the snapshot term and
+    /// the vote clears. A Raft snapshot restore does the same when it follows the sender's term.
+    /// Without this, a member with an empty log starts Raft at term 0 above a log in a later
+    /// term. raft-rs then rejects a PreVote with term 0, and its send check stops the process.
+    ///
+    /// One synced batch stores the record, its ConfState, the commit `max(commit, index)`, the
+    /// term, and the log change. A crash leaves the old log or the new boundary.
     pub fn adopt(&mut self, snapshot: &Snapshot) -> Result<()> {
         let index = snapshot.get_metadata().index;
         let term = snapshot.get_metadata().term;
@@ -364,6 +369,10 @@ impl RaftStorage {
         );
         let mut hard_state = self.hard_state;
         hard_state.commit = hard_state.commit.max(index);
+        if hard_state.term < term {
+            hard_state.term = term;
+            hard_state.vote = raft::INVALID_ID;
+        }
         let mut batch = LogBatch::default();
         if keep {
             batch.add_command(GROUP, EngineCommand::Compact { index: index + 1 });
@@ -668,6 +677,53 @@ mod checkpoint_tests {
         let mut store = RaftStorage::open(empty.path(), 1, "test", vec![1]).unwrap();
         store.adopt(&image_snapshot(7, 3)).unwrap();
         assert_eq!(bounds(&store), (8, 7, 7));
+    }
+
+    /// An adopted checkpoint raises the term to its own term. Raft then never starts with a log
+    /// term above its term. At term 0, raft-rs would reject a PreVote from a peer with an older
+    /// log with term 0 and stop the process.
+    #[test]
+    fn adopt_raises_the_term_to_the_snapshot_term() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = RaftStorage::open(root.path(), 1, "test", vec![1, 2]).unwrap();
+        let mut snapshot = image_snapshot(7, 3);
+        snapshot
+            .mut_metadata()
+            .set_conf_state(ConfState::from((vec![1, 2], vec![])));
+        store.adopt(&snapshot).unwrap();
+        drop(store);
+        let store = RaftStorage::open(root.path(), 1, "test", vec![1, 2]).unwrap();
+        let config = raft::Config {
+            id: 1,
+            applied: 7,
+            pre_vote: true,
+            check_quorum: true,
+            ..raft::Config::default()
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let mut raw = raft::RawNode::new(&config, store, &logger).unwrap();
+        // Peer 2 campaigns with a log that ends below the checkpoint.
+        let mut prevote = raft::eraftpb::Message::default();
+        prevote.set_msg_type(raft::eraftpb::MessageType::MsgRequestPreVote);
+        prevote.from = 2;
+        prevote.to = 1;
+        prevote.term = 1;
+        prevote.index = 5;
+        prevote.log_term = 1;
+        raw.step(prevote).unwrap();
+        let response = raw.raft.msgs.pop().unwrap();
+        assert_eq!(
+            response.get_msg_type(),
+            raft::eraftpb::MessageType::MsgRequestPreVoteResponse
+        );
+        assert!(response.reject);
+        assert_eq!(response.term, 3);
+        let expected = HardState {
+            term: 3,
+            vote: 0,
+            commit: 7,
+        };
+        assert_eq!(raw.store().initial_state().unwrap().hard_state, expected);
     }
 
     /// Two committed prefixes that disagree stop recovery and change nothing.
