@@ -396,8 +396,9 @@ The oldest requested Receipt gets two seconds plus one second per 64 KiB of unco
 through that probe. A 1 MiB probe gets 18 seconds if it follows a confirmed batch. Taking a batch
 ahead of the probe or receiving the previous Receipt restarts the timer. With no Receipt due, a
 full stream gets the same allowance for the unconfirmed bytes through the waiting batch. The
-receiver gives the owner five seconds to process each complete batch. A refused message also ends the stream.
-The sender discards the old queue and reports any pending snapshot failure. Raft retries.
+receiver gives the owner five seconds to process each complete batch. A refused message also ends
+the stream. The sender discards the old queue and reports any pending snapshot failure.
+Raft retries.
 
 Snapshots retain the separate durable HTTP endpoint.
 The sender waits for the Receipt of the last batch before sending a snapshot. Later messages then
