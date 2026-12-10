@@ -69,7 +69,10 @@ mod tests;
 pub type Response = oneshot::Sender<Result<Value, ApiError>>;
 pub type KvResponse = oneshot::Sender<Result<KvReply, ApiError>>;
 /// etcd's default `--max-request-bytes`: the largest proposal of a client write.
-pub(crate) const MAX_REQUEST_BYTES: usize = 1536 * 1024;
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1536 * 1024;
+/// The largest client write at any `--max-request-bytes`. A larger write cannot fit in one Raft
+/// log entry. The margin covers the entry fields that the proposal size does not count.
+const MAX_PROPOSAL_BYTES: usize = cache::MAX_ENTRY_BYTES - 1024;
 /// Typed lease reply. It skips the JSON round trip on the KeepAlive path.
 pub type LeaseResponse = oneshot::Sender<Result<crate::mvcc::Outcome<LeaseReply>, ApiError>>;
 
@@ -187,6 +190,8 @@ pub struct NodeOptions {
     /// The directory of the SST disk cache. `None` uses `dir`. See `ServerConfig`.
     pub state_disk_cache_dir: Option<PathBuf>,
     pub quota_bytes: i64,
+    /// The largest proposal of a client write, like etcd's `--max-request-bytes`.
+    pub max_request_bytes: usize,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
     pub quota_warning_fraction: f64,
     /// Automatic compaction retention. `None` disables automatic compaction.
@@ -1623,7 +1628,7 @@ impl Node {
             header += 1 + varint(auth.revision);
         }
         let proposal = request.encoded_len() + 2 + varint(header as u64) + header;
-        proposal > MAX_REQUEST_BYTES
+        proposal > self.options.max_request_bytes.min(MAX_PROPOSAL_BYTES)
     }
 
     fn error(&self, message: &str) -> ApiError {

@@ -85,6 +85,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `allow_remote` | Require separate listeners and mutual client and peer TLS for remote hosts. |
 | `object_store` | Set `object::Config::S3`. Every member needs an object store. |
 | `log_memory`, `quota_bytes` | Set separate log budgets and the logical data quota. |
+| `max_request_bytes` | Set the largest client write; 1.5 MiB by default, as in etcd. |
 | `snapshot_every` | Set the automatic checkpoint interval. Zero disables it. |
 | `snapshot_min_bytes` | Set the log bytes an automatic checkpoint waits for. Zero disables it. |
 | `log_file_bytes` | Set the size of one Raft log file. Truncation frees whole files. |

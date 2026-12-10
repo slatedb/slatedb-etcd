@@ -19,6 +19,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         replica: false,
         join: false,
         quota_bytes: 0,
+        max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
         quota_warning_fraction: 0.0,
         auto_compaction: None,
         id: 1,

@@ -69,7 +69,8 @@ pub(crate) fn service_with_watch_interval(
     transport: crate::tls::Transport,
     interval: Duration,
 ) -> anyhow::Result<axum::Router> {
-    Ok(Servers::new(member, events, peers, tokens, transport, interval)?.router())
+    let limit = crate::node::DEFAULT_MAX_REQUEST_BYTES;
+    Ok(Servers::new(member, events, peers, tokens, transport, interval, limit)?.router())
 }
 
 /// The tonic servers for one member, configured once and shared by every listener.
@@ -88,9 +89,9 @@ pub(crate) struct Servers {
 /// Range of a large prefix succeeds as it does on etcd.
 pub(crate) const MAX_RANGE_RESPONSE_BYTES: usize = i32::MAX as usize;
 
-/// The largest KV message that etcd's gRPC server receives: its 1.5 MiB `--max-request-bytes`
-/// plus 512 KiB of gRPC overhead. The node checks the 1.5 MiB limit on each proposed write.
-const MAX_REQUEST_MESSAGE_BYTES: usize = crate::node::MAX_REQUEST_BYTES + 512 * 1024;
+/// The gRPC overhead that etcd's gRPC server adds to `--max-request-bytes` for the largest
+/// message that it receives. The node checks `--max-request-bytes` on each proposed write.
+const GRPC_OVERHEAD_BYTES: usize = 512 * 1024;
 
 /// Give a message that is over the decode limit grpc-go's status. Tonic answers `OutOfRange`,
 /// and etcd's gRPC server answers `ResourceExhausted` with this text.
@@ -137,19 +138,27 @@ impl Servers {
         tokens: crate::auth::TokenIssuer,
         transport: crate::tls::Transport,
         interval: Duration,
+        max_request_bytes: usize,
     ) -> anyhow::Result<Self> {
         let service = Service::new(member, events, peers, tokens, transport, interval)?;
+        // Like etcd's gRPC server, every service receives the same largest message.
+        let receive = max_request_bytes.saturating_add(GRPC_OVERHEAD_BYTES);
         Ok(Self {
-            cluster: cluster_server::ClusterServer::new(service.clone()),
-            health: tonic_health::pb::health_server::HealthServer::new(service.clone()),
+            cluster: cluster_server::ClusterServer::new(service.clone())
+                .max_decoding_message_size(receive),
+            health: tonic_health::pb::health_server::HealthServer::new(service.clone())
+                .max_decoding_message_size(receive),
             maintenance: maintenance_server::MaintenanceServer::new(service.clone())
+                .max_decoding_message_size(receive)
                 .max_encoding_message_size(64 * 1024 * 1024),
-            auth: auth_server::AuthServer::new(service.clone()),
+            auth: auth_server::AuthServer::new(service.clone()).max_decoding_message_size(receive),
             kv: KvServer::new(service.clone())
-                .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
+                .max_decoding_message_size(receive)
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
-            lease: lease_server::LeaseServer::new(service.clone()),
+            lease: lease_server::LeaseServer::new(service.clone())
+                .max_decoding_message_size(receive),
             watch: watch_server::WatchServer::new(service)
+                .max_decoding_message_size(receive)
                 .max_encoding_message_size(64 * 1024 * 1024),
         })
     }

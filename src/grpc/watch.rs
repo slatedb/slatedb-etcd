@@ -1923,6 +1923,7 @@ mod tests {
                 crate::auth::TokenIssuer::parse("simple").unwrap(),
                 Default::default(),
                 DEFAULT_WATCH_PROGRESS_INTERVAL,
+                crate::node::DEFAULT_MAX_REQUEST_BYTES,
             )
             .unwrap()
             .router();

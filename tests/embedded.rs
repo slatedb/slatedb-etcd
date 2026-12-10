@@ -561,3 +561,99 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
     assert_eq!((reply.count, reply.kvs.len(), reply.more), (72, 72, false));
     assert!(reply.kvs.iter().all(|kv| kv.value == value));
 }
+
+/// A Put of `bytes` value bytes through a client that sends messages of any size.
+async fn put_bytes(server: &Server, bytes: usize) -> Result<(), tonic::Status> {
+    KvClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .max_encoding_message_size(usize::MAX)
+        .put(PutRequest {
+            key: b"large".to_vec(),
+            value: vec![b'v'; bytes],
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
+}
+
+/// PD's 150 MiB `--max-request-bytes` admits a 2 MiB Put. With etcd's 1.5 MiB limit, the gRPC
+/// receive limit refuses it, and the proposal check refuses a 1.75 MiB Put, as in etcd. An
+/// embedder also sets PD's 8 GiB quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_size_limit_and_quota_are_configurable() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    for (limit, raised) in [(150 * MIB, true), (1536 * 1024, false)] {
+        let mut config = common::single_node(dir.path().join(limit.to_string()));
+        config.max_request_bytes = limit;
+        config.quota_bytes = 8 << 30;
+        let server = Server::start(config).await.unwrap();
+        ready(&server).await;
+        let status = MaintenanceClient::connect(server.client_url())
+            .await
+            .unwrap()
+            .status(StatusRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.db_size_quota, 8 << 30);
+        let message = put_bytes(&server, 2 * MIB).await;
+        let proposal = put_bytes(&server, 1536 * 1024 + 200 * 1024).await;
+        if raised {
+            message.unwrap();
+            proposal.unwrap();
+            // A write must still fit in one 8 MiB Raft log entry.
+            let entry = put_bytes(&server, 8 * MIB).await.unwrap_err();
+            assert_eq!(entry.code(), tonic::Code::InvalidArgument, "{entry}");
+            assert_eq!(entry.message(), "etcdserver: request is too large");
+            put_bytes(&server, 7 * MIB).await.unwrap();
+        } else {
+            let message = message.unwrap_err();
+            assert_eq!(message.code(), tonic::Code::ResourceExhausted, "{message}");
+            assert!(message
+                .message()
+                .starts_with("grpc: received message larger than max"));
+            let proposal = proposal.unwrap_err();
+            assert_eq!(proposal.code(), tonic::Code::InvalidArgument, "{proposal}");
+            assert_eq!(proposal.message(), "etcdserver: request is too large");
+        }
+        put(&server, b"small", b"value").await;
+        server.shutdown().await.unwrap();
+    }
+    let mut config = common::single_node(dir.path().join("zero"));
+    config.max_request_bytes = 0;
+    assert!(Server::start(config).await.is_err());
+}
+
+/// A raised limit admits a write near the 8 MiB Raft log entry limit, and peers replicate it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_replicate_a_write_near_the_entry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let servers: Vec<_> = start_three_members(dir.path(), |config| {
+        config.max_request_bytes = 150 * 1024 * 1024;
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    let value = 7 * 1024 * 1024;
+    put_bytes(&servers[0], value).await.unwrap();
+    for server in &servers {
+        let reply = KvClient::connect(server.client_url())
+            .await
+            .unwrap()
+            .max_decoding_message_size(usize::MAX)
+            .range(RangeRequest {
+                key: b"large".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.kvs[0].value.len(), value);
+    }
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}

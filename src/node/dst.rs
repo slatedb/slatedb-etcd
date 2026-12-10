@@ -289,6 +289,7 @@ impl Simulation {
                 replica: false,
                 join: self.joining == Some(id) || id > self.members,
                 quota_bytes: flag,
+                max_request_bytes: crate::node::DEFAULT_MAX_REQUEST_BYTES,
                 quota_warning_fraction: 0.0,
                 auto_compaction: None,
                 id,
