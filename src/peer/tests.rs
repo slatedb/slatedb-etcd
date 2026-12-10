@@ -772,38 +772,34 @@ impl Transport for StalledPeer {
 async fn flow_fails_a_stream_that_stops_taking_batches() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let router = axum::Router::new().route_service(
-        "/slatedb.peer.Transport/Flow",
-        TransportServer::new(StalledPeer),
+    // Keep the HTTP/2 receive window smaller than one batch of heartbeats.
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .initial_stream_window_size(1024)
+            .add_service(TransportServer::new(StalledPeer))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
-    let server = tokio::spawn(crate::tls::serve(listener, router, None));
-    let (messages, queue) = mpsc::channel(256);
+    let count = 2 * WINDOW * BATCH_MESSAGES;
+    let (messages, queue) = mpsc::channel(count);
     let (events, mut completed) = mpsc::channel(16);
     let sender = flow_sender(address, queue, events);
-    messages.send(message(false)).await.unwrap();
-    assert_eq!(network_result(&mut completed).await, (false, true));
-    // Fill the stream before the next probe is due.
+    let heartbeat = message(false);
+    assert!((count + 1) * heartbeat.encoded_len() < BATCH_BYTES);
     let started = Instant::now();
-    let failure = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            tokio::select! {
-                result = completed.recv() => return result,
-                _ = messages.send(append(128 * 1024)) => (),
-            }
+    messages.send(heartbeat.clone()).await.unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    for _ in 0..count {
+        messages.try_send(heartbeat.clone()).unwrap();
+    }
+    // The sender fills its stream before the next timed probe. No more messages arrive.
+    tokio::time::timeout_at(started + PROBE_INTERVAL, async {
+        while messages.capacity() < (WINDOW + 1) * BATCH_MESSAGES {
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the sender kept a stalled stream");
-    assert!(matches!(
-        failure,
-        Some(Event::NetworkResult { success: false, .. })
-    ));
-    // The capacity timeout, not a peer deadline, ended the stream.
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
-    );
+    .expect("the sender did not fill its stream before the next probe");
+    assert_eq!(network_result(&mut completed).await, (false, false));
     drop(messages);
     let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
     server.abort();
