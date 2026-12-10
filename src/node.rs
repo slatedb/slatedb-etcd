@@ -190,7 +190,7 @@ pub struct NodeOptions {
     /// The directory of the SST disk cache. `None` uses `dir`. See `ServerConfig`.
     pub state_disk_cache_dir: Option<PathBuf>,
     pub quota_bytes: i64,
-    /// The largest proposal of a client write, like etcd's `--max-request-bytes`.
+    /// The largest proposal of a client request, like etcd's `--max-request-bytes`.
     pub max_request_bytes: usize,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
     pub quota_warning_fraction: f64,
@@ -1335,6 +1335,12 @@ impl Node {
             return Ok(());
         }
         let data = command.encode()?;
+        if self.proposal_too_large(&command, &data) {
+            let result = Err(crate::mvcc::KvError::invalid("request is too large"));
+            return response.json(serde_json::to_value(crate::mvcc::Outcome::<Value> {
+                result,
+            })?);
+        }
         let id = command.id().to_owned();
         let change = match &command {
             RaftCommand::Cluster { request, .. }
@@ -1594,6 +1600,28 @@ impl Node {
                     self.error("request outcome unknown: leadership changed or request timed out"),
                 );
             }
+        }
+    }
+
+    /// Whether a client request is over `--max-request-bytes`. Every replicated client request
+    /// passes `propose`, so this one check covers Auth, Lease, Compact, Maintenance, and KV.
+    ///
+    /// A KV write keeps etcd's size estimate of `too_large`. Other requests count their encoded
+    /// entry, which is a little larger than etcd's encoding. Like etcd, membership changes have
+    /// no limit: they are configuration changes, not client requests.
+    fn proposal_too_large(&self, command: &RaftCommand, data: &[u8]) -> bool {
+        let (command, credentials) = match command {
+            RaftCommand::Secured {
+                credentials,
+                command,
+                ..
+            } => (command.as_ref(), Some(credentials)),
+            command => (command, None),
+        };
+        match command {
+            RaftCommand::Cluster { .. } => false,
+            RaftCommand::Etcd { etcd, .. } => self.too_large(etcd, credentials),
+            _ => data.len() > self.options.max_request_bytes.min(MAX_PROPOSAL_BYTES),
         }
     }
 

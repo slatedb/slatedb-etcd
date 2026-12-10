@@ -187,7 +187,7 @@ struct Args {
     /// Logical quota in bytes. Zero selects 2 GiB. A negative value disables the quota.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     quota_backend_bytes: i64,
-    /// The largest proposal of a client write, as etcd's flag.
+    /// The largest proposal of a client request, as etcd's flag.
     #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_MAX_REQUEST_BYTES)]
     max_request_bytes: usize,
     /// Quota usage fraction that sets the early-warning gauge and log. Zero disables it.

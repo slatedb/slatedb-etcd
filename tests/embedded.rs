@@ -657,3 +657,88 @@ async fn peers_replicate_a_write_near_the_entry_limit() {
         server.shutdown().await.unwrap();
     }
 }
+
+/// The request size limit covers every replicated client request, not only KV writes. With a
+/// 1 KiB limit, as in a Go etcd comparison, a short role name passes, and a 1,200-byte role name,
+/// user name, or permission key fails with etcd's error. Small Lease and Compact requests pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_size_limit_covers_every_proposal() {
+    use slatedb_etcd::proto::authpb::Permission;
+    use slatedb_etcd::proto::etcdserverpb::{
+        AuthRoleGrantPermissionRequest, CompactionRequest, LeaseRevokeRequest,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::single_node(dir.path());
+    config.max_request_bytes = 1024;
+    let server = Server::start(config).await.unwrap();
+    ready(&server).await;
+    let too_large = |result: Result<(), tonic::Status>| {
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(status.message(), "etcdserver: request is too large");
+    };
+    let long = "r".repeat(1200);
+    let mut auth = AuthClient::connect(server.client_url()).await.unwrap();
+    let role = |name: &str| AuthRoleAddRequest { name: name.into() };
+    auth.role_add(role("short")).await.unwrap();
+    too_large(auth.role_add(role(&long)).await.map(|_| ()));
+    let user = AuthUserAddRequest {
+        name: long.clone(),
+        password: "test-only".into(),
+        ..Default::default()
+    };
+    too_large(auth.user_add(user).await.map(|_| ()));
+    let grant = |key: Vec<u8>| AuthRoleGrantPermissionRequest {
+        name: "short".into(),
+        perm: Some(Permission {
+            key,
+            ..Default::default()
+        }),
+    };
+    auth.role_grant_permission(grant(b"short".to_vec()))
+        .await
+        .unwrap();
+    too_large(
+        auth.role_grant_permission(grant(long.clone().into_bytes()))
+            .await
+            .map(|_| ()),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(server.client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut leases = LeaseClient::new(channel.clone());
+    let lease = leases
+        .lease_grant(LeaseGrantRequest { ttl: 60, id: 0 })
+        .await
+        .unwrap()
+        .into_inner();
+    leases
+        .lease_revoke(LeaseRevokeRequest { id: lease.id })
+        .await
+        .unwrap();
+    let mut kv = KvClient::new(channel);
+    let written = kv
+        .put(PutRequest {
+            key: b"small".to_vec(),
+            value: b"value".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    kv.compact(CompactionRequest {
+        revision: written.header.unwrap().revision,
+        physical: false,
+    })
+    .await
+    .unwrap();
+    let put = PutRequest {
+        key: b"large".to_vec(),
+        value: long.into_bytes(),
+        ..Default::default()
+    };
+    too_large(kv.put(put).await.map(|_| ()));
+    server.shutdown().await.unwrap();
+}

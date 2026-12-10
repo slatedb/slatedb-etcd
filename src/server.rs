@@ -59,7 +59,7 @@ pub struct ServerConfig {
     pub state_disk_cache_dir: Option<PathBuf>,
     /// Zero selects the default 2 GiB quota. A negative value disables the quota.
     pub quota_bytes: i64,
-    /// The largest proposal of a client write, like etcd's `--max-request-bytes`. 1.5 MiB by
+    /// The largest proposal of a client request, like etcd's `--max-request-bytes`. 1.5 MiB by
     /// default. Each etcd gRPC service receives messages up to this size plus 512 KiB.
     /// A write must also fit in one 8 MiB Raft log entry, so a larger write fails at any setting.
     pub max_request_bytes: usize,

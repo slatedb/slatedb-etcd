@@ -134,7 +134,8 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
 | `--state-disk-cache-dir` | data directory | Directory that holds the disk cache in `sst-cache`. |
 
-`--max-request-bytes` sets the largest proposal of a client write, as in etcd.
+`--max-request-bytes` sets the largest proposal of a client request, as in etcd. It covers
+KV, Auth, Lease, Compact, and Maintenance requests. Membership changes have no limit, as in etcd.
 Each etcd gRPC service receives messages up to this size plus 512 KiB.
 A write must also fit in one 8 MiB Raft log entry. A larger write fails with
 `etcdserver: request is too large` at any setting. Use the same value on every member.
