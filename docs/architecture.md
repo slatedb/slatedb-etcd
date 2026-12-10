@@ -752,6 +752,7 @@ A new member receives a snapshot record that names a `view-` checkpoint, not the
 A new learner starts with an empty configuration and installs a membership snapshot before replay.
 Durable membership takes precedence over startup transport addresses after recovery.
 Peer updates publish the member name and client URLs through the trusted Raft transport.
+A member that was added but has not started has an empty name, as in etcd.
 Leader transfer returns after Raft observes the target leader, or reports a timeout.
 
 TLS uses separate client and peer listeners. The peer listener requires a trusted client certificate

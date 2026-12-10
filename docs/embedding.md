@@ -78,6 +78,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | Fields | Requirement |
 | --- | --- |
 | `id`, `cluster_id`, `dir` | Use a unique member ID and directory, with one shared cluster ID. |
+| `name` | Set the member name in member lists, as etcd's `--name`; `node-{id}` by default. |
 | `listen`, `peer_listen` | Set the local client and peer socket addresses. |
 | `peers` | Map every initial member ID to its peer URL. Include the local member. |
 | `client_peers` | Map member IDs to their advertised client URLs. |

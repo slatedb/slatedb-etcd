@@ -696,3 +696,122 @@ async fn host_services_reject_a_taken_name() {
         assert!(!dir.path().exists() || dir.path().read_dir().unwrap().next().is_none());
     }
 }
+
+/// The member names in a member list, by member ID.
+async fn member_names(server: &Server) -> BTreeMap<u64, String> {
+    use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberListRequest};
+    ClusterClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .member_list(MemberListRequest { linearizable: true })
+        .await
+        .unwrap()
+        .into_inner()
+        .members
+        .into_iter()
+        .map(|member| (member.id, member.name))
+        .collect()
+}
+
+/// Wait until the member list of `server` shows `expected`.
+async fn expect_names(server: &Server, expected: &BTreeMap<u64, String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let names = member_names(server).await;
+        if names == *expected {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{names:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Each member publishes its configured name, as etcd's `--name`. A member without one shows
+/// `node-<ID>`, and an added member that has not started shows an empty name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_publish_their_configured_names() {
+    use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberAddRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let servers: Vec<_> = start_three_members(dir.path(), |config| {
+        config.name = (config.id != 3).then(|| format!("pd-{}", config.id));
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut expected = BTreeMap::from([
+        (1, "pd-1".to_owned()),
+        (2, "pd-2".to_owned()),
+        (3, "node-3".to_owned()),
+    ]);
+    expect_names(&servers[0], &expected).await;
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    let mut cluster = ClusterClient::connect(servers[0].client_url())
+        .await
+        .unwrap();
+    let request = MemberAddRequest {
+        peer_ur_ls: vec![format!("http://{address}")],
+        is_learner: true,
+    };
+    // Strict reconfiguration waits until the leader saw every member active.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let added = loop {
+        match cluster.member_add(request.clone()).await {
+            Ok(added) => break added.into_inner(),
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                assert!(tokio::time::Instant::now() < deadline, "{status}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(status) => panic!("{status}"),
+        }
+    };
+    let member = added.member.unwrap();
+    assert_eq!(member.name, "");
+    let listed: BTreeMap<_, _> = added
+        .members
+        .iter()
+        .map(|m| (m.id, m.name.clone()))
+        .collect();
+    expected.insert(member.id, String::new());
+    assert_eq!(listed, expected);
+    expect_names(&servers[1], &expected).await;
+
+    let mut config = servers[0].config().clone();
+    config.id = member.id;
+    config.name = Some("pd-learner".into());
+    config.dir = dir.path().join("learner");
+    config.listen = address;
+    config.peers.insert(member.id, address.to_string());
+    config.client_peers.insert(member.id, address.to_string());
+    config.join = true;
+    drop(reserved);
+    let learner = Server::start(config).await.unwrap();
+    expected.insert(member.id, "pd-learner".into());
+    expect_names(&servers[2], &expected).await;
+
+    // A restart with another name publishes it again.
+    let mut restart = servers[1].config().clone();
+    restart.name = Some("pd-renamed".into());
+    let mut servers = servers;
+    servers.remove(1).shutdown().await.unwrap();
+    servers.push(Server::start(restart).await.unwrap());
+    expected.insert(2, "pd-renamed".into());
+    expect_names(&servers[0], &expected).await;
+
+    learner.shutdown().await.unwrap();
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_member_name_is_rejected_before_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::single_node(dir.path().join("member"));
+    config.name = Some(String::new());
+    let error = Server::start(config).await.err().unwrap();
+    assert!(error.to_string().contains("member name"), "{error:#}");
+    assert!(!dir.path().join("member").exists());
+}

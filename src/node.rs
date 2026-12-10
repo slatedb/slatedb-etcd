@@ -173,6 +173,9 @@ pub const DEFAULT_SNAPSHOT_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct NodeOptions {
     pub id: u64,
+    /// The member name that this member publishes, like etcd's `--name`. `None` selects
+    /// `node-{id}`.
+    pub name: Option<String>,
     pub cluster_id: String,
     pub peers: BTreeMap<u64, String>,
     pub dir: PathBuf,

@@ -157,6 +157,48 @@ func testLearnerLifecycle(t *testing.T, size int, strict bool) {
 	require.Error(t, err)
 }
 
+// TestMemberNames checks the names that `etcdctl member list` shows. Each member publishes its
+// `--name`, or `node-<ID>` without the flag. An added member that has not started has an empty
+// name, as in etcd.
+func TestMemberNames(t *testing.T) {
+	c := newClusterConfigured(t, 3, func(c *cluster) {
+		c.memberStore = func(id int) []string {
+			args := append([]string{}, c.storeArgs...)
+			if id == 3 {
+				return args
+			}
+			return append(args, "--name", fmt.Sprintf("pd-%d", id))
+		}
+	})
+	api := client(t, c.addresses)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	names := func(members []*pb.Member) map[uint64]string {
+		result := map[uint64]string{}
+		for _, member := range members {
+			result[member.ID] = member.Name
+		}
+		return result
+	}
+	expected := map[uint64]string{1: "pd-1", 2: "pd-2", 3: "node-3"}
+	require.Eventually(t, func() bool {
+		members, err := api.MemberList(ctx)
+		return err == nil && fmt.Sprint(names(members.Members)) == fmt.Sprint(expected)
+	}, 10*time.Second, 100*time.Millisecond, "members must publish their names")
+	var added *clientv3.MemberAddResponse
+	require.Eventually(t, func() bool {
+		var err error
+		added, err = api.MemberAddAsLearner(ctx, []string{"http://" + address(t)})
+		return err == nil
+	}, 10*time.Second, 100*time.Millisecond)
+	require.Empty(t, added.Member.Name)
+	expected[added.Member.ID] = ""
+	require.Equal(t, expected, names(added.Members))
+	members, err := api.MemberList(ctx)
+	require.NoError(t, err)
+	require.Equal(t, expected, names(members.Members))
+}
+
 func TestSerializableMemberListDuringPartition(t *testing.T) {
 	c := newCluster(t)
 	isolated := c.leader()%3 + 1

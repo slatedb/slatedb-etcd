@@ -183,6 +183,7 @@ async fn quota_matches_scan_across_state_changes() {
             &crate::cluster::Command::Publish {
                 id: 1,
                 client_urls: vec!["http://127.0.0.1:2379".into()],
+                name: None,
             },
             &credentials,
             None,

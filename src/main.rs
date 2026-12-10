@@ -71,6 +71,9 @@ struct Args {
     /// Persistent member ID. Keep it with its data directory.
     #[arg(long)]
     id: u64,
+    /// Human-readable member name in member lists, as etcd's flag. The default is `node-<ID>`.
+    #[arg(long)]
+    name: Option<String>,
     #[command(flatten)]
     object_store: slatedb_etcd::object::Args,
     /// Client listener address. Remote listeners require --allow-remote.
@@ -265,6 +268,7 @@ async fn run(args: Args) -> Result<()> {
         .init();
     let config = ServerConfig {
         id: args.id,
+        name: args.name,
         cluster_id: args.cluster_id,
         dir: args.dir,
         listen: args.listen,

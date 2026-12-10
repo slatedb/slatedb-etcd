@@ -96,6 +96,10 @@ impl HostServices {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub id: u64,
+    /// The member name in member lists, like etcd's `--name`. `None` selects `node-{id}`.
+    /// A started member publishes it. A member that was added but has not started has an
+    /// empty name, as in etcd.
+    pub name: Option<String>,
     pub cluster_id: String,
     pub dir: PathBuf,
     pub listen: SocketAddr,
@@ -191,6 +195,7 @@ impl ServerConfig {
         let address = "127.0.0.1:0";
         Self {
             id: 1,
+            name: None,
             cluster_id: "slatedb-raft-poc".into(),
             dir: dir.into(),
             listen: address.parse().unwrap(),
@@ -283,6 +288,10 @@ impl Server {
         ensure!(
             config.id != 0 && !config.peers.contains_key(&0),
             "invalid member ID"
+        );
+        ensure!(
+            config.name.as_ref().is_none_or(|name| !name.is_empty()),
+            "the member name must not be empty"
         );
         let peer_address = config.peer_listen.unwrap_or(config.listen);
         let mut client_options = config.client_tls.clone();
@@ -418,6 +427,7 @@ impl Server {
         let node = Node::open(
             NodeOptions {
                 id: config.id,
+                name: config.name.clone(),
                 cluster_id: config.cluster_id.clone(),
                 dir: config.dir.clone(),
                 peers: config.peers.clone(),
