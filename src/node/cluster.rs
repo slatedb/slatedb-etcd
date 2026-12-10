@@ -113,12 +113,20 @@ impl Node {
             return Ok(());
         };
         let client_urls = vec![crate::cluster::url(address)];
-        if member.client_ur_ls == client_urls && !member.name.is_empty() {
+        let name = self.options.name.clone();
+        let published = name
+            .clone()
+            .unwrap_or_else(|| crate::cluster::default_name(id));
+        if member.client_ur_ls == client_urls && member.name == published {
             return Ok(());
         }
         let command = RaftCommand::Cluster {
             id: format!("publish-{id}"),
-            request: C::Publish { id, client_urls },
+            request: C::Publish {
+                id,
+                client_urls,
+                name,
+            },
             credentials: crate::auth::Credentials::default(),
             max_learners: None,
         };

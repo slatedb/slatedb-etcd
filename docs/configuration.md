@@ -9,6 +9,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | Flag | Meaning and default |
 | --- | --- |
 | `--id` | Required nonzero member ID. Keep it with its existing data directory. |
+| `--name` | Member name in member lists, as in etcd; default `node-<ID>`. |
 | `--listen` | Required client IP and port. |
 | `--allow-remote` | Permit remote addresses with mutual client and peer TLS. |
 | `--peer` | Required, repeatable `ID=IP:PORT` or `ID=URL`. Include the local member. |

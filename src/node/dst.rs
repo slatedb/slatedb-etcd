@@ -292,6 +292,7 @@ impl Simulation {
                 quota_warning_fraction: 0.0,
                 auto_compaction: None,
                 id,
+                name: None,
                 cluster_id: "dst".into(),
                 dir: self.root.path().join(id.to_string()),
                 // A learner names itself among its peers; it learns the members at its first

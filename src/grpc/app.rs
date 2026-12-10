@@ -41,13 +41,14 @@ enum Route {
 }
 
 /// Match `/<service>/<method>` like the axum route `/<service>/{*method}`: the method is
-/// non-empty and may contain further slashes.
-fn route(path: &str) -> Option<Route> {
+/// non-empty and may contain further slashes. Return the service name.
+fn service(path: &str) -> Option<&str> {
     let (service, method) = path.strip_prefix('/')?.split_once('/')?;
-    if method.is_empty() {
-        return None;
-    }
-    Some(match service {
+    (!method.is_empty()).then_some(service)
+}
+
+fn route(path: &str) -> Option<Route> {
+    Some(match service(path)? {
         "etcdserverpb.KV" => Route::Kv,
         "etcdserverpb.Lease" => Route::Lease,
         "etcdserverpb.Watch" => Route::Watch,
@@ -59,11 +60,26 @@ fn route(path: &str) -> Option<Route> {
     })
 }
 
+/// The peer transport. The single listener of a member serves it next to the etcd services.
+const PEER_SERVICE: &str = "slatedb.peer.Transport";
+
+/// Return true when a built-in gRPC service of either listener has the name `name`.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    name == PEER_SERVICE || route(&format!("/{name}/method")).is_some()
+}
+
+/// The gRPC services of the host on the client listener. See `server::HostServices`.
+pub(crate) struct HostGrpc {
+    pub(crate) names: Vec<&'static str>,
+    pub(crate) router: axum::Router,
+}
+
 struct Inner {
     servers: Servers,
     listener: Option<Listener>,
     watch: Option<Arc<WatchMeters>>,
     observer: Option<Arc<RpcObserver>>,
+    host: Option<HostGrpc>,
     fallback: axum::Router,
 }
 
@@ -80,6 +96,7 @@ impl App {
         listener: Option<Listener>,
         watch: Option<Arc<WatchMeters>>,
         observer: Option<Arc<RpcObserver>>,
+        host: Option<HostGrpc>,
         fallback: axum::Router,
     ) -> Self {
         Self {
@@ -88,6 +105,7 @@ impl App {
                 listener,
                 watch,
                 observer,
+                host,
                 fallback,
             }),
             user: None,
@@ -124,7 +142,12 @@ where
             req.extensions_mut().insert(user.clone());
         }
         let Some(route) = route(req.uri().path()) else {
-            return AppFuture::Http(Box::new(inner.fallback.clone().call(req)));
+            // Built-in names never reach the host: `Server::start` rejects them.
+            let host = inner.host.as_ref().filter(|host| {
+                service(req.uri().path()).is_some_and(|name| host.names.contains(&name))
+            });
+            let router = host.map_or(&inner.fallback, |host| &host.router);
+            return AppFuture::Http(Box::new(router.clone().call(req)));
         };
         let extensions = req.extensions_mut();
         match inner.listener {
@@ -278,6 +301,31 @@ mod tests {
                 let service = path[1..].split('/').next().unwrap();
                 assert!(services.contains(&(service, actual)), "{path}");
             }
+        }
+    }
+
+    /// Host services may use any name that no listener serves.
+    #[test]
+    fn builtin_names_cover_both_listeners() {
+        for name in [
+            "etcdserverpb.KV",
+            "etcdserverpb.Lease",
+            "etcdserverpb.Watch",
+            "etcdserverpb.Cluster",
+            "etcdserverpb.Maintenance",
+            "etcdserverpb.Auth",
+            "grpc.health.v1.Health",
+            "slatedb.peer.Transport",
+        ] {
+            assert!(is_builtin(name), "{name}");
+        }
+        for name in [
+            "pdpb.PD",
+            "etcdserverpb.Unknown",
+            "etcdserverpb.kv",
+            "v3electionpb.Election",
+        ] {
+            assert!(!is_builtin(name), "{name}");
         }
     }
 }
