@@ -796,10 +796,7 @@ impl Transport for StalledPeer {
     }
 }
 
-/// A full stream that takes no batch fails after the progress timeout, although no Receipt is
-/// due, well before any receiver deadline.
-#[tokio::test]
-async fn flow_fails_a_stream_that_stops_taking_batches() {
+async fn assert_stalled_timeout(queued: Message, count: usize, seconds: u64) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     // Keep the HTTP/2 receive window smaller than one batch of heartbeats.
@@ -809,34 +806,59 @@ async fn flow_fails_a_stream_that_stops_taking_batches() {
             .add_service(TransportServer::new(StalledPeer))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
-    let count = 2 * WINDOW * BATCH_MESSAGES;
     let (messages, queue) = mpsc::channel(count);
     let (events, mut completed) = mpsc::channel(16);
     let sender = flow_sender(address, queue, events);
-    let heartbeat = message(false);
-    assert!((count + 1) * heartbeat.encoded_len() < BATCH_BYTES);
-    let started = Instant::now();
-    messages.send(heartbeat.clone()).await.unwrap();
-    assert_eq!(network_result(&mut completed).await, (false, true));
-    for _ in 0..count {
-        messages.try_send(heartbeat.clone()).unwrap();
+    tokio::time::pause();
+    messages.send(message(false)).await.unwrap();
+    // Run the socket handshake without advancing the probe clock.
+    let start = std::time::Instant::now();
+    while completed.is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "peer did not open"
+        );
+        tokio::task::yield_now().await;
     }
-    // The sender fills its stream before the next timed probe. No more messages arrive.
-    tokio::time::timeout_at(started + PROBE_INTERVAL, async {
-        while messages.capacity() < (WINDOW + 1) * BATCH_MESSAGES {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the sender did not fill its stream before the next probe");
-    assert_eq!(network_result(&mut completed).await, (false, false));
-    drop(messages);
-    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    let filled = Instant::now();
+    for _ in 0..count {
+        messages.try_send(queued.clone()).unwrap();
+    }
+    let expected = Duration::from_secs(seconds);
+    let upper = expected + Duration::from_millis(100);
+    let failure = tokio::time::timeout(upper, completed.recv())
+        .await
+        .expect("the sender kept the stalled stream");
+    assert!(matches!(
+        failure,
+        Some(Event::NetworkResult { success: false, .. })
+    ));
+    assert!(
+        (expected..upper).contains(&filled.elapsed()),
+        "{:?}",
+        filled.elapsed()
+    );
+    sender.abort();
     server.abort();
-    let _ = server.await;
 }
 
-/// A peer that reads one frame every 100 ms and answers each requested Receipt at once. It counts
+/// The stream fills before the next timed probe and below the byte threshold for a Receipt.
+#[tokio::test]
+async fn flow_fails_a_stream_that_stops_taking_batches() {
+    let count = 2 * WINDOW * BATCH_MESSAGES;
+    let heartbeat = message(false);
+    assert!((count + 1) * heartbeat.encoded_len() < BATCH_BYTES);
+    assert_stalled_timeout(heartbeat, count, 2).await;
+}
+
+/// One outstanding MiB gets 16 seconds of transfer time and two seconds for the response.
+#[tokio::test]
+async fn flow_bounds_the_wait_for_a_large_receipt() {
+    assert_stalled_timeout(append(1024 * 1024), 1, 18).await;
+}
+
+/// A peer that reads one batch every 100 ms and answers each requested Receipt at once. It counts
 /// the messages and the Receipts.
 struct PacedPeer(
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
