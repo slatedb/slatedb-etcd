@@ -16,7 +16,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | `--dir` | Required directory for the Raft log and the object store binding. |
 | `--cluster-id` | Shared cluster identity; default `slatedb-raft-poc`. |
 | `--peer-listen` | Separate peer bind address. TLS requires this flag. |
-| `--client-peer` | Repeatable `ID=URL` for advertised client addresses. |
+| `--client-peer` | Repeatable `ID=URL` client address; `--peer-listen` needs each initial member. |
 | `--join` | Join an existing cluster after MemberAdd. Start with a new directory. |
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |

@@ -281,6 +281,7 @@ async fn run(args: Args) -> Result<()> {
         peers: parse_peers(args.peers)?,
         client_peers: parse_peers(args.client_peers)?,
         allow_remote: args.allow_remote,
+        allow_insecure_remote: false,
         client_tls: slatedb_etcd::tls::Options {
             auto_tls: args.auto_tls.then_some(args.self_signed_cert_validity),
             cert: args.cert_file,
