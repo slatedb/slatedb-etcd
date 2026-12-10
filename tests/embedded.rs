@@ -9,7 +9,7 @@ use slatedb_etcd::proto::etcdserverpb::{
     AuthEnableRequest, AuthRoleAddRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
     LeaseGrantRequest, PutRequest, RangeRequest, StatusRequest, WatchCreateRequest, WatchRequest,
 };
-use slatedb_etcd::server::{Server, ServerConfig};
+use slatedb_etcd::server::{RaftState, Server, ServerConfig};
 use tokio::net::TcpListener;
 
 async fn ready(server: &Server) {
@@ -560,4 +560,211 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
         .into_inner();
     assert_eq!((reply.count, reply.kvs.len(), reply.more), (72, 72, false));
     assert!(reply.kvs.iter().all(|kv| kv.value == value));
+}
+
+/// Wait until `receiver` shows a value that satisfies `done`.
+async fn observe(
+    receiver: &mut tokio::sync::watch::Receiver<RaftState>,
+    done: impl FnMut(&RaftState) -> bool,
+) -> RaftState {
+    let state = tokio::time::timeout(Duration::from_secs(15), receiver.wait_for(done))
+        .await
+        .expect("Raft state timed out")
+        .expect("member stopped");
+    *state
+}
+
+/// Record each value that `receiver` shows until the member stops.
+fn record(
+    mut receiver: tokio::sync::watch::Receiver<RaftState>,
+) -> tokio::task::JoinHandle<Vec<RaftState>> {
+    tokio::spawn(async move {
+        let mut seen = vec![*receiver.borrow_and_update()];
+        while receiver.changed().await.is_ok() {
+            seen.push(*receiver.borrow_and_update());
+        }
+        seen
+    })
+}
+
+/// The leader among `servers`, from the Raft state that each member published.
+async fn raft_leader(servers: &[Server]) -> usize {
+    let mut receivers: Vec<_> = servers.iter().map(Server::raft_state).collect();
+    let state = observe(&mut receivers[0], |state| state.leader_id != 0).await;
+    let leader = servers
+        .iter()
+        .position(|server| server.config().id == state.leader_id)
+        .unwrap();
+    observe(&mut receivers[leader], |own| {
+        own.leader_term() == Some(state.term)
+    })
+    .await;
+    leader
+}
+
+/// The leader work pattern of docs/embedding.md: work belongs to the term that started it.
+#[derive(Default)]
+struct LeaderWork {
+    term: Option<u64>,
+    invalidated: Vec<u64>,
+}
+
+impl LeaderWork {
+    /// Stop the work of an earlier term, and start work when this member leads a new term.
+    fn observe(&mut self, state: &RaftState) {
+        let term = state.leader_term();
+        if term != self.term {
+            self.invalidated.extend(self.term);
+            self.term = term;
+        }
+    }
+}
+
+/// A receiver that subscribes before a transfer sees the successor and its term, though
+/// nothing changes after the transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_state_shows_the_successor_of_a_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let servers: Vec<_> = start_three_members(dir.path(), |_| {})
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    let leader = raft_leader(&servers).await;
+    let before = *servers[leader].raft_state().borrow();
+    assert!(before.is_leader && !before.is_learner);
+    let mut receivers: Vec<_> = servers.iter().map(Server::raft_state).collect();
+    let target = (leader + 1) % servers.len();
+    let target_id = servers[target].config().id;
+    servers[leader].move_leader(target_id).await.unwrap();
+    // A quiet cluster: the members publish the successor, then no further change.
+    for (index, receiver) in receivers.iter_mut().enumerate() {
+        let state = observe(receiver, |state| state.leader_id == target_id).await;
+        assert!(state.term > before.term, "{state:?} after {before:?}");
+        assert_eq!(state.is_leader, index == target, "{state:?}");
+        assert_eq!(state.id, servers[index].config().id);
+        // A new subscriber gets the same latest value.
+        let latest = *servers[index].raft_state().borrow();
+        assert_eq!(
+            (latest.leader_id, latest.term),
+            (state.leader_id, state.term)
+        );
+    }
+    // Only the leader transfers leadership, and only to a member.
+    assert!(servers[leader].move_leader(target_id).await.is_err());
+    assert!(servers[target].move_leader(99).await.is_err());
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// A consumer that does not read during A -> B -> A sees A lead again in a newer term. The
+/// term invalidates its earlier work, and no observation goes back in term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_consumer_sees_a_newer_term_after_a_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let servers: Vec<_> = start_three_members(dir.path(), |_| {})
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    let a = raft_leader(&servers).await;
+    let b = (a + 1) % servers.len();
+    let (a_id, b_id) = (servers[a].config().id, servers[b].config().id);
+    let recorders: Vec<_> = servers.iter().map(|s| record(s.raft_state())).collect();
+    let mut held = servers[a].raft_state();
+    let mut work = LeaderWork::default();
+    let first = *held.borrow_and_update();
+    work.observe(&first);
+    assert_eq!(work.term, Some(first.term));
+
+    servers[a].move_leader(b_id).await.unwrap();
+    let mut on_b = servers[b].raft_state();
+    let middle = observe(&mut on_b, |state| state.is_leader).await;
+    servers[b].move_leader(a_id).await.unwrap();
+    let mut on_a = servers[a].raft_state();
+    observe(&mut on_a, |state| state.is_leader).await;
+
+    // The held consumer reads once. A leads in both values, but the term changed.
+    assert!(held.has_changed().unwrap());
+    let last = *held.borrow_and_update();
+    assert!(last.is_leader && first.is_leader);
+    assert!(
+        last.term > middle.term && middle.term > first.term,
+        "{first:?} {middle:?} {last:?}"
+    );
+    work.observe(&last);
+    assert_eq!(work.term, Some(last.term));
+    assert_eq!(work.invalidated, vec![first.term]);
+
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+    for recorder in recorders {
+        let seen = recorder.await.unwrap();
+        assert!(
+            seen.windows(2).all(|pair| pair[0].term <= pair[1].term),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|state| state.leader_id == b_id), "{seen:?}");
+        assert!(seen.windows(2).all(|pair| pair[0] != pair[1]), "{seen:?}");
+    }
+}
+
+/// A learner shows `is_learner` and never leads, and leadership cannot move to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_reports_learner_state_and_never_leads() {
+    use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberAddRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let voter = Server::start(common::single_node(dir.path().join("1")))
+        .await
+        .unwrap();
+    ready(&voter).await;
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    let added = ClusterClient::connect(voter.client_url())
+        .await
+        .unwrap()
+        .member_add(MemberAddRequest {
+            peer_ur_ls: vec![format!("http://{address}")],
+            is_learner: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let id = added.member.unwrap().id;
+    let mut config = voter.config().clone();
+    config.id = id;
+    config.dir = dir.path().join("2");
+    config.listen = address;
+    config.peers.insert(id, address.to_string());
+    config.client_peers.insert(id, address.to_string());
+    config.join = true;
+    drop(reserved);
+    let learner = Server::start(config).await.unwrap();
+    let recorder = record(learner.raft_state());
+    let state = observe(&mut learner.raft_state(), |state| {
+        state.leader_id == 1 && state.is_learner && state.applied_index > 0
+    })
+    .await;
+    assert!(state.is_learner && !state.is_leader, "{state:?}");
+    assert_eq!(state.id, id);
+    let error = voter.move_leader(id).await.unwrap_err();
+    assert!(
+        error.to_string().contains("bad leader transferee"),
+        "{error:#}"
+    );
+    let error = learner.move_leader(1).await.unwrap_err();
+    assert!(error.to_string().contains("not leader"), "{error:#}");
+    put(&voter, b"after", b"learner").await;
+    let voter_state = *voter.raft_state().borrow();
+    assert!(voter_state.is_leader && !voter_state.is_learner);
+    learner.shutdown().await.unwrap();
+    voter.shutdown().await.unwrap();
+    let seen = recorder.await.unwrap();
+    assert!(seen.iter().all(|state| !state.is_leader), "{seen:?}");
+    assert!(
+        seen.windows(2).all(|pair| pair[0].term <= pair[1].term),
+        "{seen:?}"
+    );
 }

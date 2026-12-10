@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::{router, ApiState};
 use crate::grpc::app::{App, Listener};
+pub use crate::node::RaftState;
 use crate::node::{Event, LogMemory, Node, NodeOptions};
 use crate::proto::etcdserverpb::{request_op, RangeRequest, RequestOp};
 
@@ -176,6 +177,7 @@ pub struct Server {
     config: ServerConfig,
     events: mpsc::Sender<Event>,
     stop: watch::Sender<bool>,
+    raft_state: watch::Receiver<RaftState>,
     task: Option<JoinHandle<Result<()>>>,
     /// Tests: the switch that holds apply. See `Node::apply_hold`.
     #[cfg(test)]
@@ -391,6 +393,7 @@ impl Server {
         };
         #[cfg(test)]
         let apply_hold = node.apply_hold();
+        let raft_state = node.raft_state();
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
@@ -480,6 +483,7 @@ impl Server {
             config,
             events,
             stop,
+            raft_state,
             task: Some(task),
             #[cfg(test)]
             apply_hold,
@@ -551,6 +555,45 @@ impl Server {
         })
         .await
         .context("server readiness timed out")?
+    }
+
+    /// Watch the Raft role of this member: its leader, term, applied index, and learner state.
+    ///
+    /// The Raft owner publishes each change after it handles a batch of events. A watch keeps
+    /// only the latest value, so a slow receiver can miss an intermediate leader or term. Key
+    /// leader work on `RaftState::leader_term`. The sender closes when the member stops.
+    pub fn raft_state(&self) -> watch::Receiver<RaftState> {
+        self.raft_state.clone()
+    }
+
+    /// Transfer the leadership of this member to the voter `target`, like etcd's Maintenance
+    /// MoveLeader. This member must be the leader. The call has root permission.
+    ///
+    /// It returns when `target` leads, or fails after 10 seconds. A target equal to this leader
+    /// succeeds at once.
+    pub async fn move_leader(&self, target: u64) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let root = crate::auth::Credentials {
+            user: Some("root".into()),
+            ..Default::default()
+        };
+        let request = Event::Maintenance(crate::maintenance::Command::MoveLeader(target), tx);
+        self.events
+            .send(Event::Authenticated(root, Box::new(request)))
+            .await
+            .context("server stopped")?;
+        let value = rx
+            .await
+            .context("server stopped")?
+            .map_err(|error| match error.leader_id {
+                0 => anyhow::anyhow!("{}", error.error),
+                leader => anyhow::anyhow!("{}: the leader is {leader}", error.error),
+            })?;
+        let outcome: crate::mvcc::Outcome<serde_json::Value> = serde_json::from_value(value)?;
+        outcome
+            .result
+            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("{}", error.message))
     }
 
     /// Wait for termination and return any server failure. Cancellation leaves the handle usable.
