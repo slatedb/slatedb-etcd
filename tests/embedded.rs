@@ -7,9 +7,11 @@ use slatedb_etcd::proto::etcdserverpb::{
     auth_client::AuthClient, kv_client::KvClient, lease_client::LeaseClient,
     maintenance_client::MaintenanceClient, watch_client::WatchClient, watch_request,
     AuthEnableRequest, AuthRoleAddRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
-    LeaseGrantRequest, PutRequest, RangeRequest, StatusRequest, WatchCreateRequest, WatchRequest,
+    LeaseGrantRequest, PutRequest, RangeRequest, RangeResponse, StatusRequest, WatchCreateRequest,
+    WatchRequest,
 };
-use slatedb_etcd::server::{Server, ServerConfig};
+use slatedb_etcd::proto::mvccpb::KeyValue;
+use slatedb_etcd::server::{HostServices, Server, ServerConfig};
 use tokio::net::TcpListener;
 
 async fn ready(server: &Server) {
@@ -560,4 +562,137 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
         .into_inner();
     assert_eq!((reply.count, reply.kvs.len(), reply.more), (72, 72, false));
     assert!(reply.kvs.iter().all(|kv| kv.value == value));
+}
+
+/// A host gRPC service that answers `Echo` with the request key as its only row.
+#[derive(Clone)]
+struct Echo;
+
+impl tonic::server::NamedService for Echo {
+    const NAME: &'static str = "test.Echo";
+}
+
+impl tower::Service<axum::http::Request<tonic::body::Body>> for Echo {
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: axum::http::Request<tonic::body::Body>) -> Self::Future {
+        struct Unary;
+        impl tonic::server::UnaryService<RangeRequest> for Unary {
+            type Response = RangeResponse;
+            type Future = std::future::Ready<Result<tonic::Response<RangeResponse>, tonic::Status>>;
+
+            fn call(&mut self, request: tonic::Request<RangeRequest>) -> Self::Future {
+                let kv = KeyValue {
+                    key: request.into_inner().key,
+                    ..Default::default()
+                };
+                std::future::ready(Ok(tonic::Response::new(RangeResponse {
+                    kvs: vec![kv],
+                    ..Default::default()
+                })))
+            }
+        }
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+            Ok(grpc.unary(Unary, request).await)
+        })
+    }
+}
+
+async fn echo(server: &Server, key: &[u8]) -> Result<RangeResponse, tonic::Status> {
+    let channel = tonic::transport::Endpoint::from_shared(server.client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.unwrap();
+    let request = RangeRequest {
+        key: key.to_vec(),
+        ..Default::default()
+    };
+    let path = axum::http::uri::PathAndQuery::from_static("/test.Echo/Echo");
+    let codec = tonic_prost::ProstCodec::default();
+    let reply = grpc
+        .unary(tonic::Request::new(request), path, codec)
+        .await?;
+    Ok(reply.into_inner())
+}
+
+/// The host serves its own gRPC service and HTTP route on the client port, on a single listener
+/// and with a separate peer listener. The etcd services and built-in HTTP paths do not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_services_share_the_client_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    for separate_peer_listener in [false, true] {
+        let mut config = common::single_node(dir.path().join(separate_peer_listener.to_string()));
+        if separate_peer_listener {
+            config.peer_listen = Some("127.0.0.1:0".parse().unwrap());
+        }
+        let routes = axum::Router::new()
+            .route("/host/hello", axum::routing::get(|| async { "hello" }))
+            .route("/version", axum::routing::get(|| async { "shadowed" }));
+        config.host_services = HostServices::default()
+            .add_grpc_service(Echo)
+            .merge_http(routes);
+        let server = Server::start(config).await.unwrap();
+        ready(&server).await;
+        let reply = echo(&server, b"ping").await.unwrap();
+        assert_eq!(reply.kvs[0].key, b"ping");
+        put(&server, b"etcd", b"unchanged").await;
+        assert_eq!(get(&server, b"etcd").await, b"unchanged");
+        let http = reqwest::Client::new();
+        let url = |path: &str| format!("{}{path}", server.client_url());
+        let hello = http.get(url("/host/hello")).send().await.unwrap();
+        assert_eq!(hello.text().await.unwrap(), "hello");
+        let version = http.get(url("/version")).send().await.unwrap();
+        assert!(version.text().await.unwrap().contains("etcdserver"));
+        let missing = http.get(url("/host/missing")).send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let status = http.get(url("/metrics")).send().await.unwrap();
+        assert!(status.status().is_success());
+        if separate_peer_listener {
+            // The peer listener serves no host route.
+            let peer = format!("http://{}/host/hello", server.peer_addr());
+            let reply = http.get(peer).send().await.unwrap();
+            assert_eq!(reply.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// A host gRPC service cannot replace a built-in service or another host service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_services_reject_a_taken_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, health) = tonic_health::server::health_reporter();
+    let config = |services: HostServices| ServerConfig {
+        host_services: services,
+        ..common::single_node(dir.path())
+    };
+    for (services, name) in [
+        (
+            HostServices::default().add_grpc_service(health),
+            "grpc.health.v1.Health",
+        ),
+        (
+            HostServices::default()
+                .add_grpc_service(Echo)
+                .add_grpc_service(Echo),
+            "test.Echo",
+        ),
+    ] {
+        let error = Server::start(config(services)).await.err().unwrap();
+        assert!(error.to_string().contains(name), "{error:#}");
+        assert!(!dir.path().exists() || dir.path().read_dir().unwrap().next().is_none());
+    }
 }

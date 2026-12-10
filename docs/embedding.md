@@ -93,6 +93,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `view_max_age` | Set the age of the oldest unflushed write that starts a checkpoint. |
 | `strict_reconfiguration` | Enable quorum health checks for membership changes. |
 | `max_learners` | Most learners that a member add can leave; 1 by default, as in etcd. |
+| `host_services` | Serve host gRPC services and HTTP routes on the client listener. |
 
 Start all initial members before waiting for readiness.
 A three-voter group needs two available voters.
@@ -108,6 +109,30 @@ Rust callers can use the generated Tonic clients in `proto::etcdserverpb`.
 These clients expose KV, Txn, Watch, Lease, Auth, Cluster, and Maintenance methods.
 Requests use the same gRPC handlers as external clients, including authentication and authorization.
 The lifecycle API does not expose unrestricted access to the state machine.
+
+## Serve host services
+
+A host can serve its own gRPC services and HTTP routes on the client port.
+Add them to `ServerConfig::host_services` before `Server::start`:
+
+```rust
+use slatedb_etcd::server::HostServices;
+
+config.host_services = HostServices::default()
+    .add_grpc_service(my_pb::my_server::MyServer::new(service))
+    .merge_http(axum::Router::new().route("/my/api", axum::routing::get(handler)));
+```
+
+The services must use the Tonic 0.14 and axum 0.8 versions of this crate.
+The built-in etcd services and HTTP paths keep precedence.
+`start` rejects a gRPC service with a built-in name, such as `etcdserverpb.KV`.
+It also rejects a service name that is added twice.
+A host HTTP route on a built-in path, such as `/metrics`, is never reached.
+A request that matches no route gets the usual 404 or gRPC reply.
+A separate peer listener serves no host route.
+
+Host services use the client TLS settings of the listener.
+They do not use etcd authentication, and they record no etcd RPC metrics.
 
 Go programs use the official `go.etcd.io/etcd/client/v3` client.
 Configure it with the advertised client endpoints.

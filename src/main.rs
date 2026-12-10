@@ -325,6 +325,7 @@ async fn run(args: Args) -> Result<()> {
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
         raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
+        host_services: Default::default(),
     };
     let meta_cache_bytes = config.state_cache.meta_bytes;
     let mut server = Server::start(config).await?;

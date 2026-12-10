@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::api::{router, ApiState};
-use crate::grpc::app::{App, Listener};
+use crate::grpc::app::{App, HostGrpc, Listener};
 use crate::node::{Event, LogMemory, Node, NodeOptions};
 use crate::proto::etcdserverpb::{request_op, RangeRequest, RequestOp};
 
@@ -26,6 +26,71 @@ pub const DEFAULT_OVERLAY_MAX_BYTES: u64 = 1 << 30;
 
 /// The default quota usage fraction for the early warning.
 pub const DEFAULT_QUOTA_WARNING_FRACTION: f64 = 0.8;
+
+/// gRPC services and HTTP routes of the host on the client listener, next to the etcd services.
+///
+/// The built-in gRPC services and HTTP paths keep precedence. `Server::start` rejects a gRPC
+/// service with the name of a built-in service, or a name that is added twice. A host HTTP
+/// route on a built-in path is never reached. A request that matches no route gets the usual
+/// reply. The host services see no etcd authentication and record no etcd RPC metrics.
+#[derive(Clone, Default)]
+pub struct HostServices {
+    names: Vec<&'static str>,
+    grpc: tonic::service::Routes,
+    http: Option<axum::Router>,
+}
+
+impl HostServices {
+    /// Serve a tonic service, such as a generated `FooServer`, at `/<NAME>/<method>`.
+    pub fn add_grpc_service<S>(mut self, service: S) -> Self
+    where
+        S: tower::Service<axum::http::Request<tonic::body::Body>, Error = std::convert::Infallible>
+            + tonic::server::NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Response: axum::response::IntoResponse,
+        S::Future: Send + 'static,
+    {
+        // An axum route conflict panics. `validate` reports the duplicate name instead.
+        if !self.names.contains(&S::NAME) {
+            self.grpc = self.grpc.add_service(service);
+        }
+        self.names.push(S::NAME);
+        self
+    }
+
+    /// Serve the routes of `router` after the built-in HTTP paths.
+    pub fn merge_http(mut self, router: axum::Router) -> Self {
+        self.http = Some(match self.http.take() {
+            Some(http) => http.merge(router),
+            None => router,
+        });
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (index, name) in self.names.iter().enumerate() {
+            ensure!(
+                !crate::grpc::app::is_builtin(name),
+                "the host gRPC service {name} has the name of a built-in service"
+            );
+            ensure!(
+                !self.names[..index].contains(name),
+                "the host gRPC service {name} is added twice"
+            );
+        }
+        Ok(())
+    }
+
+    fn grpc(&self) -> Option<HostGrpc> {
+        (!self.names.is_empty()).then(|| HostGrpc {
+            names: self.names.clone(),
+            router: self.grpc.clone().prepare().into_axum_router(),
+        })
+    }
+}
 
 /// Configuration for one member. Preserve its ID, cluster ID, and directory across restarts.
 #[derive(Clone)]
@@ -86,6 +151,8 @@ pub struct ServerConfig {
     pub fault_controls: bool,
     /// etcd's `--heartbeat-interval` and `--election-timeout`. 100 ms and 1 s by default.
     pub raft_timing: crate::node::RaftTiming,
+    /// The gRPC services and HTTP routes of the host on the client listener. None by default.
+    pub host_services: HostServices,
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
@@ -158,6 +225,7 @@ impl ServerConfig {
             view_retention: crate::state::ViewRetention::Fenced,
             fault_controls: false,
             raft_timing: crate::node::RaftTiming::default(),
+            host_services: HostServices::default(),
             #[cfg(test)]
             now_ms: None,
             #[cfg(test)]
@@ -197,6 +265,7 @@ impl Server {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         config.log_memory.validate()?;
         config.state_cache.validate()?;
+        config.host_services.validate()?;
         ensure!(
             (0.0..=1.0).contains(&config.quota_warning_fraction),
             "the quota warning fraction must be from 0 to 1"
@@ -409,6 +478,7 @@ impl Server {
             Some(Listener::Peer),
             None,
             None,
+            None,
             diagnostics.clone(),
         );
         // Like etcd, both listeners serve metrics and health; only the client serves `/version`.
@@ -423,12 +493,19 @@ impl Server {
             .scrape_router(events.clone())
             .merge(health)
             .merge(crate::grpc::version_router());
+        // Host routes come after every built-in path, and before the default 404 reply.
+        let scrape = match config.host_services.http.clone() {
+            Some(http) => scrape.fallback_service(http),
+            None => scrape,
+        };
+        let host = config.host_services.grpc();
         let client_app = if peer_listener.is_some() {
             App::new(
                 servers,
                 Some(Listener::Client),
                 Some(watch_meters),
                 Some(rpc),
+                host,
                 scrape,
             )
         } else {
@@ -437,6 +514,7 @@ impl Server {
                 None,
                 Some(watch_meters),
                 Some(rpc),
+                host,
                 diagnostics.fallback_service(scrape),
             )
         };
