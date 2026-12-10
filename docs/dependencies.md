@@ -43,7 +43,7 @@ See [tikv/raft-engine#395].
 ## Wire format
 
 Upstream Prost output writes packed member IDs in `ConfState`. Raft 0.7.0 wrote unpacked IDs.
-Both decoders accept both forms, so old logs and mixed-version peers still work.
+Both decoders accept both forms, so old logs still decode.
 Raft messages hold `Vec<u8>` fields, so decoding a peer frame copies entry data.
 
 ## Regression checks

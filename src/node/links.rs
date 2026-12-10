@@ -121,7 +121,7 @@ impl PeerLinks {
         std::mem::take(&mut self.failures)
     }
 
-    /// Count the bytes of a frame that came from `peer`.
+    /// Count the Raft message bytes from `peer`.
     pub(super) fn received(&self, peer: u64, bytes: usize) {
         if let Some(meter) = self.traffic.get(&peer) {
             meter.received.fetch_add(bytes as u64, Ordering::Relaxed);

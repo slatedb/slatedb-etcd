@@ -74,7 +74,7 @@ The table gives the responsibility of each module. A module is not always the ow
 | `error` and `storage_fault` | Define the request error and classify storage errors |
 | `storage`, `peer`, `tls`, and `object` | Bind durable logs, transport, security, and objects |
 | `object/cluster_claim` | Create and check the cluster claim, `shared/owner.json` |
-| `peer/receive` | Bound incoming Raft work and return ordered processing receipts |
+| `peer/receive` | Bound incoming Raft work and return ordered receipts for the batches that ask |
 
 Domain modules extend the same StateMachine. They do not add independent mutable state owners.
 The read view contains immutable metadata, a pinned base checkpoint, and overlay segments.

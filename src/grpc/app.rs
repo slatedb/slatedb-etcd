@@ -280,7 +280,7 @@ mod tests {
             "/metrics".to_owned(),
             "/etcdserverpb.Unknown/Range".to_owned(),
             "/etcdserverpb.kv/Range".to_owned(),
-            "/slatedb.peer.Transport/Exchange".to_owned(),
+            "/slatedb.peer.Transport/Flow".to_owned(),
             "//etcdserverpb.KV/Range".to_owned(),
         ];
         for (service, _) in services {

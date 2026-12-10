@@ -1,5 +1,4 @@
 use super::*;
-use crate::ApiError;
 use serde_json::json;
 
 async fn server() -> (
@@ -34,13 +33,25 @@ async fn server_with(
     tokio::task::JoinHandle<Result<()>>,
     prometheus::IntCounter,
 ) {
+    server_routes(store, clients).await
+}
+
+async fn server_routes(
+    store: Option<&str>,
+    clients: mpsc::Sender<Event>,
+) -> (
+    String,
+    mpsc::Receiver<Event>,
+    tokio::task::JoinHandle<Result<()>>,
+    prometheus::IntCounter,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (peers, received) = mpsc::channel(256);
     let refused = prometheus::IntCounter::new("refused", "Refused peer stores.").unwrap();
     let memory = std::sync::Arc::new(slatedb::object_store::memory::InMemory::new());
     let cache = crate::state::StateCache::default();
-    let router = crate::api::router(ApiState {
+    let state = ApiState {
         shared: crate::state::shared::offline_source(memory, "", cache).unwrap(),
         events: clients,
         peer_events: peers,
@@ -52,8 +63,8 @@ async fn server_with(
         prober: None,
         replica: false,
         fault_controls: false,
-    });
-    let task = tokio::spawn(crate::tls::serve(listener, router, None));
+    };
+    let task = tokio::spawn(crate::tls::serve(listener, crate::api::router(state), None));
     (address, received, task, refused)
 }
 
@@ -97,217 +108,8 @@ async fn step(events: &mut mpsc::Receiver<Event>, snapshot: bool) -> crate::node
     }
 }
 
-async fn consumed(messages: &mpsc::Sender<Message>, left: usize) {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while messages.capacity() != 256 - left {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn stream_window_and_snapshot_storage_ack_bound_the_sender() {
-    for snapshot_success in [true, false] {
-        let (address, mut received, server) = server().await;
-        let (messages, queue) = mpsc::channel(256);
-        let (events, mut completed) = mpsc::channel(16);
-        let sender = tokio::spawn(transport(
-            2,
-            address,
-            "stream-test".into(),
-            queue,
-            events,
-            crate::tls::Transport::default(),
-            Default::default(),
-        ));
-        for _ in 0..WINDOW {
-            messages.send(message(false)).await.unwrap();
-        }
-        messages.send(message(true)).await.unwrap();
-        messages.send(message(false)).await.unwrap();
-        let first = step(&mut received, false).await;
-        consumed(&messages, 2).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            messages.capacity(),
-            254,
-            "stream exceeded its unconfirmed window"
-        );
-        first.send(Ok(json!({"accepted": true}))).unwrap();
-        for _ in 1..WINDOW {
-            step(&mut received, false)
-                .await
-                .send(Ok(json!({"accepted": true})))
-                .unwrap();
-        }
-        // The snapshot waits for earlier frames. Later heartbeats flow while the follower copies.
-        let mut pending = None;
-        let mut heartbeat = None;
-        for _ in 0..2 {
-            match next_event(&mut received).await {
-                Event::PeerFrame(message, _, response) => {
-                    if message.get_msg_type() == MessageType::MsgSnapshot {
-                        pending = Some(response);
-                    } else {
-                        heartbeat = Some(response);
-                    }
-                }
-                _ => panic!("expected a peer message"),
-            }
-        }
-        heartbeat
-            .expect("a heartbeat waited for the snapshot")
-            .send(Ok(json!({"accepted": true})))
-            .unwrap();
-        pending
-            .expect("the snapshot was not sent")
-            .send(if snapshot_success {
-                Ok(json!({"accepted": true}))
-            } else {
-                Err(ApiError {
-                    error: "snapshot storage failed".into(),
-                    leader_id: 0,
-                })
-            })
-            .unwrap();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(3), completed.recv())
-                .await
-                .unwrap()
-                .unwrap()
-            {
-                Event::NetworkResult {
-                    snapshot: true,
-                    success,
-                    ..
-                } => {
-                    assert_eq!(success, snapshot_success);
-                    break;
-                }
-                Event::NetworkResult {
-                    snapshot: false,
-                    success: true,
-                    ..
-                } => (),
-                _ => panic!("unexpected transport failure"),
-            }
-        }
-        drop(messages);
-        tokio::time::timeout(Duration::from_secs(3), sender)
-            .await
-            .unwrap()
-            .unwrap();
-        server.abort();
-        let _ = server.await;
-    }
-}
-
-#[tokio::test]
-async fn rejected_stream_reports_a_waiting_snapshot_and_reconnects() {
-    let (address, mut received, server) = server().await;
-    let (messages, queue) = mpsc::channel(256);
-    let (events, mut completed) = mpsc::channel(16);
-    let sender = tokio::spawn(transport(
-        2,
-        address,
-        "stream-test".into(),
-        queue,
-        events,
-        crate::tls::Transport::default(),
-        Default::default(),
-    ));
-    messages.send(message(false)).await.unwrap();
-    messages.send(message(true)).await.unwrap();
-    let response = step(&mut received, false).await;
-    consumed(&messages, 0).await;
-    response
-        .send(Err(ApiError {
-            error: "peer partitioned".into(),
-            leader_id: 0,
-        }))
-        .unwrap();
-    for expected_snapshot in [false, true] {
-        match tokio::time::timeout(Duration::from_secs(3), completed.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Event::NetworkResult {
-                snapshot,
-                success: false,
-                ..
-            } => {
-                assert_eq!(snapshot, expected_snapshot);
-            }
-            _ => panic!("failed stream or snapshot was not reported"),
-        }
-    }
-    messages.send(message(false)).await.unwrap();
-    step(&mut received, false)
-        .await
-        .send(Ok(json!({"accepted": true})))
-        .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), completed.recv())
-            .await
-            .unwrap(),
-        Some(Event::NetworkResult {
-            snapshot: false,
-            success: true,
-            ..
-        })
-    ));
-    drop(messages);
-    sender.await.unwrap();
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn stream_rejects_wrong_clusters_sequences_payloads_and_snapshots() {
-    let (address, mut received, server) = server().await;
-    let channel = crate::tls::Transport::default().channel(&address).unwrap();
-    let mut client = TransportClient::new(channel);
-    let error = client
-        .exchange(Request::new(tokio_stream::empty::<Frame>()))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    for frame in [
-        Frame {
-            sequence: 2,
-            payload: message(false).encode_to_vec(),
-        },
-        Frame {
-            sequence: 1,
-            payload: vec![255],
-        },
-        Frame {
-            sequence: 1,
-            payload: message(true).encode_to_vec(),
-        },
-    ] {
-        let mut request = Request::new(tokio_stream::iter([frame]));
-        request
-            .metadata_mut()
-            .insert("x-cluster-id", "stream-test".parse().unwrap());
-        let error = client
-            .exchange(request)
-            .await
-            .unwrap()
-            .into_inner()
-            .message()
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    }
-    assert!(received.try_recv().is_err());
-    server.abort();
-    let _ = server.await;
-}
-
+/// A batch whose Receipt does not come fails the stream after the progress timeout. The
+/// receiver drops the waiting work, and the next stream works.
 #[tokio::test]
 async fn a_stalled_receipt_times_out_and_releases_server_work() {
     let (address, mut received, server) = server().await;
@@ -323,7 +125,7 @@ async fn a_stalled_receipt_times_out_and_releases_server_work() {
         Default::default(),
     ));
     messages.send(message(false)).await.unwrap();
-    let held = step(&mut received, false).await;
+    let (_, held) = batch(&mut received).await;
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(4), completed.recv())
             .await
@@ -342,10 +144,7 @@ async fn a_stalled_receipt_times_out_and_releases_server_work() {
     .await
     .unwrap();
     messages.send(message(false)).await.unwrap();
-    step(&mut received, false)
-        .await
-        .send(Ok(json!({"accepted": true})))
-        .unwrap();
+    batch(&mut received).await.1.send(Ok(())).unwrap();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(3), completed.recv())
             .await
@@ -362,171 +161,48 @@ async fn a_stalled_receipt_times_out_and_releases_server_work() {
     let _ = server.await;
 }
 
-#[tokio::test]
-async fn large_frames_stop_at_the_independent_byte_target() {
-    let (address, mut received, server) = server().await;
-    let (messages, queue) = mpsc::channel(256);
-    let (events, mut completed) = mpsc::channel(16);
-    let sender = tokio::spawn(transport(
-        2,
-        address,
-        "stream-test".into(),
-        queue,
-        events,
-        crate::tls::Transport::default(),
-        Default::default(),
-    ));
-    let mut large = message(false);
-    large.entries.push(raft::eraftpb::Entry {
-        data: vec![0; 3 * 1024 * 1024],
-        ..Default::default()
-    });
-    for _ in 0..8 {
-        messages.send(large.clone()).await.unwrap();
-    }
-    let first = step(&mut received, false).await;
-    // Six 3 MiB frames cross the target. The sender must leave the final two queued.
-    consumed(&messages, 2).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(messages.capacity(), 254);
-    first.send(Ok(json!({"accepted": true}))).unwrap();
-    for _ in 1..8 {
-        step(&mut received, false)
-            .await
-            .send(Ok(json!({"accepted": true})))
-            .unwrap();
-    }
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), completed.recv())
-            .await
-            .unwrap(),
-        Some(Event::NetworkResult {
-            snapshot: false,
-            success: true,
-            ..
-        })
-    ));
-    drop(messages);
-    sender.await.unwrap();
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn failed_stream_discards_its_backlog_and_rejects_a_queued_snapshot() {
-    let (address, mut received, server) = server().await;
-    let (messages, queue) = mpsc::channel(256);
-    let (events, mut completed) = mpsc::channel(16);
-    let sender = tokio::spawn(transport(
-        2,
-        address,
-        "stream-test".into(),
-        queue,
-        events,
-        crate::tls::Transport::default(),
-        Default::default(),
-    ));
-    for _ in 0..WINDOW + 2 {
-        messages.send(message(false)).await.unwrap();
-    }
-    messages.send(message(true)).await.unwrap();
-    let first = step(&mut received, false).await;
-    consumed(&messages, 3).await;
-    first
-        .send(Err(ApiError {
-            error: "injected peer failure".into(),
-            leader_id: 0,
-        }))
-        .unwrap();
-    for expected_snapshot in [false, true] {
-        match tokio::time::timeout(Duration::from_secs(3), completed.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Event::NetworkResult {
-                snapshot,
-                success: false,
-                ..
-            } => {
-                assert_eq!(snapshot, expected_snapshot);
-            }
-            _ => panic!("failure was not reported"),
-        }
-    }
-    assert_eq!(messages.capacity(), 256);
-    while let Ok(event) = received.try_recv() {
-        let Event::PeerFrame(_, _, response) = event else {
-            continue;
-        };
-        assert!(
-            response.is_closed(),
-            "failed stream kept an accepted message waiter"
-        );
-    }
-    messages.send(message(false)).await.unwrap();
-    step(&mut received, false)
-        .await
-        .send(Ok(json!({"accepted": true})))
-        .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), completed.recv())
-            .await
-            .unwrap(),
-        Some(Event::NetworkResult {
-            snapshot: false,
-            success: true,
-            ..
-        })
-    ));
-    drop(messages);
-    sender.await.unwrap();
-    server.abort();
-    let _ = server.await;
-}
-
+/// The receiver admits at most `WINDOW` batches or about `BYTE_TARGET` bytes before the node
+/// takes them, and sends the Receipts in order.
 #[tokio::test]
 async fn receiver_pipelines_with_count_bytes_and_ordered_receipt_limits() {
     for (payload_bytes, window) in [(0, WINDOW), (3 * 1024 * 1024, 6)] {
         let (address, mut received, server) = server().await;
         let channel = crate::tls::Transport::default().channel(&address).unwrap();
-        let mut client = TransportClient::new(channel).max_encoding_message_size(FRAME_LIMIT);
+        let mut client = TransportClient::new(channel).max_encoding_message_size(BATCH_LIMIT);
         let mut message = message(false);
         message.context = vec![0; payload_bytes];
-        let frames: Vec<_> = (1..=window + 1)
-            .map(|sequence| Frame {
+        let batches: Vec<_> = (1..=window + 1)
+            .map(|sequence| Batch {
                 sequence: sequence as u64,
-                payload: message.encode_to_vec(),
+                messages: vec![message.encode_to_vec()],
+                confirm: true,
             })
             .collect();
-        let mut request = Request::new(tokio_stream::iter(frames));
+        let mut request = Request::new(tokio_stream::iter(batches));
         request
             .metadata_mut()
             .insert("x-cluster-id", "stream-test".parse().unwrap());
-        let mut receipts = client.exchange(request).await.unwrap().into_inner();
+        let mut receipts = client.flow(request).await.unwrap().into_inner();
         let mut held = VecDeque::new();
         for _ in 0..window {
-            held.push_back(step(&mut received, false).await);
+            held.push_back(batch(&mut received).await.1);
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(20), received.recv())
                 .await
                 .is_err()
         );
-        held.pop_back().unwrap().send(Ok(json!({}))).unwrap();
+        held.pop_back().unwrap().send(Ok(())).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(20), receipts.message())
                 .await
                 .is_err()
         );
-        held.pop_front().unwrap().send(Ok(json!({}))).unwrap();
+        held.pop_front().unwrap().send(Ok(())).unwrap();
         assert_eq!(receipts.message().await.unwrap().unwrap().sequence, 1);
-        step(&mut received, false)
-            .await
-            .send(Ok(json!({})))
-            .unwrap();
+        batch(&mut received).await.1.send(Ok(())).unwrap();
         for response in held {
-            response.send(Ok(json!({}))).unwrap();
+            response.send(Ok(())).unwrap();
         }
         for sequence in 2..=window + 1 {
             assert_eq!(
@@ -557,18 +233,12 @@ async fn changed_address_applies_when_the_sender_dials_again() {
     ));
     let reports = tokio::spawn(async move { while reports.recv().await.is_some() {} });
     messages.send(message(false)).await.unwrap();
-    step(&mut first, false)
-        .await
-        .send(Ok(json!({"accepted": true})))
-        .unwrap();
+    batch(&mut first).await.1.send(Ok(())).unwrap();
 
     // A member update to an unreachable URL keeps the working stream, as in etcd.
     address.send_replace("127.0.0.1:1".into());
     messages.send(message(false)).await.unwrap();
-    step(&mut first, false)
-        .await
-        .send(Ok(json!({"accepted": true})))
-        .unwrap();
+    batch(&mut first).await.1.send(Ok(())).unwrap();
 
     // After the stream fails, the sender dials the current URL.
     let (second_address, mut second, second_server) = server().await;
@@ -578,10 +248,10 @@ async fn changed_address_applies_when_the_sender_dials_again() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             messages.send(message(false)).await.unwrap();
-            if let Ok(Some(Event::PeerFrame(_, _, response))) =
+            if let Ok(Some(Event::PeerBatch(_, _, response))) =
                 tokio::time::timeout(Duration::from_millis(200), second.recv()).await
             {
-                response.send(Ok(json!({"accepted": true}))).unwrap();
+                response.send(Ok(())).unwrap();
                 break;
             }
         }
@@ -650,9 +320,10 @@ async fn peers_of_another_store_or_no_store_are_refused_before_raft() {
     let channel = crate::tls::Transport::default().channel(&address).unwrap();
     let mut client = TransportClient::new(channel);
     for store in [None, Some("store-b")] {
-        let mut request = Request::new(tokio_stream::iter([Frame {
+        let mut request = Request::new(tokio_stream::iter([Batch {
             sequence: 1,
-            payload: message(false).encode_to_vec(),
+            messages: vec![message(false).encode_to_vec()],
+            confirm: true,
         }]));
         request
             .metadata_mut()
@@ -660,7 +331,7 @@ async fn peers_of_another_store_or_no_store_are_refused_before_raft() {
         if let Some(store) = store {
             request.metadata_mut().insert(STORE, store.parse().unwrap());
         }
-        let error = client.exchange(request).await.unwrap_err();
+        let error = client.flow(request).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::PermissionDenied, "{store:?}");
         assert_eq!(error.message(), "peer shared store does not match");
     }
@@ -704,10 +375,7 @@ async fn peers_of_another_store_or_no_store_are_refused_before_raft() {
         Default::default(),
     ));
     messages.send(message(false)).await.unwrap();
-    step(&mut received, false)
-        .await
-        .send(Ok(json!({})))
-        .unwrap();
+    batch(&mut received).await.1.send(Ok(())).unwrap();
     assert_eq!(refused.get(), 2 + routes);
     drop(messages);
     sender.await.unwrap();
@@ -732,22 +400,20 @@ async fn a_full_client_queue_does_not_drop_peer_frames() {
     }
 
     let channel = crate::tls::Transport::default().channel(&address).unwrap();
-    let mut request = Request::new(tokio_stream::iter([Frame {
+    let mut request = Request::new(tokio_stream::iter([Batch {
         sequence: 1,
-        payload: message(false).encode_to_vec(),
+        messages: vec![message(false).encode_to_vec()],
+        confirm: true,
     }]));
     request
         .metadata_mut()
         .insert(CLUSTER, "stream-test".parse().unwrap());
     let mut receipts = TransportClient::new(channel)
-        .exchange(request)
+        .flow(request)
         .await
         .unwrap()
         .into_inner();
-    step(&mut received, false)
-        .await
-        .send(Ok(json!({})))
-        .unwrap();
+    batch(&mut received).await.1.send(Ok(())).unwrap();
     assert_eq!(receipts.message().await.unwrap().unwrap().sequence, 1);
 
     let post = Identity::from("stream-test")
@@ -775,4 +441,758 @@ async fn a_full_client_queue_does_not_drop_peer_frames() {
         received.recv().await,
         Some(Event::ViewAck { member: 2, .. })
     ));
+}
+
+/// The next batch of a `Flow` stream, and the reply that the node would send.
+async fn batch(
+    events: &mut mpsc::Receiver<Event>,
+) -> (
+    Vec<Message>,
+    tokio::sync::oneshot::Sender<Result<(), String>>,
+) {
+    match next_event(events).await {
+        Event::PeerBatch(messages, _, response) => (messages, response),
+        _ => panic!("expected a peer batch"),
+    }
+}
+
+async fn network_result(events: &mut mpsc::Receiver<Event>) -> (bool, bool) {
+    match tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Event::NetworkResult {
+            snapshot, success, ..
+        } => (snapshot, success),
+        _ => panic!("expected a network result"),
+    }
+}
+
+fn flow_sender(
+    address: String,
+    queue: mpsc::Receiver<Message>,
+    events: mpsc::Sender<Event>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(transport(
+        2,
+        address,
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        Default::default(),
+    ))
+}
+
+/// The messages that wait in the queue leave in one batch, and the first batch asks for a
+/// Receipt, which reports the link healthy.
+#[tokio::test]
+async fn flow_batches_queued_messages_and_confirms_the_first_batch() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    for _ in 0..5 {
+        messages.send(message(false)).await.unwrap();
+    }
+    let sender = flow_sender(address, queue, events);
+    let (batch1, reply) = batch(&mut received).await;
+    assert_eq!(batch1.len(), 5);
+    reply.send(Ok(())).unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    // Later messages need no Receipt: they leave while the node has not answered.
+    messages.send(message(false)).await.unwrap();
+    let (batch2, _reply) = batch(&mut received).await;
+    assert_eq!(batch2.len(), 1);
+    messages.send(message(false)).await.unwrap();
+    let (batch3, reply) = batch(&mut received).await;
+    assert_eq!(batch3.len(), 1);
+    drop(reply);
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// A snapshot leaves only after the Receipt of the last batch before it, and the messages
+/// after it wait for the snapshot to leave.
+#[tokio::test]
+async fn flow_snapshot_follows_the_confirmed_batches_before_it() {
+    for stored in [true, false] {
+        let (address, mut received, server) = server().await;
+        let (messages, queue) = mpsc::channel(256);
+        let (events, mut completed) = mpsc::channel(16);
+        let sender = flow_sender(address, queue, events);
+        messages.send(message(false)).await.unwrap();
+        let (first, reply) = batch(&mut received).await;
+        assert_eq!(first.len(), 1);
+        reply.send(Ok(())).unwrap();
+        assert_eq!(network_result(&mut completed).await, (false, true));
+        // This batch asks for no Receipt; the snapshot behind it makes the sender ask for one.
+        messages.send(message(false)).await.unwrap();
+        messages.send(message(true)).await.unwrap();
+        messages.send(message(false)).await.unwrap();
+        let (before, reply) = batch(&mut received).await;
+        assert_eq!(before.len(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), received.recv())
+                .await
+                .is_err(),
+            "the snapshot or a later message left before the Receipt"
+        );
+        reply.send(Ok(())).unwrap();
+        // After the Receipt, the snapshot leaves on its own request, and the message behind it on
+        // the stream. Either can reach the node first. The later message does not wait for the
+        // snapshot to be stored.
+        let (mut snapshot, mut after) = (None, false);
+        while !(snapshot.is_some() && after) {
+            match next_event(&mut received).await {
+                Event::PeerFrame(message, _, response) => {
+                    assert_eq!(message.get_msg_type(), MessageType::MsgSnapshot);
+                    snapshot = Some(response);
+                }
+                Event::PeerBatch(messages, _, response) => {
+                    assert_eq!(messages.len(), 1);
+                    assert!(messages
+                        .iter()
+                        .all(|m| m.get_msg_type() != MessageType::MsgSnapshot));
+                    response.send(Ok(())).unwrap();
+                    after = true;
+                }
+                _ => panic!("unexpected event"),
+            }
+        }
+        let reply = if stored {
+            Ok(json!({"accepted": true}))
+        } else {
+            Err(crate::ApiError {
+                error: "snapshot storage failed".into(),
+                leader_id: 0,
+            })
+        };
+        snapshot.unwrap().send(reply).unwrap();
+        assert_eq!(network_result(&mut completed).await, (true, stored));
+        drop(messages);
+        let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+/// A message that the node refuses ends the stream. The sender reports the failure and opens a
+/// new stream for the next message.
+#[tokio::test]
+async fn flow_refused_batch_fails_the_stream_and_reconnects() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    // Two heartbeats and a snapshot wait before the stream opens. The snapshot waits for the
+    // Receipt of their batch, which the node refuses. Two more heartbeats wait behind it.
+    messages.send(message(false)).await.unwrap();
+    messages.send(message(false)).await.unwrap();
+    messages.send(message(true)).await.unwrap();
+    messages.send(message(false)).await.unwrap();
+    messages.send(message(false)).await.unwrap();
+    let traffic = std::sync::Arc::new(crate::metrics::PeerTraffic::default());
+    let sender = tokio::spawn(transport(
+        2,
+        address,
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        traffic.clone(),
+    ));
+    let (batch1, reply) = batch(&mut received).await;
+    assert_eq!(batch1.len(), 2);
+    reply.send(Err("peer message rejected".into())).unwrap();
+    let mut results = vec![
+        network_result(&mut completed).await,
+        network_result(&mut completed).await,
+    ];
+    results.sort();
+    assert_eq!(results, [(false, false), (true, false)]);
+    // The failure drops the queue: the batch, the snapshot, and the two heartbeats are lost.
+    assert_eq!(messages.capacity(), 256);
+    assert_eq!(traffic.failures(), 5);
+    messages.send(message(false)).await.unwrap();
+    let (_, reply) = batch(&mut received).await;
+    reply.send(Ok(())).unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn flow_counts_the_unfinished_batch_when_a_message_is_too_large() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(4);
+    let (events, mut completed) = mpsc::channel(4);
+    let traffic = std::sync::Arc::new(crate::metrics::PeerTraffic::default());
+    let sender = tokio::spawn(transport(
+        2,
+        address,
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        traffic.clone(),
+    ));
+    messages.send(message(false)).await.unwrap();
+    batch(&mut received).await.1.send(Ok(())).unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    messages.try_send(message(false)).unwrap();
+    messages.try_send(message(false)).unwrap();
+    messages.try_send(append(BATCH_LIMIT)).unwrap();
+    messages.try_send(message(false)).unwrap();
+
+    assert_eq!(network_result(&mut completed).await, (false, false));
+    assert_eq!(traffic.failures(), 4);
+    drop(messages);
+    sender.await.unwrap();
+    server.abort();
+}
+
+/// The receiver refuses a stream without the cluster ID, checks the batch sequence, refuses an
+/// empty batch that asks for nothing, and confirms an empty batch that asks for a Receipt.
+#[tokio::test]
+async fn flow_receiver_checks_sequences_and_empty_batches() {
+    let (address, mut received, server) = server().await;
+    let channel = crate::tls::Transport::default().channel(&address).unwrap();
+    let mut client = TransportClient::new(channel);
+    let open = |batches: Vec<Batch>| {
+        let mut request = Request::new(tokio_stream::iter(batches));
+        request
+            .metadata_mut()
+            .insert("x-cluster-id", "stream-test".parse().unwrap());
+        request
+    };
+    let error = client
+        .flow(Request::new(tokio_stream::empty::<Batch>()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    for bad in [
+        Batch {
+            sequence: 2,
+            messages: vec![message(false).encode_to_vec()],
+            confirm: false,
+        },
+        Batch {
+            sequence: 1,
+            messages: vec![],
+            confirm: false,
+        },
+        Batch {
+            sequence: 1,
+            messages: vec![message(true).encode_to_vec()],
+            confirm: false,
+        },
+        Batch {
+            sequence: 1,
+            messages: vec![vec![255]],
+            confirm: false,
+        },
+    ] {
+        let error = client
+            .flow(open(vec![bad]))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    assert!(received.try_recv().is_err());
+    let mut receipts = client
+        .flow(open(vec![Batch {
+            sequence: 1,
+            messages: vec![],
+            confirm: true,
+        }]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipts.message().await.unwrap().unwrap().sequence, 1);
+    server.abort();
+    let _ = server.await;
+}
+
+fn append(bytes: usize) -> Message {
+    Message {
+        from: 1,
+        to: 2,
+        msg_type: MessageType::MsgAppend as i32,
+        entries: vec![raft::eraftpb::Entry {
+            data: vec![b'x'; bytes],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Two messages that each fit a batch, but not together, leave in two batches of one stream.
+#[tokio::test]
+async fn flow_keeps_large_messages_in_separate_batches() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    messages.send(append(768 * 1024)).await.unwrap();
+    messages
+        .send(append(7 * 1024 * 1024 + 512 * 1024))
+        .await
+        .unwrap();
+    let sender = flow_sender(address, queue, events);
+    let (first, reply) = batch(&mut received).await;
+    assert_eq!(first.len(), 1);
+    reply.send(Ok(())).unwrap();
+    let (second, reply) = batch(&mut received).await;
+    assert_eq!(second.len(), 1);
+    assert!(second[0].entries[0].data.len() > 7 * 1024 * 1024);
+    reply.send(Ok(())).unwrap();
+    // One success report and no failure: both went on the first stream.
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), completed.recv())
+            .await
+            .is_err(),
+        "the stream failed"
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// A peer that confirms the first batch and then stops reading, without closing the stream.
+struct StalledPeer;
+
+#[tonic::async_trait]
+impl Transport for StalledPeer {
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let mut incoming = request.into_inner();
+        let (responses, stream) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if let Ok(Some(batch)) = incoming.message().await {
+                let _ = responses
+                    .send(Ok(Receipt {
+                        sequence: batch.sequence,
+                    }))
+                    .await;
+            }
+            // Keep the stream open and read nothing more.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(incoming);
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+}
+
+async fn assert_stalled_timeout(
+    first: Option<Message>,
+    queued: Message,
+    count: usize,
+    expected: std::ops::Range<Duration>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    // Keep the HTTP/2 receive window smaller than one batch of heartbeats.
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .initial_stream_window_size(1024)
+            .add_service(TransportServer::new(StalledPeer))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let (messages, queue) = mpsc::channel(count + 1);
+    let (events, mut completed) = mpsc::channel(16);
+    let sender = flow_sender(address, queue, events);
+    tokio::time::pause();
+    messages.send(message(false)).await.unwrap();
+    // Run the socket handshake without advancing the probe clock.
+    let start = std::time::Instant::now();
+    while completed.is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "peer did not open"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    let filled = Instant::now();
+    if let Some(first) = first {
+        messages.try_send(first).unwrap();
+    }
+    for _ in 0..count {
+        messages.try_send(queued.clone()).unwrap();
+    }
+    let failure = tokio::time::timeout(expected.end, completed.recv())
+        .await
+        .expect("the sender kept the stalled stream");
+    assert!(matches!(
+        failure,
+        Some(Event::NetworkResult { success: false, .. })
+    ));
+    assert!(
+        expected.contains(&filled.elapsed()),
+        "{:?}",
+        filled.elapsed()
+    );
+    sender.abort();
+    server.abort();
+}
+
+/// The stream fills before the next timed probe and below the byte threshold for a Receipt.
+#[tokio::test]
+async fn flow_fails_a_stream_that_stops_taking_batches() {
+    let count = 2 * WINDOW * BATCH_MESSAGES;
+    let heartbeat = message(false);
+    assert!((count + 1) * heartbeat.encoded_len() < BATCH_BYTES);
+    let upper = PROGRESS_TIMEOUT + Duration::from_secs(4);
+    assert_stalled_timeout(None, heartbeat, count, PROGRESS_TIMEOUT..upper).await;
+}
+
+/// A sub-MiB append fills the transport window before a probe is due. The queued
+/// heartbeats must not cause a timeout before the append has time to transfer.
+#[tokio::test]
+async fn full_stream_allows_time_for_an_unconfirmed_append() {
+    let append = append(700 * 1024);
+    let count = 2 * WINDOW * BATCH_MESSAGES;
+    let heartbeat = message(false);
+    let bytes = append.encoded_len() + count * heartbeat.encoded_len();
+    assert!(bytes < BATCH_BYTES);
+    let lower = PROGRESS_TIMEOUT + Duration::from_secs(10);
+    let upper = PROGRESS_TIMEOUT + Duration::from_secs(16);
+    assert_stalled_timeout(Some(append), heartbeat, count, lower..upper).await;
+}
+
+/// One outstanding MiB gets 16 seconds of transfer time and two seconds for the response.
+#[tokio::test]
+async fn flow_bounds_the_wait_for_a_large_receipt() {
+    let lower = Duration::from_secs(18);
+    assert_stalled_timeout(
+        None,
+        append(1024 * 1024),
+        1,
+        lower..lower + Duration::from_millis(100),
+    )
+    .await;
+}
+
+/// A peer that reads one batch every 100 ms and answers each requested Receipt at once. It counts
+/// the messages and the Receipts.
+struct PacedPeer(
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
+
+#[tonic::async_trait]
+impl Transport for PacedPeer {
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let mut incoming = request.into_inner();
+        let messages = self.0.clone();
+        let confirmed = self.1.clone();
+        let (responses, stream) = mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Ok(Some(batch)) = incoming.message().await {
+                messages.fetch_add(batch.messages.len(), std::sync::atomic::Ordering::SeqCst);
+                if batch.confirm {
+                    confirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = responses
+                        .send(Ok(Receipt {
+                            sequence: batch.sequence,
+                        }))
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+}
+
+/// A probe that waits behind batches on a slow but progressing link does not fail the stream,
+/// also while heartbeats keep coming and refill the stream's free room.
+#[tokio::test]
+async fn flow_keeps_a_slow_link_that_makes_progress() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let confirmed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = axum::Router::new().route_service(
+        "/slatedb.peer.Transport/Flow",
+        TransportServer::new(PacedPeer(delivered.clone(), confirmed.clone())),
+    );
+    let server = tokio::spawn(crate::tls::serve(listener, router, None));
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    let sender = flow_sender(address, queue, events);
+    messages.send(message(false)).await.unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    for _ in 0..40 {
+        messages.send(append(768 * 1024)).await.unwrap();
+    }
+    // A heartbeat every 50 ms: the next probe falls due and waits behind the appends, and the
+    // heartbeats refill the room that the stream frees.
+    let mut sent = 41;
+    let all = tokio::time::timeout(Duration::from_secs(20), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < 41
+            || confirmed.load(std::sync::atomic::Ordering::SeqCst) < 2
+        {
+            if messages.try_send(message(false)).is_ok() {
+                sent += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        all.is_ok(),
+        "the slow link took {} of {sent} messages and sent {} Receipts",
+        delivered.load(std::sync::atomic::Ordering::SeqCst),
+        confirmed.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(
+        completed.try_recv().is_err(),
+        "the sender reported a failure"
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// A slow peer: it reads every batch at once and counts the payload bytes, but holds each
+/// requested Receipt after the first until the gate opens.
+struct GatedPeer(
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::watch::Receiver<bool>,
+);
+
+#[tonic::async_trait]
+impl Transport for GatedPeer {
+    type FlowStream = ReceiverStream<Result<Receipt, Status>>;
+
+    async fn flow(
+        &self,
+        request: Request<tonic::Streaming<Batch>>,
+    ) -> Result<Response<Self::FlowStream>, Status> {
+        let mut incoming = request.into_inner();
+        let bytes = self.0.clone();
+        let mut gate = self.1.clone();
+        let (responses, stream) = mpsc::channel(256);
+        tokio::spawn(async move {
+            let mut held = VecDeque::new();
+            let mut first = true;
+            loop {
+                tokio::select! {
+                    batch = incoming.message() => {
+                        let Ok(Some(batch)) = batch else { return; };
+                        let size: usize = batch.messages.iter().map(Vec::len).sum();
+                        bytes.fetch_add(size, std::sync::atomic::Ordering::SeqCst);
+                        if batch.confirm {
+                            held.push_back(batch.sequence);
+                        }
+                    }
+                    _ = gate.changed() => {}
+                }
+                while (first || *gate.borrow()) && !held.is_empty() {
+                    first = false;
+                    let sequence = held.pop_front().unwrap();
+                    let _ = responses.send(Ok(Receipt { sequence })).await;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+}
+
+/// A peer that takes batches but holds their Receipts gets at most about `BYTE_TARGET` bytes:
+/// the rest waits in the link's queue, as on the old stream. Its Receipts release the backlog.
+#[tokio::test]
+async fn flow_stops_at_the_byte_budget_of_a_slow_peer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let router = axum::Router::new().route_service(
+        "/slatedb.peer.Transport/Flow",
+        TransportServer::new(GatedPeer(delivered.clone(), gate)),
+    );
+    let server = tokio::spawn(crate::tls::serve(listener, router, None));
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    let sender = flow_sender(address, queue, events);
+    messages.send(message(false)).await.unwrap();
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    // 36 MiB, well within the 64 batches of the stream.
+    let size = 768 * 1024;
+    for _ in 0..48 {
+        messages.send(append(size)).await.unwrap();
+    }
+    // Wait for the batches up to the budget, then give the sender time to cross it.
+    let floor = BYTE_TARGET - 2 * size;
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < floor {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the sender stopped below the budget");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let held = delivered.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (floor..BYTE_TARGET + BATCH_BYTES + size).contains(&held),
+        "a slow peer took {held} bytes"
+    );
+    assert!(messages.capacity() < 256 - 16, "{}", messages.capacity());
+    open.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while delivered.load(std::sync::atomic::Ordering::SeqCst) < 48 * size {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Receipts did not release the backlog");
+    assert!(
+        completed.try_recv().is_err(),
+        "the sender reported a failure"
+    );
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// A large probe gets time to cross the link. Its Receipt starts the next small probe's timeout.
+#[tokio::test]
+async fn flow_each_receipt_restarts_the_progress_timeout() {
+    for answer_second in [true, false] {
+        let (address, mut received, server) = server().await;
+        let (messages, queue) = mpsc::channel(256);
+        let (events, mut completed) = mpsc::channel(16);
+        let sender = flow_sender(address, queue, events);
+        messages.send(append(1024 * 1024)).await.unwrap();
+        let (_, first) = batch(&mut received).await;
+        // The pending snapshot makes the heartbeat request a Receipt too.
+        messages.send(message(false)).await.unwrap();
+        messages.send(message(true)).await.unwrap();
+        let (_, second) = batch(&mut received).await;
+        tokio::time::sleep(PROGRESS_TIMEOUT + Duration::from_millis(300)).await;
+        first.send(Ok(())).unwrap();
+        assert_eq!(network_result(&mut completed).await, (false, true));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        if answer_second {
+            second.send(Ok(())).unwrap();
+            step(&mut received, true).await.send(Ok(json!({}))).unwrap();
+            assert_eq!(network_result(&mut completed).await, (true, true));
+        } else {
+            // A missing small Receipt still fails before the receiver's five-second deadline.
+            let result = tokio::time::timeout(Duration::from_millis(1200), completed.recv())
+                .await
+                .expect("the sender kept a stream without its Receipt");
+            assert!(matches!(
+                result,
+                Some(Event::NetworkResult {
+                    success: false,
+                    snapshot: false,
+                    ..
+                })
+            ));
+            drop(second);
+        }
+        drop(messages);
+        let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+/// A message that does not fit a batch leaves in the next one, also when more messages follow
+/// and the first Receipt is late, and also on a quiet link after the first probe.
+#[tokio::test]
+async fn flow_sends_a_message_that_starts_the_next_batch() {
+    let (address, mut received, server) = server().await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut completed) = mpsc::channel(16);
+    messages.send(append(768 * 1024)).await.unwrap();
+    messages
+        .send(append(7 * 1024 * 1024 + 512 * 1024))
+        .await
+        .unwrap();
+    messages.send(message(false)).await.unwrap();
+    let sender = flow_sender(address, queue, events);
+    let mut sizes = Vec::new();
+    let mut replies = Vec::new();
+    while sizes.len() < 3 {
+        let (batch, reply) = batch(&mut received).await;
+        sizes.extend(
+            batch
+                .iter()
+                .map(|m| m.entries.first().map_or(0, |e| e.data.len())),
+        );
+        replies.push(reply);
+    }
+    assert_eq!(sizes, [768 * 1024, 7 * 1024 * 1024 + 512 * 1024, 0]);
+    for reply in replies {
+        reply.send(Ok(())).unwrap();
+    }
+    assert_eq!(network_result(&mut completed).await, (false, true));
+    // After the first probe, a split with no traffic behind it.
+    messages.send(append(768 * 1024)).await.unwrap();
+    messages
+        .send(append(7 * 1024 * 1024 + 512 * 1024))
+        .await
+        .unwrap();
+    let mut sizes = Vec::new();
+    while sizes.len() < 2 {
+        let (batch, reply) = batch(&mut received).await;
+        sizes.extend(batch.iter().map(|m| m.entries[0].data.len()));
+        reply.send(Ok(())).unwrap();
+    }
+    assert_eq!(sizes, [768 * 1024, 7 * 1024 * 1024 + 512 * 1024]);
+    drop(messages);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
+    server.abort();
+    let _ = server.await;
+}
+
+/// The receiver refuses a batch above the sender's message limit before it decodes any message.
+#[tokio::test]
+async fn flow_receiver_refuses_too_many_messages() {
+    let (address, mut received, server) = server().await;
+    let channel = crate::tls::Transport::default().channel(&address).unwrap();
+    let mut client = TransportClient::new(channel);
+    let mut request = Request::new(tokio_stream::iter([Batch {
+        sequence: 1,
+        messages: vec![message(false).encode_to_vec(); BATCH_MESSAGES + 1],
+        confirm: false,
+    }]));
+    request
+        .metadata_mut()
+        .insert("x-cluster-id", "stream-test".parse().unwrap());
+    let error = client
+        .flow(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(received.try_recv().is_err());
+    server.abort();
+    let _ = server.await;
 }

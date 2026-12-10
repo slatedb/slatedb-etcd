@@ -201,7 +201,7 @@ impl Simulation {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_store_schedules_with_skewed_clocks() {
     let chosen = std::env::var("SLATEDB_DST_CLOCK_SEEDS").ok();
-    let seeds = chosen.clone().unwrap_or_else(|| "4,8".into());
+    let seeds = chosen.clone().unwrap_or_else(|| "1,4,8".into());
     // Over all seeds: checks of a stored time ahead of the machine clock, writer opens behind the
     // stored time, and GC runs after a clock step ahead that no flush stored.
     let mut reached = [0, 0, 0];

@@ -159,7 +159,7 @@ Each task can resume on another runtime worker after it yields.
 | Other work | Blocking workers handle password checks and metrics encoding. |
 
 Client tasks submit events through a queue with 2,048 slots.
-Peer frames and view acknowledgements have 2,048 queue slots that client requests cannot consume.
+Peer messages and view acknowledgements have 2,048 queue slots that client requests cannot consume.
 The WAL thread publishes checkpoint metadata, or a synced image file, and syncs the truncation.
 It prepares incoming peer snapshots in order before reporting durable completion.
 The owner sends ordered work to WAL and apply. Each worker sends its result back to the owner.
@@ -374,24 +374,36 @@ its thread releases the storage lock.
 
 ### Peer streams
 
-Ordinary Raft messages share one bidirectional gRPC stream per peer.
+Ordinary Raft messages share one bidirectional gRPC `Flow` stream per peer.
 Each direction checks message order with a connection-local sequence number.
 The receiver checks the cluster identity before accepting messages.
 TLS and separate listener rules also apply to this private route.
 
-Each sender and receiver admits at most 64 unacknowledged messages.
-Each direction targets 16 MiB of encoded payload. Admission can cross that target by one frame.
-Each encoded frame must fit 8 MiB plus 1 KiB.
-These limits cover stream payloads, not all transport buffers or the existing Raft message queue.
-The receiver can deliver later messages to Raft while earlier receipts wait for processing.
-This lets Ready jobs share a log write. Receipts remain ordered and wait for owner completion.
-The oldest pending receipt has a five-second server deadline.
-A two-second progress timeout closes stalled streams. Raft retries after connection failure.
-The sender discards the old queue and reports any pending snapshot failure before reconnecting.
+Each `Flow` batch carries up to 256 Raft messages from the link queue. Several messages can
+share a batch up to 1 MiB. A single larger message travels alone. Each encoded batch must fit
+8 MiB plus 1 KiB. The receiver steps a batch in one owner event.
+
+The sender queues up to 64 batches for the stream and holds one more. It stops taking messages
+from the link queue when 16 MiB of sent data waits for a Receipt. The receiver admits up to 64
+batches before the owner takes them. It also targets 16 MiB. One batch can cross either byte
+target. Transport buffers and the Raft message queue use additional memory.
+
+The receiver can deliver later batches to Raft while earlier Receipts wait for owner completion.
+This lets Ready jobs share a log write. The receiver sends Receipts in order. The sender requests
+one on the first batch, about once a second during traffic, after each MiB, and before a snapshot.
+
+The oldest requested Receipt gets two seconds plus one second per 64 KiB of unconfirmed data
+through that probe. A 1 MiB probe gets 18 seconds if it follows a confirmed batch. Taking a batch
+ahead of the probe or receiving the previous Receipt restarts the timer. With no Receipt due, a
+full stream gets the same allowance for the unconfirmed bytes through the waiting batch. The
+receiver gives the owner five seconds to process each complete batch. A refused message also ends
+the stream. The sender discards the old queue and reports any pending snapshot failure.
+Raft retries.
 
 Snapshots retain the separate durable HTTP endpoint.
-The sender waits for earlier stream receipts before sending a snapshot.
-Later messages wait for the snapshot result. A stream receipt cannot confirm snapshot persistence.
+The sender waits for the Receipt of the last batch before sending a snapshot. Later messages then
+continue on the stream, so a heartbeat can arrive while the snapshot is still in flight.
+A stream receipt cannot confirm snapshot persistence.
 Socket tests cover ordering, both admission limits, cancellation, failure, and reconnection.
 DST controls Raft messages directly; it does not model HTTP/2 framing.
 

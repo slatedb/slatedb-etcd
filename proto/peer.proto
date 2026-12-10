@@ -3,12 +3,18 @@ package slatedb.peer;
 
 // Carry ordinary Raft messages over one bounded stream per peer.
 service Transport {
-  rpc Exchange(stream Frame) returns (stream Receipt);
+  // Carry batches of Raft messages. The receiver confirms only the batches that ask for it, and
+  // ends the stream with an error when its member refuses a message.
+  rpc Flow(stream Batch) returns (stream Receipt);
 }
 
-message Frame {
+message Batch {
+  // One more than the sequence of the previous batch on the stream.
   uint64 sequence = 1;
-  bytes payload = 2;
+  // Encoded Raft messages, in order.
+  repeated bytes messages = 2;
+  // Ask for a Receipt once the member took every message.
+  bool confirm = 3;
 }
 
 // Confirm receipt by the Raft owner. This is not a durable Raft acknowledgement.

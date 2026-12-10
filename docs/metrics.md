@@ -177,8 +177,9 @@ The embedded API uses `ServerConfig::metrics`. Basic mode omits this histogram.
 Extensive mode times each RPC until its terminal status, including errors and canceled streams.
 The gRPC latency alert requires extensive mode on both this service and etcd.
 
-Each active peer stream samples the time from a Raft data frame to its receipt.
-It takes an initial sample and samples subsequent traffic at most once per five seconds.
+Each active peer stream samples the time from a batch that asks for a Receipt to that Receipt:
+the first batch, about once a second, and after each MiB sent.
+It counts sent bytes when its local queue accepts a batch.
 Etcd probes peer URLs separately and observes a smoothed RTT. Compare the trends across systems.
 A send failure increments the destination counter. Losing an active connection counts once.
 The failure series appears after a failure. Removing the member removes its peer series.
