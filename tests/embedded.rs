@@ -697,31 +697,34 @@ async fn host_services_reject_a_taken_name() {
     }
 }
 
-/// The member names in a member list, by member ID.
-async fn member_names(server: &Server) -> BTreeMap<u64, String> {
+/// The member names in a member list, by member ID. A linearizable list can fail with
+/// `Unavailable` while leadership moves, so callers retry.
+async fn member_names(server: &Server) -> Result<BTreeMap<u64, String>, tonic::Status> {
     use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberListRequest};
-    ClusterClient::connect(server.client_url())
+    let reply = ClusterClient::connect(server.client_url())
         .await
         .unwrap()
         .member_list(MemberListRequest { linearizable: true })
-        .await
-        .unwrap()
+        .await?;
+    Ok(reply
         .into_inner()
         .members
         .into_iter()
         .map(|member| (member.id, member.name))
-        .collect()
+        .collect())
 }
 
 /// Wait until the member list of `server` shows `expected`.
 async fn expect_names(server: &Server, expected: &BTreeMap<u64, String>) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let names = member_names(server).await;
-        if names == *expected {
-            return;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{names:?}");
+        let names = match member_names(server).await {
+            Ok(names) if names == *expected => return,
+            Ok(names) => format!("{names:?}"),
+            Err(status) if status.code() == tonic::Code::Unavailable => format!("{status}"),
+            Err(status) => panic!("member list failed: {status}"),
+        };
+        assert!(tokio::time::Instant::now() < deadline, "{names}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
