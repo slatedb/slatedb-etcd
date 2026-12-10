@@ -190,6 +190,9 @@ struct Args {
     /// Logical quota in bytes. Zero selects 2 GiB. A negative value disables the quota.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     quota_backend_bytes: i64,
+    /// The largest proposal of a client request, as etcd's flag.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_MAX_REQUEST_BYTES)]
+    max_request_bytes: usize,
     /// Quota usage fraction that sets the early-warning gauge and log. Zero disables it.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_QUOTA_WARNING_FRACTION)]
     quota_warning_fraction: f64,
@@ -312,6 +315,7 @@ async fn run(args: Args) -> Result<()> {
         },
         state_disk_cache_dir: args.state_disk_cache_dir,
         quota_bytes: args.quota_backend_bytes,
+        max_request_bytes: args.max_request_bytes,
         quota_warning_fraction: args.quota_warning_fraction,
         auto_compaction: slatedb_etcd::compactor::Retention::parse(
             args.auto_compaction_mode,

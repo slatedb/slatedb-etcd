@@ -396,6 +396,11 @@ func client(t *testing.T, addresses []string) *clientv3.Client {
 }
 
 func reference(t *testing.T) *clientv3.Client {
+	return referenceConfigured(t, nil)
+}
+
+// referenceConfigured starts the reference etcd after `configure` changes its configuration.
+func referenceConfigured(t *testing.T, configure func(*embed.Config)) *clientv3.Client {
 	cfg := embed.NewConfig()
 	cfg.Dir = t.TempDir()
 	cfg.LogLevel = "error"
@@ -406,6 +411,9 @@ func reference(t *testing.T) *clientv3.Client {
 	cfg.ListenClientUrls = []url.URL{*api}
 	cfg.AdvertiseClientUrls = cfg.ListenClientUrls
 	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+	if configure != nil {
+		configure(cfg)
+	}
 	e, err := embed.StartEtcd(cfg)
 	if err != nil {
 		t.Fatal(err)

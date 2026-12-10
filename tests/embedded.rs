@@ -14,6 +14,216 @@ use slatedb_etcd::proto::mvccpb::KeyValue;
 use slatedb_etcd::server::{HostServices, RaftState, Server, ServerConfig};
 use tokio::net::TcpListener;
 
+/// A Put of `bytes` value bytes through a client that sends messages of any size.
+async fn put_bytes(server: &Server, bytes: usize) -> Result<(), tonic::Status> {
+    KvClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .max_encoding_message_size(usize::MAX)
+        .put(PutRequest {
+            key: b"large".to_vec(),
+            value: vec![b'v'; bytes],
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
+}
+
+/// PD's 150 MiB `--max-request-bytes` admits a 2 MiB Put. With etcd's 1.5 MiB limit, the gRPC
+/// receive limit refuses it, and the proposal check refuses a 1.75 MiB Put, as in etcd. An
+/// embedder also sets PD's 8 GiB quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_size_limit_and_quota_are_configurable() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    for (limit, raised) in [(150 * MIB, true), (1536 * 1024, false)] {
+        let mut config = common::single_node(dir.path().join(limit.to_string()));
+        config.max_request_bytes = limit;
+        config.quota_bytes = 8 << 30;
+        let server = Server::start(config).await.unwrap();
+        ready(&server).await;
+        let status = MaintenanceClient::connect(server.client_url())
+            .await
+            .unwrap()
+            .status(StatusRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.db_size_quota, 8 << 30);
+        let message = put_bytes(&server, 2 * MIB).await;
+        let proposal = put_bytes(&server, 1536 * 1024 + 200 * 1024).await;
+        if raised {
+            message.unwrap();
+            proposal.unwrap();
+            // A write must still fit in one 8 MiB Raft log entry.
+            let entry = put_bytes(&server, 8 * MIB).await.unwrap_err();
+            assert_eq!(entry.code(), tonic::Code::InvalidArgument, "{entry}");
+            assert_eq!(entry.message(), "etcdserver: request is too large");
+            put_bytes(&server, 7 * MIB).await.unwrap();
+            // A 3 MiB permission key is far below the limit as an etcd request, but the
+            // member's own entry for it does not fit in one Raft log entry.
+            use slatedb_etcd::proto::{authpb::Permission, etcdserverpb::*};
+            let mut auth = AuthClient::connect(server.client_url())
+                .await
+                .unwrap()
+                .max_encoding_message_size(usize::MAX);
+            let name = "reader".to_owned();
+            auth.role_add(AuthRoleAddRequest { name: name.clone() })
+                .await
+                .unwrap();
+            let grant = AuthRoleGrantPermissionRequest {
+                name,
+                perm: Some(Permission {
+                    key: vec![b'k'; 3 * MIB],
+                    ..Default::default()
+                }),
+            };
+            let entry = auth.role_grant_permission(grant).await.unwrap_err();
+            assert_eq!(entry.code(), tonic::Code::InvalidArgument, "{entry}");
+            assert_eq!(entry.message(), "etcdserver: request is too large");
+        } else {
+            let message = message.unwrap_err();
+            assert_eq!(message.code(), tonic::Code::ResourceExhausted, "{message}");
+            assert!(message
+                .message()
+                .starts_with("grpc: received message larger than max"));
+            let proposal = proposal.unwrap_err();
+            assert_eq!(proposal.code(), tonic::Code::InvalidArgument, "{proposal}");
+            assert_eq!(proposal.message(), "etcdserver: request is too large");
+        }
+        put(&server, b"small", b"value").await;
+        server.shutdown().await.unwrap();
+    }
+    let mut config = common::single_node(dir.path().join("zero"));
+    config.max_request_bytes = 0;
+    assert!(Server::start(config).await.is_err());
+}
+
+/// A raised limit admits a write near the 8 MiB Raft log entry limit, and peers replicate it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_replicate_a_write_near_the_entry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let servers: Vec<_> = start_three_members(dir.path(), |config| {
+        config.max_request_bytes = 150 * 1024 * 1024;
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    let value = 7 * 1024 * 1024;
+    put_bytes(&servers[0], value).await.unwrap();
+    for server in &servers {
+        let reply = KvClient::connect(server.client_url())
+            .await
+            .unwrap()
+            .max_decoding_message_size(usize::MAX)
+            .range(RangeRequest {
+                key: b"large".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.kvs[0].value.len(), value);
+    }
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// The request size limit covers every replicated client request, not only KV writes. With a
+/// 1 KiB limit, as in a Go etcd comparison, a short role name and a 400-byte permission key pass,
+/// and a 1,200-byte role name, user name, or permission key fails with etcd's error. The RoleAdd
+/// boundary is etcd's. Small Lease and Compact requests pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_size_limit_covers_every_proposal() {
+    use slatedb_etcd::proto::authpb::Permission;
+    use slatedb_etcd::proto::etcdserverpb::{
+        AuthRoleGrantPermissionRequest, CompactionRequest, LeaseRevokeRequest,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::single_node(dir.path());
+    config.max_request_bytes = 1024;
+    let server = Server::start(config).await.unwrap();
+    ready(&server).await;
+    let too_large = |result: Result<(), tonic::Status>| {
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(status.message(), "etcdserver: request is too large");
+    };
+    let long = "r".repeat(1200);
+    let mut auth = AuthClient::connect(server.client_url()).await.unwrap();
+    let role = |name: &str| AuthRoleAddRequest { name: name.into() };
+    auth.role_add(role("short")).await.unwrap();
+    too_large(auth.role_add(role(&long)).await.map(|_| ()));
+    let user = AuthUserAddRequest {
+        name: long.clone(),
+        password: "test-only".into(),
+        ..Default::default()
+    };
+    too_large(auth.user_add(user).await.map(|_| ()));
+    let grant = |key: Vec<u8>| AuthRoleGrantPermissionRequest {
+        name: "short".into(),
+        perm: Some(Permission {
+            key,
+            ..Default::default()
+        }),
+    };
+    auth.role_grant_permission(grant(b"short".to_vec()))
+        .await
+        .unwrap();
+    // etcd measures the protobuf request: a 400-byte key fits in 1 KiB.
+    auth.role_grant_permission(grant(vec![b'k'; 400]))
+        .await
+        .unwrap();
+    // The etcd request of a RoleAdd is its name plus 21 bytes: the boundary is 1,003 bytes.
+    auth.role_add(role(&"b".repeat(1003))).await.unwrap();
+    too_large(auth.role_add(role(&"c".repeat(1004))).await.map(|_| ()));
+    too_large(
+        auth.role_grant_permission(grant(long.clone().into_bytes()))
+            .await
+            .map(|_| ()),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(server.client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut leases = LeaseClient::new(channel.clone());
+    let lease = leases
+        .lease_grant(LeaseGrantRequest { ttl: 60, id: 0 })
+        .await
+        .unwrap()
+        .into_inner();
+    leases
+        .lease_revoke(LeaseRevokeRequest { id: lease.id })
+        .await
+        .unwrap();
+    let mut kv = KvClient::new(channel);
+    let written = kv
+        .put(PutRequest {
+            key: b"small".to_vec(),
+            value: b"value".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    kv.compact(CompactionRequest {
+        revision: written.header.unwrap().revision,
+        physical: false,
+    })
+    .await
+    .unwrap();
+    let put = PutRequest {
+        key: b"large".to_vec(),
+        value: long.into_bytes(),
+        ..Default::default()
+    };
+    too_large(kv.put(put).await.map(|_| ()));
+    server.shutdown().await.unwrap();
+}
+
 async fn ready(server: &Server) {
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
 }

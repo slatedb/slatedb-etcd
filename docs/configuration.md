@@ -123,6 +123,7 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-file-bytes` | 67108864 | Log file size, at least 65536. Truncation frees whole files. |
 | `--quota-backend-bytes` | 0 | Seeds the quota of a new cluster. Zero selects 2 GiB. |
 | `--quota-warning-fraction` | 0.8 | Quota share that raises the early warning; zero disables it. |
+| `--max-request-bytes` | 1572864 | Largest client write, as in etcd. See the note below. |
 | `--auto-compaction-mode` | periodic | `periodic` keeps a duration; `revision` keeps a count. |
 | `--auto-compaction-retention` | 0 | History to keep. Zero disables automatic compaction. |
 | `--log-cache-bytes` | 8388608 | Cache budget for log entries. |
@@ -133,6 +134,14 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--state-meta-cache-bytes` | auto (see below) | Budget for SST indexes, filters, and stats. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
 | `--state-disk-cache-dir` | data directory | Directory that holds the disk cache in `sst-cache`. |
+
+`--max-request-bytes` sets the largest proposal of a client request, as in etcd. It covers
+KV, Auth, Lease, Compact, and Maintenance requests. Membership changes have no limit, as in etcd.
+The member measures the etcd protobuf request with its header, as etcd does. It counts a 10-byte
+request ID, so it can refuse a request up to 3 bytes smaller than etcd refuses.
+Each etcd gRPC service receives messages up to this size plus 512 KiB.
+A request must also fit in one 8 MiB Raft log entry. A larger request fails with
+`etcdserver: request is too large` at any setting. Use the same value on every member.
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
 Both state cache budgets must be positive. The block cache is 64 MiB by default. The metadata

@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/status"
 )
@@ -87,4 +88,103 @@ func TestRequestSizeLimitsWithAuth(t *testing.T) {
 		sameError(t, actual, expected, fmt.Sprintf("put_margin_%d", margin),
 			clientv3.OpPut("k", value(requestLimit-margin)))
 	}
+}
+
+// TestRequestSizeLimitCoversEveryProposal compares a 1 KiB `--max-request-bytes` with etcd. etcd
+// checks each request that it proposes, so Auth requests have the limit too. Small Lease and
+// Compact requests pass.
+func TestRequestSizeLimitCoversEveryProposal(t *testing.T) {
+	const limit = 1024
+	cluster := newClusterSize(t, 1, "--max-request-bytes", fmt.Sprint(limit))
+	actual := sizeClient(t, cluster.addresses, "", "")
+	expected := sizeClient(t, referenceConfigured(t, func(cfg *embed.Config) {
+		cfg.MaxRequestBytes = limit
+	}).Endpoints(), "", "")
+	long := value(1200)
+	requests := []struct {
+		name string
+		call func(c *clientv3.Client) error
+	}{
+		{"role_add_short", func(c *clientv3.Client) error {
+			_, err := c.RoleAdd(context.Background(), "short")
+			return err
+		}},
+		{"role_add_long", func(c *clientv3.Client) error {
+			_, err := c.RoleAdd(context.Background(), long)
+			return err
+		}},
+		{"user_add_long", func(c *clientv3.Client) error {
+			_, err := c.UserAdd(context.Background(), long, "size-password")
+			return err
+		}},
+		{"grant_key_short", func(c *clientv3.Client) error {
+			_, err := c.RoleGrantPermission(context.Background(), "short", "k", "",
+				clientv3.PermissionType(clientv3.PermReadWrite))
+			return err
+		}},
+		// etcd measures the protobuf request, so a 400-byte key fits in 1 KiB.
+		{"grant_key_400", func(c *clientv3.Client) error {
+			_, err := c.RoleGrantPermission(context.Background(), "short", value(400), "",
+				clientv3.PermissionType(clientv3.PermRead))
+			return err
+		}},
+		{"grant_key_long", func(c *clientv3.Client) error {
+			_, err := c.RoleGrantPermission(context.Background(), "short", long, "",
+				clientv3.PermissionType(clientv3.PermReadWrite))
+			return err
+		}},
+		{"lease_grant", func(c *clientv3.Client) error {
+			_, err := c.Grant(context.Background(), 60)
+			return err
+		}},
+		{"compact", func(c *clientv3.Client) error {
+			put, err := c.Put(context.Background(), "small", "value")
+			if err != nil {
+				return err
+			}
+			_, err = c.Compact(context.Background(), put.Header.Revision)
+			return err
+		}},
+		{"put_long", func(c *clientv3.Client) error {
+			_, err := c.Put(context.Background(), "k", long)
+			return err
+		}},
+	}
+	for _, request := range requests {
+		t.Run(request.name, func(t *testing.T) {
+			ae, be := request.call(actual), request.call(expected)
+			if status.Code(ae) != status.Code(be) || status.Convert(ae).Message() != status.Convert(be).Message() {
+				t.Fatalf("Errors differ: service=%v; etcd=%v", ae, be)
+			}
+			if strings.HasSuffix(request.name, "_long") {
+				require.ErrorContains(t, ae, "etcdserver: request is too large")
+			} else {
+				require.NoError(t, ae)
+			}
+		})
+	}
+	// The longest RoleAdd name that each server accepts. Each name is new.
+	boundary := func(c *clientv3.Client) int {
+		longest, refused := 0, false
+		for n := 990; n <= 1020; n++ {
+			name := fmt.Sprintf("%04d", n) + strings.Repeat("b", n-4)
+			_, err := c.RoleAdd(context.Background(), name)
+			if err == nil {
+				require.False(t, refused, "a longer name passed after a refusal")
+				longest = n
+			} else {
+				require.ErrorContains(t, err, "etcdserver: request is too large")
+				refused = true
+			}
+		}
+		require.True(t, longest > 990 && refused, "the scan must cross the boundary")
+		return longest
+	}
+	// etcd's request ID carries the low 16 bits of its member ID in its top bits, so its varint
+	// takes 7 to 10 bytes. The service counts 10, so it is never more lenient than etcd, and at
+	// most 3 bytes stricter.
+	service, etcd := boundary(actual), boundary(expected)
+	t.Logf("longest RoleAdd name with a %d-byte limit: service %d, etcd %d", limit, service, etcd)
+	require.LessOrEqual(t, service, etcd)
+	require.LessOrEqual(t, etcd-service, 3)
 }

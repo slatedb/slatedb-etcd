@@ -129,6 +129,10 @@ pub struct ServerConfig {
     pub state_disk_cache_dir: Option<PathBuf>,
     /// Zero selects the default 2 GiB quota. A negative value disables the quota.
     pub quota_bytes: i64,
+    /// The largest proposal of a client request, like etcd's `--max-request-bytes`. 1.5 MiB by
+    /// default. Each etcd gRPC service receives messages up to this size plus 512 KiB.
+    /// A write must also fit in one 8 MiB Raft log entry, so a larger write fails at any setting.
+    pub max_request_bytes: usize,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
     pub quota_warning_fraction: f64,
     /// Automatic compaction retention, as etcd's `--auto-compaction-*` flags select it.
@@ -220,6 +224,7 @@ impl ServerConfig {
             state_cache: crate::state::StateCache::default(),
             state_disk_cache_dir: None,
             quota_bytes: 0,
+            max_request_bytes: crate::node::DEFAULT_MAX_REQUEST_BYTES,
             quota_warning_fraction: DEFAULT_QUOTA_WARNING_FRACTION,
             auto_compaction: None,
             auth_token: "simple".into(),
@@ -278,6 +283,10 @@ impl Server {
         config.log_memory.validate()?;
         config.state_cache.validate()?;
         config.host_services.validate()?;
+        ensure!(
+            config.max_request_bytes > 0,
+            "the request size limit must be positive"
+        );
         ensure!(
             (0.0..=1.0).contains(&config.quota_warning_fraction),
             "the quota warning fraction must be from 0 to 1"
@@ -430,6 +439,7 @@ impl Server {
             tokens,
             transport.clone(),
             config.watch_progress_notify_interval,
+            config.max_request_bytes,
         )?;
         let node = Node::open(
             NodeOptions {
@@ -446,6 +456,7 @@ impl Server {
                 state_cache: config.state_cache,
                 state_disk_cache_dir: config.state_disk_cache_dir.clone(),
                 quota_bytes: config.quota_bytes,
+                max_request_bytes: config.max_request_bytes,
                 quota_warning_fraction: config.quota_warning_fraction,
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
