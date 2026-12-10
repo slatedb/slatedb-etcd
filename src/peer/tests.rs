@@ -996,9 +996,7 @@ async fn flow_stops_at_the_byte_budget_of_a_slow_peer() {
     let _ = server.await;
 }
 
-/// Each Receipt gives the next outstanding one a full progress timeout: two probes that left
-/// together keep the stream when the node answers them 1.2 s apart, and the stream still fails
-/// when the second answer does not come.
+/// A large probe gets time to cross the link. Its Receipt starts the next small probe's timeout.
 #[tokio::test]
 async fn flow_each_receipt_restarts_the_progress_timeout() {
     for answer_second in [true, false] {
@@ -1006,34 +1004,32 @@ async fn flow_each_receipt_restarts_the_progress_timeout() {
         let (messages, queue) = mpsc::channel(256);
         let (events, mut completed) = mpsc::channel(16);
         let sender = flow_sender(address, queue, events);
-        messages.send(message(false)).await.unwrap();
-        let (_, reply) = batch(&mut received).await;
-        reply.send(Ok(())).unwrap();
-        assert_eq!(network_result(&mut completed).await, (false, true));
-        // Two 1 MiB appends: each batch asks for a Receipt.
-        messages.send(append(1024 * 1024)).await.unwrap();
         messages.send(append(1024 * 1024)).await.unwrap();
         let (_, first) = batch(&mut received).await;
+        // The pending snapshot makes the heartbeat request a Receipt too.
+        messages.send(message(false)).await.unwrap();
+        messages.send(message(true)).await.unwrap();
         let (_, second) = batch(&mut received).await;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::sleep(PROGRESS_TIMEOUT + Duration::from_millis(300)).await;
         first.send(Ok(())).unwrap();
+        assert_eq!(network_result(&mut completed).await, (false, true));
         tokio::time::sleep(Duration::from_millis(1200)).await;
         if answer_second {
             second.send(Ok(())).unwrap();
-            assert!(
-                tokio::time::timeout(Duration::from_millis(1500), completed.recv())
-                    .await
-                    .is_err(),
-                "the sender dropped a stream that made progress"
-            );
+            step(&mut received, true).await.send(Ok(json!({}))).unwrap();
+            assert_eq!(network_result(&mut completed).await, (true, true));
         } else {
-            // The sender fails near 3.2 s, before the receiver's own 5 s deadline.
-            let result = tokio::time::timeout(Duration::from_millis(1600), completed.recv())
+            // A missing small Receipt still fails before the receiver's five-second deadline.
+            let result = tokio::time::timeout(Duration::from_millis(1200), completed.recv())
                 .await
                 .expect("the sender kept a stream without its Receipt");
             assert!(matches!(
                 result,
-                Some(Event::NetworkResult { success: false, .. })
+                Some(Event::NetworkResult {
+                    success: false,
+                    snapshot: false,
+                    ..
+                })
             ));
             drop(second);
         }

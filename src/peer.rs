@@ -32,6 +32,8 @@ const WINDOW: usize = 64;
 const BYTE_TARGET: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 8 * 1024 * 1024 + 1024;
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Allow time for unconfirmed Raft data to cross a slow peer link.
+const RECEIPT_BYTES_PER_SECOND: u64 = 64 * 1024;
 
 pub(crate) struct Service(ApiState);
 
@@ -465,19 +467,18 @@ async fn run_flow(
                     continue;
                 }
             }
-            // The oldest Receipt is due from the time the stream took its batch. While that batch
-            // waits behind others, each batch that the stream takes is progress. A full stream
-            // that takes no batch fails too.
-            let receipt_since = confirms
-                .front()
-                .map(|&(probe, sent, _, _)| taken.since(probe, sent).max(last_receipt));
-            let since = match (receipt_since, &held) {
-                (Some(receipt), Some((_, at, _))) => Some(receipt.min(*at)),
-                (Some(receipt), None) => Some(receipt),
-                (None, Some((_, at, _))) => Some(*at),
-                (None, None) => None,
+            // The oldest probe covers all bytes since the last Receipt, including its own batch.
+            // While it waits in the request stream, each batch taken is progress.
+            let deadline = match confirms.front() {
+                Some(&(probe, sent, _, bytes)) => {
+                    let since = taken.since(probe, sent).max(last_receipt);
+                    let wire_time = Duration::from_millis(
+                        (bytes - confirmed_bytes) * 1000 / RECEIPT_BYTES_PER_SECOND,
+                    );
+                    Some(since + PROGRESS_TIMEOUT + wire_time)
+                }
+                None => held.as_ref().map(|(_, at, _)| *at + PROGRESS_TIMEOUT),
             };
-            let deadline = since.map_or_else(Instant::now, |at| at + PROGRESS_TIMEOUT);
             tokio::select! {
                 receipt = receipts.message() => {
                     let receipt = receipt?.context("peer stream closed")?;
@@ -513,7 +514,7 @@ async fn run_flow(
                 }
                 // The stream took a batch: look at the deadline again.
                 _ = taken.notify.notified(), if !confirms.is_empty() => {}
-                _ = tokio::time::sleep_until(deadline), if since.is_some() => {
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     anyhow::bail!("peer stream made no progress");
                 }
             }

@@ -159,7 +159,7 @@ Each task can resume on another runtime worker after it yields.
 | Other work | Blocking workers handle password checks and metrics encoding. |
 
 Client tasks submit events through a queue with 2,048 slots.
-Peer frames and view acknowledgements have 2,048 queue slots that client requests cannot consume.
+Peer messages and view acknowledgements have 2,048 queue slots that client requests cannot consume.
 The WAL thread publishes checkpoint metadata, or a synced image file, and syncs the truncation.
 It prepares incoming peer snapshots in order before reporting durable completion.
 The owner sends ordered work to WAL and apply. Each worker sends its result back to the owner.
@@ -379,21 +379,25 @@ Each direction checks message order with a connection-local sequence number.
 The receiver checks the cluster identity before accepting messages.
 TLS and separate listener rules also apply to this private route.
 
-Each `Flow` frame carries the messages that wait in the link queue, at most 256. Several messages
-stay within 1 MiB; a single larger message travels alone. Each encoded frame must fit 8 MiB plus
-1 KiB. The receiver steps a frame in one owner event. The sender queues at most 64 frames for the
-stream and holds one more. It takes no message from the link queue while 16 MiB of sent frames
-wait for a Receipt, a target that one frame can cross, so a slow peer leaves its backlog in the
-link queue. The receiver admits at most 64 frames before the owner takes them, and targets 16 MiB,
-which one frame can cross. These limits cover stream payloads, not all transport buffers or the
-Raft message queue. The receiver can deliver later frames to Raft while earlier Receipts wait for
-processing, so Ready jobs share a log write. Receipts remain ordered and wait for owner completion.
-Raft needs no receipt for each message, so the sender asks for one only on the first batch, about
-once a second as a probe, after each MiB of batches, and before a snapshot. Several requests can be
-outstanding; each Receipt gives the next one a full two-second progress timeout, so a slow link
-that makes progress keeps its stream, and a stalled one closes. The oldest pending Receipt has a
-five-second server deadline. A refused message ends the stream. Raft retries after a failure: the
-sender discards the old queue and reports any pending snapshot failure before reconnecting.
+Each `Flow` batch carries up to 256 Raft messages from the link queue. Several messages can
+share a batch up to 1 MiB. A single larger message travels alone. Each encoded batch must fit
+8 MiB plus 1 KiB. The receiver steps a batch in one owner event.
+
+The sender queues up to 64 batches for the stream and holds one more. It stops taking messages
+from the link queue when 16 MiB of sent data waits for a Receipt. The receiver admits up to 64
+batches before the owner takes them. It also targets 16 MiB. One batch can cross either byte
+target. Transport buffers and the Raft message queue use additional memory.
+
+The receiver can deliver later batches to Raft while earlier Receipts wait for owner completion.
+This lets Ready jobs share a log write. The receiver sends Receipts in order. The sender requests
+one on the first batch, about once a second during traffic, after each MiB, and before a snapshot.
+
+The oldest requested Receipt gets two seconds plus one second per 64 KiB of unconfirmed data
+through that probe. A 1 MiB probe gets 18 seconds if it follows a confirmed batch. Taking a batch
+ahead of the probe or receiving the previous Receipt restarts the timer. With no Receipt due, a
+full stream fails after two seconds without room. The receiver gives the owner five seconds to
+process each complete batch. A refused message also ends the stream.
+The sender discards the old queue and reports any pending snapshot failure. Raft retries.
 
 Snapshots retain the separate durable HTTP endpoint.
 The sender waits for the Receipt of the last batch before sending a snapshot. Later messages then
