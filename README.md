@@ -52,7 +52,7 @@ You need Docker with Compose. This starts three members and a [RustFS][rustfs] o
 ```sh
 git clone https://github.com/slatedb/slatedb-etcd.git
 cd slatedb-etcd
-docker compose up -d
+docker compose up -d --wait
 docker compose exec member-1 etcdctl endpoint health
 docker compose exec member-1 etcdctl put hello world
 docker compose exec member-2 etcdctl get hello

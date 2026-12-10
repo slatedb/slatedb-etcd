@@ -52,11 +52,11 @@ get() {
     fi
 }
 
-compose up -d --no-build
-for n in 1 2 3; do
-    until_ok ctl "$n" endpoint health
-done
+compose up -d --no-build --wait --wait-timeout 120
 ctl 1 put hello world
+for n in 1 2 3; do
+    ctl "$n" endpoint health
+done
 get 2 hello world
 
 # Members 1 and 2 elect a leader if member 3 led, so retry the write until then.
