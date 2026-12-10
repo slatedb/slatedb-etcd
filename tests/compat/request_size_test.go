@@ -122,6 +122,12 @@ func TestRequestSizeLimitCoversEveryProposal(t *testing.T) {
 				clientv3.PermissionType(clientv3.PermReadWrite))
 			return err
 		}},
+		// etcd measures the protobuf request, so a 400-byte key fits in 1 KiB.
+		{"grant_key_400", func(c *clientv3.Client) error {
+			_, err := c.RoleGrantPermission(context.Background(), "short", value(400), "",
+				clientv3.PermissionType(clientv3.PermRead))
+			return err
+		}},
 		{"grant_key_long", func(c *clientv3.Client) error {
 			_, err := c.RoleGrantPermission(context.Background(), "short", long, "",
 				clientv3.PermissionType(clientv3.PermReadWrite))
@@ -157,4 +163,28 @@ func TestRequestSizeLimitCoversEveryProposal(t *testing.T) {
 			}
 		})
 	}
+	// The longest RoleAdd name that each server accepts. Each name is new.
+	boundary := func(c *clientv3.Client) int {
+		longest, refused := 0, false
+		for n := 990; n <= 1020; n++ {
+			name := fmt.Sprintf("%04d", n) + strings.Repeat("b", n-4)
+			_, err := c.RoleAdd(context.Background(), name)
+			if err == nil {
+				require.False(t, refused, "a longer name passed after a refusal")
+				longest = n
+			} else {
+				require.ErrorContains(t, err, "etcdserver: request is too large")
+				refused = true
+			}
+		}
+		require.True(t, longest > 990 && refused, "the scan must cross the boundary")
+		return longest
+	}
+	// etcd's request ID carries the low 16 bits of its member ID in its top bits, so its varint
+	// takes 7 to 10 bytes. The service counts 10, so it is never more lenient than etcd, and at
+	// most 3 bytes stricter.
+	service, etcd := boundary(actual), boundary(expected)
+	t.Logf("longest RoleAdd name with a %d-byte limit: service %d, etcd %d", limit, service, etcd)
+	require.LessOrEqual(t, service, etcd)
+	require.LessOrEqual(t, etcd-service, 3)
 }

@@ -47,6 +47,7 @@ pub(crate) use shared::WriterReport;
 pub(crate) use shared::{Prober, WriteProbeReply, WriteProbeRequest, WRITE_PROBE_ROUTE};
 mod quorum_put;
 mod read;
+mod request_size;
 pub(crate) use proposal::TOO_MANY_REQUESTS;
 pub(crate) use read::table::MAX_PENDING_READS;
 mod ready;
@@ -70,9 +71,6 @@ pub type Response = oneshot::Sender<Result<Value, ApiError>>;
 pub type KvResponse = oneshot::Sender<Result<KvReply, ApiError>>;
 /// etcd's default `--max-request-bytes`: the largest proposal of a client write.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1536 * 1024;
-/// The largest client write at any `--max-request-bytes`. A larger write cannot fit in one Raft
-/// log entry. The margin covers the entry fields that the proposal size does not count.
-const MAX_PROPOSAL_BYTES: usize = cache::MAX_ENTRY_BYTES - 1024;
 /// Typed lease reply. It skips the JSON round trip on the KeepAlive path.
 pub type LeaseResponse = oneshot::Sender<Result<crate::mvcc::Outcome<LeaseReply>, ApiError>>;
 
@@ -1601,62 +1599,6 @@ impl Node {
                 );
             }
         }
-    }
-
-    /// Whether a client request is over `--max-request-bytes`. Every replicated client request
-    /// passes `propose`, so this one check covers Auth, Lease, Compact, Maintenance, and KV.
-    ///
-    /// A KV write keeps etcd's size estimate of `too_large`. Other requests count their encoded
-    /// entry, which is a little larger than etcd's encoding. Like etcd, membership changes have
-    /// no limit: they are configuration changes, not client requests.
-    fn proposal_too_large(&self, command: &RaftCommand, data: &[u8]) -> bool {
-        let (command, credentials) = match command {
-            RaftCommand::Secured {
-                credentials,
-                command,
-                ..
-            } => (command.as_ref(), Some(credentials)),
-            command => (command, None),
-        };
-        match command {
-            RaftCommand::Cluster { .. } => false,
-            RaftCommand::Etcd { etcd, .. } => self.too_large(etcd, credentials),
-            _ => data.len() > self.options.max_request_bytes.min(MAX_PROPOSAL_BYTES),
-        }
-    }
-
-    /// Whether etcd refuses `request` as too large. etcd checks each write that it proposes, and
-    /// a Txn whose immediate branches hold only Ranges is no proposal. The proposal adds a
-    /// request header: the request ID, and with Auth the user name and the auth revision.
-    fn too_large(
-        &self,
-        request: &RequestOp,
-        credentials: Option<&crate::auth::Credentials>,
-    ) -> bool {
-        use crate::proto::etcdserverpb::request_op::Request as Op;
-        use prost::encoding::encoded_len_varint as varint;
-        let read = match &request.request {
-            Some(Op::RequestRange(_)) => true,
-            Some(Op::RequestTxn(txn)) => txn
-                .success
-                .iter()
-                .chain(&txn.failure)
-                .all(|op| matches!(op.request, Some(Op::RequestRange(_)))),
-            _ => false,
-        };
-        if read {
-            return false;
-        }
-        // The request ID is a 64-bit varint. Count its maximum width, 10 bytes: an etcd ID
-        // can be shorter, so etcd can accept a request a few bytes larger than this check.
-        let mut header = 1 + 10;
-        let auth = &self.state.auth;
-        if let Some(user) = credentials.and_then(|c| auth.identity(c).ok()) {
-            header += 1 + varint(user.len() as u64) + user.len();
-            header += 1 + varint(auth.revision);
-        }
-        let proposal = request.encoded_len() + 2 + varint(header as u64) + header;
-        proposal > self.options.max_request_bytes.min(MAX_PROPOSAL_BYTES)
     }
 
     fn error(&self, message: &str) -> ApiError {

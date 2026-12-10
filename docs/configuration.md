@@ -136,8 +136,10 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 
 `--max-request-bytes` sets the largest proposal of a client request, as in etcd. It covers
 KV, Auth, Lease, Compact, and Maintenance requests. Membership changes have no limit, as in etcd.
+The member measures the etcd protobuf request with its header, as etcd does. It counts a 10-byte
+request ID, so it can refuse a request up to 3 bytes smaller than etcd refuses.
 Each etcd gRPC service receives messages up to this size plus 512 KiB.
-A write must also fit in one 8 MiB Raft log entry. A larger write fails with
+A request must also fit in one 8 MiB Raft log entry. A larger request fails with
 `etcdserver: request is too large` at any setting. Use the same value on every member.
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.

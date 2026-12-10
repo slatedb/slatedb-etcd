@@ -608,6 +608,27 @@ async fn the_request_size_limit_and_quota_are_configurable() {
             assert_eq!(entry.code(), tonic::Code::InvalidArgument, "{entry}");
             assert_eq!(entry.message(), "etcdserver: request is too large");
             put_bytes(&server, 7 * MIB).await.unwrap();
+            // A 3 MiB permission key is far below the limit as an etcd request, but the
+            // member's own entry for it does not fit in one Raft log entry.
+            use slatedb_etcd::proto::{authpb::Permission, etcdserverpb::*};
+            let mut auth = AuthClient::connect(server.client_url())
+                .await
+                .unwrap()
+                .max_encoding_message_size(usize::MAX);
+            let name = "reader".to_owned();
+            auth.role_add(AuthRoleAddRequest { name: name.clone() })
+                .await
+                .unwrap();
+            let grant = AuthRoleGrantPermissionRequest {
+                name,
+                perm: Some(Permission {
+                    key: vec![b'k'; 3 * MIB],
+                    ..Default::default()
+                }),
+            };
+            let entry = auth.role_grant_permission(grant).await.unwrap_err();
+            assert_eq!(entry.code(), tonic::Code::InvalidArgument, "{entry}");
+            assert_eq!(entry.message(), "etcdserver: request is too large");
         } else {
             let message = message.unwrap_err();
             assert_eq!(message.code(), tonic::Code::ResourceExhausted, "{message}");
@@ -659,8 +680,9 @@ async fn peers_replicate_a_write_near_the_entry_limit() {
 }
 
 /// The request size limit covers every replicated client request, not only KV writes. With a
-/// 1 KiB limit, as in a Go etcd comparison, a short role name passes, and a 1,200-byte role name,
-/// user name, or permission key fails with etcd's error. Small Lease and Compact requests pass.
+/// 1 KiB limit, as in a Go etcd comparison, a short role name and a 400-byte permission key pass,
+/// and a 1,200-byte role name, user name, or permission key fails with etcd's error. The RoleAdd
+/// boundary is etcd's. Small Lease and Compact requests pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_request_size_limit_covers_every_proposal() {
     use slatedb_etcd::proto::authpb::Permission;
@@ -698,6 +720,13 @@ async fn the_request_size_limit_covers_every_proposal() {
     auth.role_grant_permission(grant(b"short".to_vec()))
         .await
         .unwrap();
+    // etcd measures the protobuf request: a 400-byte key fits in 1 KiB.
+    auth.role_grant_permission(grant(vec![b'k'; 400]))
+        .await
+        .unwrap();
+    // The etcd request of a RoleAdd is its name plus 21 bytes: the boundary is 1,003 bytes.
+    auth.role_add(role(&"b".repeat(1003))).await.unwrap();
+    too_large(auth.role_add(role(&"c".repeat(1004))).await.map(|_| ()));
     too_large(
         auth.role_grant_permission(grant(long.clone().into_bytes()))
             .await
