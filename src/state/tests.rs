@@ -919,6 +919,7 @@ mod members {
             let publish = C::Publish {
                 id: 4,
                 client_urls: vec!["http://127.0.0.1:2383".into()],
+                name: None,
             };
             state
                 .apply_cluster(4, &publish, &admin(), None)

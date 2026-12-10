@@ -37,7 +37,14 @@ pub enum Command {
     Remove(u64),
     Update(MemberUpdateRequest),
     Promote(u64),
-    Publish { id: u64, client_urls: Vec<String> },
+    /// A started member publishes its attributes, as etcd does. `None` selects `node-{id}`, so
+    /// that a member without a configured name writes the same entry as before.
+    Publish {
+        id: u64,
+        client_urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 impl Store {
@@ -50,7 +57,7 @@ impl Store {
                         id,
                         Member {
                             id,
-                            name: format!("node-{id}"),
+                            name: default_name(id),
                             peer_ur_ls: vec![url(address)],
                             client_ur_ls: vec![url(address)],
                             is_learner: false,
@@ -209,9 +216,13 @@ impl Store {
             Command::Promote(id) => {
                 self.members.get_mut(id).unwrap().is_learner = false;
             }
-            Command::Publish { id, client_urls } => {
+            Command::Publish {
+                id,
+                client_urls,
+                name,
+            } => {
                 let member = self.members.get_mut(id).unwrap();
-                member.name = format!("node-{id}");
+                member.name = name.clone().unwrap_or_else(|| default_name(*id));
                 member.client_ur_ls = client_urls.clone();
             }
             Command::List(_) => (),
@@ -252,10 +263,47 @@ pub fn digest(row: &[u8]) -> String {
         .collect()
 }
 
+/// The name of a member without a configured name.
+pub fn default_name(id: u64) -> String {
+    format!("node-{id}")
+}
+
 pub fn url(address: &str) -> String {
     if address.contains("://") {
         address.to_owned()
     } else {
         format!("http://{address}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Publish without a name keeps the entry of earlier versions and the `node-<ID>` name.
+    #[test]
+    fn publish_sets_the_configured_or_default_name() {
+        let mut store = Store::initial(&BTreeMap::from([(1, "127.0.0.1:2380".into())]));
+        store.members.get_mut(&1).unwrap().name = String::new();
+        let unnamed = Command::Publish {
+            id: 1,
+            client_urls: vec!["http://127.0.0.1:2379".into()],
+            name: None,
+        };
+        let encoded = serde_json::to_string(&unnamed).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"Publish":{"id":1,"client_urls":["http://127.0.0.1:2379"]}}"#
+        );
+        let decoded: Command = serde_json::from_str(&encoded).unwrap();
+        store.apply(&decoded);
+        assert_eq!(store.members[&1].name, "node-1");
+        store.apply(&Command::Publish {
+            id: 1,
+            client_urls: vec!["http://127.0.0.1:2379".into()],
+            name: Some("pd-1".into()),
+        });
+        assert_eq!(store.members[&1].name, "pd-1");
+        assert_eq!(store.members[&1].client_ur_ls, ["http://127.0.0.1:2379"]);
     }
 }

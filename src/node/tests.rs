@@ -22,6 +22,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         quota_warning_fraction: 0.0,
         auto_compaction: None,
         id: 1,
+        name: None,
         cluster_id: "worker-test".into(),
         dir: dir.to_owned(),
         peers: (1..=3).map(|id| (id, format!("127.0.0.1:{id}"))).collect(),

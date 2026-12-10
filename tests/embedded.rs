@@ -7,9 +7,11 @@ use slatedb_etcd::proto::etcdserverpb::{
     auth_client::AuthClient, kv_client::KvClient, lease_client::LeaseClient,
     maintenance_client::MaintenanceClient, watch_client::WatchClient, watch_request,
     AuthEnableRequest, AuthRoleAddRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
-    LeaseGrantRequest, PutRequest, RangeRequest, StatusRequest, WatchCreateRequest, WatchRequest,
+    LeaseGrantRequest, PutRequest, RangeRequest, RangeResponse, StatusRequest, WatchCreateRequest,
+    WatchRequest,
 };
-use slatedb_etcd::server::{RaftState, Server, ServerConfig};
+use slatedb_etcd::proto::mvccpb::KeyValue;
+use slatedb_etcd::server::{HostServices, RaftState, Server, ServerConfig};
 use tokio::net::TcpListener;
 
 async fn ready(server: &Server) {
@@ -560,6 +562,261 @@ async fn an_unpaginated_range_above_64_mib_returns_every_row() {
         .into_inner();
     assert_eq!((reply.count, reply.kvs.len(), reply.more), (72, 72, false));
     assert!(reply.kvs.iter().all(|kv| kv.value == value));
+}
+
+/// A host gRPC service that answers `Echo` with the request key as its only row.
+#[derive(Clone)]
+struct Echo;
+
+impl tonic::server::NamedService for Echo {
+    const NAME: &'static str = "test.Echo";
+}
+
+impl tower::Service<axum::http::Request<tonic::body::Body>> for Echo {
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: axum::http::Request<tonic::body::Body>) -> Self::Future {
+        struct Unary;
+        impl tonic::server::UnaryService<RangeRequest> for Unary {
+            type Response = RangeResponse;
+            type Future = std::future::Ready<Result<tonic::Response<RangeResponse>, tonic::Status>>;
+
+            fn call(&mut self, request: tonic::Request<RangeRequest>) -> Self::Future {
+                let kv = KeyValue {
+                    key: request.into_inner().key,
+                    ..Default::default()
+                };
+                std::future::ready(Ok(tonic::Response::new(RangeResponse {
+                    kvs: vec![kv],
+                    ..Default::default()
+                })))
+            }
+        }
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+            Ok(grpc.unary(Unary, request).await)
+        })
+    }
+}
+
+async fn echo(server: &Server, key: &[u8]) -> Result<RangeResponse, tonic::Status> {
+    let channel = tonic::transport::Endpoint::from_shared(server.client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.unwrap();
+    let request = RangeRequest {
+        key: key.to_vec(),
+        ..Default::default()
+    };
+    let path = axum::http::uri::PathAndQuery::from_static("/test.Echo/Echo");
+    let codec = tonic_prost::ProstCodec::default();
+    let reply = grpc
+        .unary(tonic::Request::new(request), path, codec)
+        .await?;
+    Ok(reply.into_inner())
+}
+
+/// The host serves its own gRPC service and HTTP route on the client port, on a single listener
+/// and with a separate peer listener. The etcd services and built-in HTTP paths do not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_services_share_the_client_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    for separate_peer_listener in [false, true] {
+        let mut config = common::single_node(dir.path().join(separate_peer_listener.to_string()));
+        if separate_peer_listener {
+            config.peer_listen = Some("127.0.0.1:0".parse().unwrap());
+        }
+        let routes = axum::Router::new()
+            .route("/host/hello", axum::routing::get(|| async { "hello" }))
+            .route("/version", axum::routing::get(|| async { "shadowed" }));
+        config.host_services = HostServices::default()
+            .add_grpc_service(Echo)
+            .merge_http(routes);
+        let server = Server::start(config).await.unwrap();
+        ready(&server).await;
+        let reply = echo(&server, b"ping").await.unwrap();
+        assert_eq!(reply.kvs[0].key, b"ping");
+        put(&server, b"etcd", b"unchanged").await;
+        assert_eq!(get(&server, b"etcd").await, b"unchanged");
+        let http = reqwest::Client::new();
+        let url = |path: &str| format!("{}{path}", server.client_url());
+        let hello = http.get(url("/host/hello")).send().await.unwrap();
+        assert_eq!(hello.text().await.unwrap(), "hello");
+        let version = http.get(url("/version")).send().await.unwrap();
+        assert!(version.text().await.unwrap().contains("etcdserver"));
+        let missing = http.get(url("/host/missing")).send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let status = http.get(url("/metrics")).send().await.unwrap();
+        assert!(status.status().is_success());
+        if separate_peer_listener {
+            // The peer listener serves no host route.
+            let peer = format!("http://{}/host/hello", server.peer_addr());
+            let reply = http.get(peer).send().await.unwrap();
+            assert_eq!(reply.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// A host gRPC service cannot replace a built-in service or another host service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_services_reject_a_taken_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, health) = tonic_health::server::health_reporter();
+    let config = |services: HostServices| ServerConfig {
+        host_services: services,
+        ..common::single_node(dir.path())
+    };
+    for (services, name) in [
+        (
+            HostServices::default().add_grpc_service(health),
+            "grpc.health.v1.Health",
+        ),
+        (
+            HostServices::default()
+                .add_grpc_service(Echo)
+                .add_grpc_service(Echo),
+            "test.Echo",
+        ),
+    ] {
+        let error = Server::start(config(services)).await.err().unwrap();
+        assert!(error.to_string().contains(name), "{error:#}");
+        assert!(!dir.path().exists() || dir.path().read_dir().unwrap().next().is_none());
+    }
+}
+
+/// The member names in a member list, by member ID. A linearizable list can fail with
+/// `Unavailable` while leadership moves, so callers retry.
+async fn member_names(server: &Server) -> Result<BTreeMap<u64, String>, tonic::Status> {
+    use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberListRequest};
+    let reply = ClusterClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .member_list(MemberListRequest { linearizable: true })
+        .await?;
+    Ok(reply
+        .into_inner()
+        .members
+        .into_iter()
+        .map(|member| (member.id, member.name))
+        .collect())
+}
+
+/// Wait until the member list of `server` shows `expected`.
+async fn expect_names(server: &Server, expected: &BTreeMap<u64, String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let names = match member_names(server).await {
+            Ok(names) if names == *expected => return,
+            Ok(names) => format!("{names:?}"),
+            Err(status) if status.code() == tonic::Code::Unavailable => format!("{status}"),
+            Err(status) => panic!("member list failed: {status}"),
+        };
+        assert!(tokio::time::Instant::now() < deadline, "{names}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Each member publishes its configured name, as etcd's `--name`. A member without one shows
+/// `node-<ID>`, and an added member that has not started shows an empty name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_publish_their_configured_names() {
+    use slatedb_etcd::proto::etcdserverpb::{cluster_client::ClusterClient, MemberAddRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let servers: Vec<_> = start_three_members(dir.path(), |config| {
+        config.name = (config.id != 3).then(|| format!("pd-{}", config.id));
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut expected = BTreeMap::from([
+        (1, "pd-1".to_owned()),
+        (2, "pd-2".to_owned()),
+        (3, "node-3".to_owned()),
+    ]);
+    expect_names(&servers[0], &expected).await;
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    let mut cluster = ClusterClient::connect(servers[0].client_url())
+        .await
+        .unwrap();
+    let request = MemberAddRequest {
+        peer_ur_ls: vec![format!("http://{address}")],
+        is_learner: true,
+    };
+    // Strict reconfiguration waits until the leader saw every member active.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let added = loop {
+        match cluster.member_add(request.clone()).await {
+            Ok(added) => break added.into_inner(),
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                assert!(tokio::time::Instant::now() < deadline, "{status}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(status) => panic!("{status}"),
+        }
+    };
+    let member = added.member.unwrap();
+    assert_eq!(member.name, "");
+    let listed: BTreeMap<_, _> = added
+        .members
+        .iter()
+        .map(|m| (m.id, m.name.clone()))
+        .collect();
+    expected.insert(member.id, String::new());
+    assert_eq!(listed, expected);
+    expect_names(&servers[1], &expected).await;
+
+    let mut config = servers[0].config().clone();
+    config.id = member.id;
+    config.name = Some("pd-learner".into());
+    config.dir = dir.path().join("learner");
+    config.listen = address;
+    config.peers.insert(member.id, address.to_string());
+    config.client_peers.insert(member.id, address.to_string());
+    config.join = true;
+    drop(reserved);
+    let learner = Server::start(config).await.unwrap();
+    expected.insert(member.id, "pd-learner".into());
+    expect_names(&servers[2], &expected).await;
+
+    // A restart with another name publishes it again.
+    let mut restart = servers[1].config().clone();
+    restart.name = Some("pd-renamed".into());
+    let mut servers = servers;
+    servers.remove(1).shutdown().await.unwrap();
+    servers.push(Server::start(restart).await.unwrap());
+    expected.insert(2, "pd-renamed".into());
+    expect_names(&servers[0], &expected).await;
+
+    learner.shutdown().await.unwrap();
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_member_name_is_rejected_before_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::single_node(dir.path().join("member"));
+    config.name = Some(String::new());
+    let error = Server::start(config).await.err().unwrap();
+    assert!(error.to_string().contains("member name"), "{error:#}");
+    assert!(!dir.path().join("member").exists());
 }
 
 /// Wait until `receiver` shows a value that satisfies `done`.
