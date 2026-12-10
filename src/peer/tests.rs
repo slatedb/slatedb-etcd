@@ -796,7 +796,12 @@ impl Transport for StalledPeer {
     }
 }
 
-async fn assert_stalled_timeout(queued: Message, count: usize, seconds: u64) {
+async fn assert_stalled_timeout(
+    first: Option<Message>,
+    queued: Message,
+    count: usize,
+    expected: std::ops::Range<Duration>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     // Keep the HTTP/2 receive window smaller than one batch of heartbeats.
@@ -806,7 +811,7 @@ async fn assert_stalled_timeout(queued: Message, count: usize, seconds: u64) {
             .add_service(TransportServer::new(StalledPeer))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
-    let (messages, queue) = mpsc::channel(count);
+    let (messages, queue) = mpsc::channel(count + 1);
     let (events, mut completed) = mpsc::channel(16);
     let sender = flow_sender(address, queue, events);
     tokio::time::pause();
@@ -822,12 +827,13 @@ async fn assert_stalled_timeout(queued: Message, count: usize, seconds: u64) {
     }
     assert_eq!(network_result(&mut completed).await, (false, true));
     let filled = Instant::now();
+    if let Some(first) = first {
+        messages.try_send(first).unwrap();
+    }
     for _ in 0..count {
         messages.try_send(queued.clone()).unwrap();
     }
-    let expected = Duration::from_secs(seconds);
-    let upper = expected + Duration::from_millis(100);
-    let failure = tokio::time::timeout(upper, completed.recv())
+    let failure = tokio::time::timeout(expected.end, completed.recv())
         .await
         .expect("the sender kept the stalled stream");
     assert!(matches!(
@@ -835,7 +841,7 @@ async fn assert_stalled_timeout(queued: Message, count: usize, seconds: u64) {
         Some(Event::NetworkResult { success: false, .. })
     ));
     assert!(
-        (expected..upper).contains(&filled.elapsed()),
+        expected.contains(&filled.elapsed()),
         "{:?}",
         filled.elapsed()
     );
@@ -849,13 +855,35 @@ async fn flow_fails_a_stream_that_stops_taking_batches() {
     let count = 2 * WINDOW * BATCH_MESSAGES;
     let heartbeat = message(false);
     assert!((count + 1) * heartbeat.encoded_len() < BATCH_BYTES);
-    assert_stalled_timeout(heartbeat, count, 2).await;
+    let upper = PROGRESS_TIMEOUT + Duration::from_secs(4);
+    assert_stalled_timeout(None, heartbeat, count, PROGRESS_TIMEOUT..upper).await;
+}
+
+/// A sub-MiB append fills the transport window before a probe is due. The queued
+/// heartbeats must not cause a timeout before the append has time to transfer.
+#[tokio::test]
+async fn full_stream_allows_time_for_an_unconfirmed_append() {
+    let append = append(700 * 1024);
+    let count = 2 * WINDOW * BATCH_MESSAGES;
+    let heartbeat = message(false);
+    let bytes = append.encoded_len() + count * heartbeat.encoded_len();
+    assert!(bytes < BATCH_BYTES);
+    let lower = PROGRESS_TIMEOUT + Duration::from_secs(10);
+    let upper = PROGRESS_TIMEOUT + Duration::from_secs(16);
+    assert_stalled_timeout(Some(append), heartbeat, count, lower..upper).await;
 }
 
 /// One outstanding MiB gets 16 seconds of transfer time and two seconds for the response.
 #[tokio::test]
 async fn flow_bounds_the_wait_for_a_large_receipt() {
-    assert_stalled_timeout(append(1024 * 1024), 1, 18).await;
+    let lower = Duration::from_secs(18);
+    assert_stalled_timeout(
+        None,
+        append(1024 * 1024),
+        1,
+        lower..lower + Duration::from_millis(100),
+    )
+    .await;
 }
 
 /// A peer that reads one batch every 100 ms and answers each requested Receipt at once. It counts

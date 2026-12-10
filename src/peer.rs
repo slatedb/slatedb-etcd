@@ -476,13 +476,18 @@ async fn run_flow(
             let deadline = match confirms.front() {
                 Some(&(probe, sent, _, bytes)) => {
                     let since = taken.since(probe, sent).max(last_receipt);
-                    let wire_time = Duration::from_millis(
-                        (bytes - confirmed_bytes) * 1000 / RECEIPT_BYTES_PER_SECOND,
-                    );
-                    Some(since + PROGRESS_TIMEOUT + wire_time)
+                    Some((since, bytes))
                 }
-                None => held.as_ref().map(|(_, at, _)| *at + PROGRESS_TIMEOUT),
-            };
+                // A sub-MiB append can fill the stream before another probe is due.
+                // Give the bytes ahead of the held batch the same transfer allowance.
+                None => held.as_ref().map(|(_, at, _)| (*at, sent_bytes)),
+            }
+            .map(|(since, bytes)| {
+                let wire_time = Duration::from_millis(
+                    (bytes - confirmed_bytes) * 1000 / RECEIPT_BYTES_PER_SECOND,
+                );
+                since + PROGRESS_TIMEOUT + wire_time
+            });
             tokio::select! {
                 receipt = receipts.message() => {
                     let receipt = receipt?.context("peer stream closed")?;
