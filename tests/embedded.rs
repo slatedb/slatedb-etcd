@@ -1537,3 +1537,95 @@ async fn a_learner_reports_learner_state_and_never_leads() {
         "{seen:?}"
     );
 }
+
+/// A follower forwards Compact and lease requests, then waits until it applies their result.
+/// Under load these waits failed with `too many pending read indexes`, because each took one of
+/// the 256 read slots. Like the waiters of etcd's linearizable read loop, they now share the
+/// ReadIndex batches without a read slot, and wait instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_requests_wait_for_a_busy_read_index_table() {
+    use slatedb_etcd::proto::etcdserverpb::CompactionRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let servers = start_three_members(dir.path(), |config| config.fault_controls = true).await;
+    let servers: Vec<_> = servers.into_iter().flatten().collect();
+    let status = MaintenanceClient::connect(servers[0].client_url())
+        .await
+        .unwrap()
+        .status(StatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let leader = &servers[status.leader as usize - 1];
+    let follower = servers
+        .iter()
+        .find(|s| s.config().id != status.leader)
+        .unwrap();
+    let set_apply_delay = |delay_ms: u64| {
+        reqwest::Client::new()
+            .post(format!("{}/debug/apply-delay", follower.client_url()))
+            .json(&serde_json::json!({ "delay_ms": delay_ms }))
+            .send()
+    };
+    // Each apply on the follower waits 500 ms, so its barriers wait together.
+    set_apply_delay(500)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let revision = KvClient::connect(leader.client_url())
+        .await
+        .unwrap()
+        .put(PutRequest {
+            key: b"compact".to_vec(),
+            value: b"here".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .header
+        .unwrap()
+        .revision;
+    let mut requests = tokio::task::JoinSet::new();
+    // A connection serves up to 200 concurrent streams.
+    for connection in 0..4 {
+        let channel = tonic::transport::Endpoint::from_shared(follower.client_url())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            let mut leases = LeaseClient::new(channel.clone());
+            requests.spawn(async move {
+                let grant = LeaseGrantRequest { ttl: 60, id: 0 };
+                leases.lease_grant(grant).await.map(|_| ())
+            });
+        }
+        if connection == 0 {
+            let mut kv = KvClient::new(channel);
+            requests.spawn(async move {
+                let compact = CompactionRequest {
+                    revision,
+                    physical: false,
+                };
+                kv.compact(compact).await.map(|_| ())
+            });
+        }
+    }
+    let mut failures = vec![];
+    while let Some(result) = requests.join_next().await {
+        if let Err(status) = result.unwrap() {
+            failures.push(status.message().to_owned());
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 321 failed, first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    set_apply_delay(0).await.unwrap();
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}

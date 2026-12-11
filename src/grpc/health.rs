@@ -13,7 +13,12 @@ impl tonic_health::pb::health_server::Health for Service {
         if !matches!(request.get_ref().service.as_str(), "" | "etcdserverpb.KV") {
             return Err(Status::not_found("unknown service"));
         }
-        let status = if self.local_barrier().await.is_ok() {
+        // Like etcd's health Range, the check runs the read path, not only a ReadIndex barrier:
+        // a member whose KV reads fail is not serving.
+        let status = if read_check(&self.events, false, Duration::from_secs(10))
+            .await
+            .is_ok()
+        {
             ServingStatus::Serving
         } else {
             ServingStatus::NotServing
@@ -363,5 +368,56 @@ mod http {
             serde_json::to_string(&body).unwrap_or_default(),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic_health::pb::health_server::Health;
+
+    /// gRPC health runs the KV read, so a member whose ReadIndex barrier passes but whose read
+    /// executor fails reports NOT_SERVING.
+    #[tokio::test]
+    async fn grpc_health_needs_a_kv_read_not_only_a_barrier() {
+        let (events, mut receiver) = mpsc::channel(4);
+        let service = Service::new(
+            1,
+            events,
+            &BTreeMap::new(),
+            crate::auth::TokenIssuer::parse("simple").unwrap(),
+            crate::tls::Transport::default(),
+            DEFAULT_WATCH_PROGRESS_INTERVAL,
+        )
+        .unwrap();
+        let barriers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = barriers.clone();
+        tokio::spawn(async move {
+            while let Some(event) = receiver.recv().await {
+                match event {
+                    Event::ReadBarrier(reply) => {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = reply.send(Ok(serde_json::Value::Null));
+                    }
+                    Event::LinearRead(_, reply) => {
+                        let _ = reply.send(Err(crate::ApiError {
+                            error: "read executor failed".into(),
+                            leader_id: 1,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let status = service
+            .check(Request::new(HealthCheckRequest {
+                service: "etcdserverpb.KV".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(status, ServingStatus::NotServing as i32);
+        assert_eq!(barriers.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

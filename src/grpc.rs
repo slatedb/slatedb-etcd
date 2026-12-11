@@ -212,9 +212,17 @@ impl Service {
             .map_err(|_| Status::unavailable("etcdserver: too many requests"))
     }
 
-    // A forwarded result can supply a revision for the next local STM read.
+    /// Wait until this member applies a ReadIndex proven after the call. A forwarded result can
+    /// then supply a revision for the next local STM read. Like a waiter of etcd's
+    /// `linearizableReadNotify`, the barrier shares the proof of the next read batch.
     async fn local_barrier(&self) -> Result<(), Status> {
-        health::read_check(&self.events, false, Duration::from_secs(10)).await
+        let (tx, rx) = oneshot::channel();
+        self.submit(Event::ReadBarrier(tx))?;
+        let timed_out = "etcdserver: local apply timed out; outcome unknown";
+        wait_reply(rx, Duration::from_secs(10), timed_out)
+            .await?
+            .map_err(|e| Status::unavailable(e.error))?;
+        Ok(())
     }
 
     async fn execute(

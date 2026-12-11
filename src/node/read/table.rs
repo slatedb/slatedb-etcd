@@ -18,6 +18,10 @@ use crate::ApiError;
 /// ReadIndex reads that may wait in the Raft owner's table. One quorum round confirms
 /// every read in a batch, so a larger table lets one round cover more clients.
 pub(crate) const MAX_PENDING_READS: usize = 256;
+/// Read barriers that may wait in the table. A barrier holds only its reply channel, and every
+/// barrier in a batch shares one quorum round, as the waiters of etcd's linearizable read loop
+/// do. The bound only limits memory.
+pub(crate) const MAX_PENDING_BARRIERS: usize = 4096;
 
 struct PendingRead {
     request: Option<RequestOp>,
@@ -34,6 +38,31 @@ struct PendingRead {
     running: bool,
 }
 
+impl PendingRead {
+    fn new(
+        request: Option<RequestOp>,
+        credentials: Option<crate::auth::Credentials>,
+        response: ClientResponse,
+        term: u64,
+        leader: u64,
+        role: StateRole,
+    ) -> Self {
+        Self {
+            request,
+            credentials,
+            response,
+            term,
+            leader,
+            role,
+            started: Instant::now(),
+            index: None,
+            context: None,
+            retry_ticks: 2,
+            running: false,
+        }
+    }
+}
+
 struct RevisionWaiter {
     revision: i64,
     response: Response,
@@ -44,11 +73,15 @@ struct RevisionWaiter {
 ///
 /// A linearizable read waits here for its ReadIndex proof, then for the local apply to reach
 /// the proven index. Then it moves to the queue of the read executor, with the serializable
-/// reads. A read batch has the id of its first read as its ReadIndex context. Lease renewals
-/// take their contexts from the same sequence. `Node` gives the Raft state to each method.
+/// reads. A read barrier joins the same batches, but it ends when the local apply reaches the
+/// proven index, without a read. A batch has the id of its first read or barrier as its
+/// ReadIndex context. Lease renewals take their contexts from the same sequence. `Node` gives
+/// the Raft state to each method.
 pub(in crate::node) struct ReadIndexTable {
     /// Linearizable reads by id, in arrival order.
     reads: BTreeMap<u64, PendingRead>,
+    /// Read barriers by id, in arrival order. They have no request.
+    barriers: BTreeMap<u64, PendingRead>,
     /// Reads that wait for the executor.
     queries: VecDeque<Query>,
     /// Local waits until the applied revision reaches a revision.
@@ -71,6 +104,7 @@ impl ReadIndexTable {
     pub(in crate::node) fn new() -> Self {
         Self {
             reads: BTreeMap::new(),
+            barriers: BTreeMap::new(),
             queries: VecDeque::new(),
             revision_waiters: VecDeque::new(),
             nonce: *uuid::Uuid::new_v4().as_bytes(),
@@ -81,6 +115,11 @@ impl ReadIndexTable {
     /// The number of linearizable reads in the table.
     pub(in crate::node) fn pending(&self) -> usize {
         self.reads.len()
+    }
+
+    /// The number of read barriers in the table.
+    pub(in crate::node) fn barriers(&self) -> usize {
+        self.barriers.len()
     }
 
     /// The number of reads that wait for the executor.
@@ -181,36 +220,50 @@ impl ReadIndexTable {
             response.error(error("read sequence exhausted", leader));
             return;
         };
-        self.reads.insert(
-            id,
-            PendingRead {
-                request: Some(request),
-                credentials,
-                response,
-                term,
-                leader,
-                role,
-                started: Instant::now(),
-                index: None,
-                context: None,
-                retry_ticks: 2,
-                running: false,
-            },
-        );
+        let read = PendingRead::new(Some(request), credentials, response, term, leader, role);
+        self.reads.insert(id, read);
+    }
+
+    /// Add a read barrier under the leadership that `term`, `leader`, and `role` give. It
+    /// answers `Null` when the local apply reaches a ReadIndex proven after it arrived. Like
+    /// etcd's `linearizableReadNotify`, it shares the proof of the next batch and does not take
+    /// the room of a read.
+    pub(in crate::node) fn add_barrier(
+        &mut self,
+        response: Response,
+        term: u64,
+        leader: u64,
+        role: StateRole,
+    ) {
+        if self.barriers.len() >= MAX_PENDING_BARRIERS {
+            let _ = response.send(Err(error("too many pending read barriers", leader)));
+            return;
+        }
+        let Some(id) = self.next_id() else {
+            let _ = response.send(Err(error("read sequence exhausted", leader)));
+            return;
+        };
+        let response = ClientResponse::Json(response);
+        let barrier = PendingRead::new(None, None, response, term, leader, role);
+        self.barriers.insert(id, barrier);
+    }
+
+    /// The reads and the barriers.
+    fn waiters(&mut self) -> impl Iterator<Item = (&u64, &mut PendingRead)> {
+        self.reads.iter_mut().chain(self.barriers.iter_mut())
     }
 
     /// Put the reads without a batch into a new batch. Return its context id, which the caller
     /// sends to the quorum. Nothing starts while an earlier batch waits for its proof.
     pub(in crate::node) fn issue(&mut self) -> Option<u64> {
         if self
-            .reads
-            .values()
-            .any(|read| read.context.is_some() && read.index.is_none())
+            .waiters()
+            .any(|(_, read)| read.context.is_some() && read.index.is_none())
         {
             return None;
         }
         let mut context = None;
-        for (id, read) in &mut self.reads {
+        for (id, read) in self.waiters() {
             if read.context.is_none() {
                 let context = *context.get_or_insert(*id);
                 read.context = Some(context);
@@ -224,7 +277,7 @@ impl ReadIndexTable {
     /// caller sends to the quorum again.
     pub(in crate::node) fn retry(&mut self) -> BTreeSet<u64> {
         let mut retry = BTreeSet::new();
-        for read in self.reads.values_mut() {
+        for (_, read) in self.waiters() {
             if read.index.is_some() || read.context.is_none() {
                 continue;
             }
@@ -248,7 +301,7 @@ impl ReadIndexTable {
         leader: u64,
         role: StateRole,
     ) {
-        for read in self.reads.values_mut() {
+        for (_, read) in self.waiters() {
             if read.context == Some(context)
                 && read.index.is_none()
                 && read.term == term
@@ -264,6 +317,21 @@ impl ReadIndexTable {
     /// reads, so they do not wait for room in the queue: a full queue of wide reads must not
     /// hold back a point read, such as a health check, while an executor task is free.
     pub(in crate::node) fn queue_confirmed(&mut self, applied: u64) {
+        let applied_barriers: Vec<_> = self
+            .barriers
+            .iter()
+            .filter(|(_, barrier)| barrier.index.is_some_and(|index| index <= applied))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in applied_barriers {
+            if let Some(PendingRead {
+                response: ClientResponse::Json(response),
+                ..
+            }) = self.barriers.remove(&id)
+            {
+                let _ = response.send(Ok(Value::Null));
+            }
+        }
         for (id, read) in &mut self.reads {
             if read.index.is_some_and(|index| index <= applied) {
                 if let Some(request) = read.request.take() {
@@ -342,30 +410,32 @@ impl ReadIndexTable {
     /// member. Once it runs, only the executor limit bounds it.
     pub(in crate::node) fn expire(&mut self, term: u64, leader: u64, role: StateRole) -> usize {
         let now = Instant::now();
-        let expired: Vec<_> = self
-            .reads
-            .iter()
-            .filter(|(_, read)| {
-                read.response.is_closed()
-                    || (!read.running && now.duration_since(read.started) > Duration::from_secs(5))
-                    || (read.index.is_none()
-                        && (leader == 0
-                            || read.leader != leader
-                            || read.role != role
-                            || read.term != term))
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let expired = |read: &PendingRead| {
+            read.response.is_closed()
+                || (!read.running && now.duration_since(read.started) > Duration::from_secs(5))
+                || (read.index.is_none()
+                    && (leader == 0
+                        || read.leader != leader
+                        || read.role != role
+                        || read.term != term))
+        };
         let mut failed = BTreeSet::new();
-        for id in expired {
-            if let Some(read) = self.reads.remove(&id) {
-                if read.index.is_none() && !read.response.is_closed() {
-                    failed.extend(read.context);
+        for waiters in [&mut self.reads, &mut self.barriers] {
+            let ids: Vec<_> = waiters
+                .iter()
+                .filter(|(_, read)| expired(read))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                if let Some(read) = waiters.remove(&id) {
+                    if read.index.is_none() && !read.response.is_closed() {
+                        failed.extend(read.context);
+                    }
+                    read.response.error(error(
+                        "read cancelled: leadership changed or request timed out",
+                        leader,
+                    ));
                 }
-                read.response.error(error(
-                    "read cancelled: leadership changed or request timed out",
-                    leader,
-                ));
             }
         }
         // A queued read whose caller already got an error or left must not take an executor slot.
@@ -392,15 +462,16 @@ impl ReadIndexTable {
 
     /// Fail each read whose proven index is above `applied`.
     pub(in crate::node) fn fence(&mut self, applied: u64, message: &str, leader_id: u64) {
-        let fenced: Vec<_> = self
-            .reads
-            .iter()
-            .filter(|(_, read)| read.index.is_some_and(|index| index > applied))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in fenced {
-            if let Some(read) = self.reads.remove(&id) {
-                read.response.error(error(message, leader_id));
+        for waiters in [&mut self.reads, &mut self.barriers] {
+            let fenced: Vec<_> = waiters
+                .iter()
+                .filter(|(_, read)| read.index.is_some_and(|index| index > applied))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in fenced {
+                if let Some(read) = waiters.remove(&id) {
+                    read.response.error(error(message, leader_id));
+                }
             }
         }
     }

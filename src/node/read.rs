@@ -47,6 +47,16 @@ impl Node {
         }
     }
 
+    pub(super) fn read_barrier(&mut self, response: Response) {
+        if self.raw.raft.leader_id == 0 {
+            let _ = response.send(Err(self.error("not leader")));
+        } else {
+            let raft = &self.raw.raft;
+            self.reads
+                .add_barrier(response, raft.term, raft.leader_id, raft.state);
+        }
+    }
+
     pub(super) fn issue_reads(&mut self) {
         // Freeze the batch before asking the quorum. Later requests need a new proof.
         if let Some(context) = self.reads.issue() {
