@@ -9,7 +9,7 @@ use tokio_rustls::rustls::{
     server::danger::{ClientCertVerified, ClientCertVerifier},
     CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, SignatureScheme,
 };
-use x509_parser::asn1_rs::{Any, Tag};
+use x509_parser::asn1_rs::{Any, Class, Tag};
 use x509_parser::oid_registry::OID_X509_COMMON_NAME;
 
 /// etcd's error when a certificate name is not allowed (`TLSInfo.baseConfig` in
@@ -45,6 +45,11 @@ pub(super) fn common_name(cert: &CertificateDer<'_>) -> Result<Option<String>, B
 /// Decode an attribute value as Go 1.25's `parseASN1String` (crypto/x509/parser.go). Go refuses
 /// a value of any other type.
 fn decode(value: &Any<'_>) -> Result<String, BadName> {
+    // Go compares the whole identifier, so a string is universal and primitive. `tag()` holds
+    // only the tag number.
+    if value.header.class() != Class::Universal || value.header.is_constructed() {
+        return Err(BadName);
+    }
     let bytes = value.data;
     let latin1 = || Ok(bytes.iter().map(|&b| char::from(b)).collect());
     match value.tag() {
@@ -410,6 +415,18 @@ pub(super) mod tests {
             (
                 vec![(cn.clone(), universal("u"))],
                 Patch::None,
+                Err(BadName),
+            ),
+            // A string tag number in another class, or in the constructed form. The constructed
+            // value holds a valid UTF8String.
+            (
+                vec![(cn.clone(), utf8("ctxx"))],
+                Patch::Subject(b"\x0c\x04ctxx", b"\x8c\x04ctxx"),
+                Err(BadName),
+            ),
+            (
+                vec![(cn.clone(), utf8("\u{c}\u{2}ab"))],
+                Patch::Subject(b"\x0c\x04\x0c\x02ab", b"\x2c\x04\x0c\x02ab"),
                 Err(BadName),
             ),
             // A bad CN before the last CN.
