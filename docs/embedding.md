@@ -177,6 +177,34 @@ A separate peer listener serves no host route.
 Host services use the client TLS settings of the listener.
 They do not use etcd authentication, and they record no etcd RPC metrics.
 
+## Export host metrics
+
+A host can export its own Prometheus metrics in the scrape of the member.
+Give the member the registry of the host with `HostServices::metrics_registry`:
+
+```rust
+use slatedb_etcd::prometheus::{IntCounter, Registry};
+
+let registry = Registry::new();
+let requests = IntCounter::new("my_requests_total", "Host requests.")?;
+registry.register(Box::new(requests.clone()))?;
+config.host_services = HostServices::default().metrics_registry(registry);
+```
+
+The member registers its meters in this registry when it starts.
+`/metrics` on the client listener and on each `listen_metrics_urls` listener serves the registry.
+One scrape then returns the host metrics and the member metrics.
+Use the `prometheus` crate that `slatedb_etcd::prometheus` re-exports.
+The member does not read the default registry of the `prometheus` crate.
+
+The member uses the names `etcd_*`, `slatedb_etcd_*`, `grpc_server_*`, and `promhttp_*`.
+On Linux it also uses `process_*`.
+`start` fails when the registry already has one of the member names, and the error names it.
+A host registration of a member name after the start also fails.
+The meters stay in the registry after shutdown or a failed start.
+Give each start a new registry.
+Without a registry, the member uses a registry of its own and serves only that one.
+
 Go programs use the official `go.etcd.io/etcd/client/v3` client.
 Configure it with the advertised client endpoints.
 This release does not provide a Go process embedding API or an `embed.Etcd` replacement.

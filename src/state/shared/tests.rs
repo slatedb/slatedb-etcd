@@ -1491,7 +1491,17 @@ async fn open_member(store: Arc<dyn ObjectStore>, dir: &std::path::Path) -> Resu
     };
     let config = crate::object::Config::TestS3(store, s3());
     let cache = StateCache::default();
-    let state = StateMachine::open_bound(&config, dir, None, "cluster", 1, cache, &options).await?;
+    let state = StateMachine::open_bound(
+        &config,
+        dir,
+        None,
+        "cluster",
+        1,
+        cache,
+        &options,
+        Default::default(),
+    )
+    .await?;
     let id = state.store_id();
     state.close().await?;
     Ok(id)
@@ -1524,12 +1534,21 @@ async fn shared_members_touch_the_keys_of_the_guide_policy() {
                 store_id: None,
             };
             let cache = StateCache::default();
-            StateMachine::open_bound(&config, &dir, None, "cluster", member, cache, &options)
-                .await
-                .unwrap()
-                .close()
-                .await
-                .unwrap();
+            StateMachine::open_bound(
+                &config,
+                &dir,
+                None,
+                "cluster",
+                member,
+                cache,
+                &options,
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
         }
     };
     let keys = |set: &std::sync::Mutex<std::collections::BTreeSet<String>>| {

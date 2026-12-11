@@ -1440,6 +1440,7 @@ async fn an_abandoned_restore_keeps_the_store_id_and_restores_another_image() {
                 1,
                 StateCache::default(),
                 &options,
+                Default::default(),
             )
             .await
         }

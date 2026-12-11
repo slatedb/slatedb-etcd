@@ -40,7 +40,10 @@ impl StateMachine {
             shared.pin_max,
             shared.holders.clone(),
         );
-        let mut next = Self::load(admin, location, reads, own)
+        // The candidate keeps the meters of this state, so its own registry is a throwaway one.
+        // The registry of this state can belong to the host, and refuses a second registration.
+        let registry = prometheus::Registry::new();
+        let mut next = Self::load(admin, location, reads, own, registry)
             .await
             .map_err(candidate_fault)?;
         if next.applied_term != 0 && term != 0 {

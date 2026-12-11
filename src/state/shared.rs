@@ -1238,7 +1238,9 @@ pub(crate) fn lock_disk_cache(
 impl StateMachine {
     /// Bind the data directory `dir` to its namespace in `config`, and open the shared state
     /// with the quota and the store ID of the cluster claim.
-    /// The SST disk cache lives in `cache_dir`, or in `dir` without one.
+    /// The SST disk cache lives in `cache_dir`, or in `dir` without one. The state registers
+    /// its meters in `registry`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_bound(
         config: &crate::object::Config,
         dir: &std::path::Path,
@@ -1247,6 +1249,7 @@ impl StateMachine {
         member: u64,
         cache: StateCache,
         options: &Options,
+        registry: prometheus::Registry,
     ) -> Result<Self> {
         let request = cluster_claim::Request {
             quota: options.quota,
@@ -1267,18 +1270,34 @@ impl StateMachine {
             None => options.clone(),
         };
         let store = disk_cache(bound.store, cache_dir.unwrap_or(dir), cache.disk_bytes).await?;
-        Self::open_shared(store, &bound.root, cluster, cache, &options).await
+        Self::open_shared_in(store, &bound.root, cluster, cache, &options, registry).await
     }
 
-    /// Open the shared state of the cluster at `root` in `store`. See the module comment.
-    ///
-    /// No member opens the writer here. The leader opens it in `node/shared`.
+    /// Open the shared state of the cluster at `root` in `store`, with a new registry. See
+    /// `open_shared_in`.
+    #[cfg(test)]
     pub(crate) async fn open_shared(
         store: Arc<dyn ObjectStore>,
         root: &str,
         cluster: &str,
         cache: StateCache,
         options: &Options,
+    ) -> Result<Self> {
+        let registry = prometheus::Registry::new();
+        Self::open_shared_in(store, root, cluster, cache, options, registry).await
+    }
+
+    /// Open the shared state of the cluster at `root` in `store`, and register its meters in
+    /// `registry`. See the module comment.
+    ///
+    /// No member opens the writer here. The leader opens it in `node/shared`.
+    async fn open_shared_in(
+        store: Arc<dyn ObjectStore>,
+        root: &str,
+        cluster: &str,
+        cache: StateCache,
+        options: &Options,
+        registry: prometheus::Registry,
     ) -> Result<Self> {
         cache.validate()?;
         // The state and the peer identity use the store ID of this one read. A bound data
@@ -1367,7 +1386,7 @@ impl StateMachine {
             holders.clone(),
         );
         let reads = shared.live();
-        let mut state = Self::load(admin, location, reads, shared).await?;
+        let mut state = Self::load(admin, location, reads, shared, registry).await?;
         holders.register(&state.metrics.registry)?;
         // The state loads at the row, so its counter and term rows match. The record gives the
         // index and the term of the extension.

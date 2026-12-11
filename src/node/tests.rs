@@ -13,6 +13,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         restore: None,
         state_disk_cache_dir: None,
         raft_timing: RaftTiming::default(),
+        registry: None,
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,

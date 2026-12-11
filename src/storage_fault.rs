@@ -171,7 +171,7 @@ pub(crate) static CORRUPT_READS: LazyLock<prometheus::IntCounter> = LazyLock::ne
 
 /// Add the storage fault metrics to a member registry.
 pub(crate) fn register(registry: &prometheus::Registry) -> anyhow::Result<()> {
-    registry.register(Box::new(CORRUPT_READS.clone()))?;
+    crate::metrics::register(registry, CORRUPT_READS.clone())?;
     Ok(())
 }
 

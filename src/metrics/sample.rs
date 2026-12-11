@@ -4,6 +4,63 @@ use prometheus::proto::{Counter, Gauge, LabelPair, Metric, MetricFamily, MetricT
 
 use super::Sample;
 
+/// The families that `Sample::collect` adds to a scrape. The registry does not hold them, so
+/// [`Reserved`] holds their names there. A host that registers one of them gets an error.
+pub(super) const FAMILIES: [&str; 27] = [
+    "etcd_server_has_leader",
+    "etcd_server_is_leader",
+    "etcd_server_is_learner",
+    "etcd_server_proposals_committed_total",
+    "etcd_server_proposals_applied_total",
+    "etcd_server_proposals_pending",
+    "etcd_server_quota_backend_bytes",
+    "slatedb_etcd_quota_flag_mismatch",
+    "slatedb_etcd_members_mismatch",
+    "etcd_mvcc_db_total_size_in_use_in_bytes",
+    "etcd_debugging_mvcc_current_revision",
+    "etcd_debugging_mvcc_compact_revision",
+    "etcd_debugging_auth_revision",
+    "slatedb_etcd_logical_size_bytes",
+    "slatedb_etcd_quota_warning_bytes",
+    "slatedb_etcd_quota_warning",
+    "etcd_mvcc_db_total_size_in_bytes",
+    "etcd_server_id",
+    "etcd_cluster_version",
+    "etcd_server_version",
+    "etcd_network_known_peers",
+    "etcd_network_active_peers",
+    "etcd_network_peer_sent_bytes_total",
+    "etcd_network_peer_received_bytes_total",
+    "etcd_network_peer_sent_failures_total",
+    "etcd_network_disconnected_peers_total",
+    super::peer::RTT_NAME,
+];
+
+/// A collector that holds the name of one snapshot family and collects nothing.
+pub(super) struct Reserved(prometheus::core::Desc);
+
+impl Reserved {
+    pub fn new(name: &str) -> prometheus::Result<Self> {
+        prometheus::core::Desc::new(
+            name.to_owned(),
+            "A family of the member snapshot.".to_owned(),
+            Vec::new(),
+            Default::default(),
+        )
+        .map(Self)
+    }
+}
+
+impl prometheus::core::Collector for Reserved {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        vec![&self.0]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        Vec::new()
+    }
+}
+
 fn labels<const N: usize>(pairs: [(&str, &str); N]) -> Vec<LabelPair> {
     pairs
         .into_iter()
@@ -215,5 +272,48 @@ impl Sample {
             );
         }
         super::peer::collect(&local, &self.traffic, families);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::metrics::PeerTraffic;
+
+    /// `FAMILIES` names every family of a snapshot that has all its optional parts.
+    #[test]
+    fn reserved_names_cover_the_snapshot() {
+        let traffic = Arc::new(PeerTraffic::default());
+        traffic.failed(1);
+        traffic
+            .disconnected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        traffic.observe_rtt(2, std::time::Duration::from_millis(1));
+        let sample = Sample {
+            id: 1,
+            leader: 1,
+            learner: false,
+            committed: 1,
+            applied: 1,
+            pending: 0,
+            quota: 1,
+            usage: Default::default(),
+            warning_bytes: Some(1),
+            quota_mismatch: false,
+            members_mismatch: false,
+            revision: 1,
+            compact: 0,
+            auth_revision: 0,
+            peers: vec![(1, true), (2, true)],
+            traffic: vec![(2, traffic)],
+        };
+        let mut families = Vec::new();
+        sample.collect(Some(1), &mut families);
+        let collected: BTreeSet<_> = families.iter().map(|f| f.name().to_owned()).collect();
+        let reserved: BTreeSet<_> = FAMILIES.iter().map(|name| name.to_string()).collect();
+        assert_eq!(collected, reserved);
     }
 }

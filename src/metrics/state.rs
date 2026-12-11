@@ -23,8 +23,7 @@ pub(crate) struct StateMeters {
 }
 
 impl StateMeters {
-    pub fn new() -> Result<Self> {
-        let registry = Registry::new();
+    pub fn new(registry: Registry) -> Result<Self> {
         let histogram = |name, help, start, count| -> Result<Histogram> {
             register(
                 &registry,

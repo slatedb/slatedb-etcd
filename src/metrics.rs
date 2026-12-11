@@ -12,7 +12,7 @@ pub(crate) use state::{Active, StateMeters, WatchMeters, Writes};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -31,13 +31,26 @@ pub enum MetricsLevel {
     Extensive,
 }
 
-/// Register `metric` in `registry` and return it.
+/// Register `metric` in `registry` and return it. The error names the metric, because a
+/// registry that a host shares can already hold the name.
 pub(crate) fn register<T: Collector + Clone + 'static>(
     registry: &Registry,
     metric: T,
 ) -> Result<T> {
-    registry.register(Box::new(metric.clone()))?;
+    add(registry, Box::new(metric.clone()))?;
     Ok(metric)
+}
+
+fn add(registry: &Registry, collector: Box<dyn Collector>) -> Result<()> {
+    let names = collector
+        .desc()
+        .iter()
+        .map(|desc| desc.fq_name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    registry
+        .register(collector)
+        .with_context(|| format!("cannot register the metric {names}"))
 }
 
 /// Register a new counter in `registry`.
@@ -128,13 +141,17 @@ pub struct Sample {
 
 impl Member {
     pub fn new(wal: Wal, admin: Arc<slatedb::admin::Admin>, registry: Registry) -> Result<Self> {
-        registry.register(Box::new(wal.fsync))?;
-        registry.register(Box::new(wal.write))?;
-        registry.register(Box::new(wal.bytes))?;
+        register(&registry, wal.fsync)?;
+        register(&registry, wal.write)?;
+        register(&registry, wal.bytes)?;
         #[cfg(target_os = "linux")]
-        registry.register(Box::new(
-            prometheus::process_collector::ProcessCollector::for_self(),
-        ))?;
+        add(
+            &registry,
+            Box::new(prometheus::process_collector::ProcessCollector::for_self()),
+        )?;
+        for name in sample::FAMILIES {
+            add(&registry, Box::new(sample::Reserved::new(name)?))?;
+        }
         let scraping = gauge(
             &registry,
             "promhttp_metric_handler_requests_in_flight",

@@ -96,14 +96,10 @@ pub(in crate::node) struct Gauges {
 impl Gauges {
     pub(in crate::node) fn register(registry: &prometheus::Registry) -> Result<Self> {
         let gauge = |name: &str, help: &str| -> Result<prometheus::IntGauge> {
-            let gauge = prometheus::IntGauge::new(name, help)?;
-            registry.register(Box::new(gauge.clone()))?;
-            Ok(gauge)
+            crate::metrics::gauge(registry, name, help)
         };
         let counter = |name: &str, help: &str| -> Result<prometheus::IntCounter> {
-            let counter = prometheus::IntCounter::new(name, help)?;
-            registry.register(Box::new(counter.clone()))?;
-            Ok(counter)
+            crate::metrics::counter(registry, name, help)
         };
         Ok(Self {
             base: gauge(

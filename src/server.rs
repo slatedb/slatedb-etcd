@@ -39,6 +39,7 @@ pub struct HostServices {
     names: Vec<&'static str>,
     grpc: tonic::service::Routes,
     http: Option<axum::Router>,
+    registry: Option<prometheus::Registry>,
 }
 
 impl HostServices {
@@ -68,6 +69,18 @@ impl HostServices {
             Some(http) => http.merge(router),
             None => router,
         });
+        self
+    }
+
+    /// Register the meters of the member in `registry`, and serve `registry` at `/metrics`.
+    /// The host registers its own metrics in it, and one scrape returns both.
+    ///
+    /// `Server::start` fails when the registry already has a metric name of the member. A later
+    /// host registration of such a name fails in the same way. The meters stay registered after
+    /// shutdown or a failed start, so give each start a new registry. Without a registry, the
+    /// member uses a registry of its own.
+    pub fn metrics_registry(mut self, registry: prometheus::Registry) -> Self {
+        self.registry = Some(registry);
         self
     }
 
@@ -487,6 +500,7 @@ impl Server {
                 restore,
                 transport,
                 raft_timing: config.raft_timing,
+                registry: config.host_services.registry.clone(),
             },
             events.clone(),
         )
@@ -769,3 +783,6 @@ fn resolve_port(address: &mut String, listener: SocketAddr) -> Result<()> {
 
 #[cfg(test)]
 mod raft_state_tests;
+
+#[cfg(test)]
+mod host_metrics_tests;
