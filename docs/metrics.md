@@ -108,7 +108,9 @@ they named another shared store, or none. Every member exports it. See the
 `slatedb_etcd_lease_renewals_cancelled_total` counts KeepAlive requests that the leader cancelled
 because they would finish more than one election timeout after it asked for their ReadIndex
 proof. A later renewal could outlive the deadline that the next leader gives the lease. The client
-gets `Unavailable` and renews again. A rising count means that the leader applies slowly. See
+gets `Unavailable` and renews again. A rising count means that the leader waits too long for the
+quorum to confirm the proof or for its own apply to reach the proven index; the count does not say
+which. See
 [Watch and Lease](architecture.md#watch-and-lease).
 
 ## Shared state gauges
