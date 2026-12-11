@@ -121,7 +121,12 @@ impl ForwardView {
     }
 
     pub(crate) fn applied(&self, revision: i64) -> bool {
-        self.revision.load(Ordering::Acquire) >= revision
+        self.revision() >= revision
+    }
+
+    /// The latest revision that this member applied.
+    pub(crate) fn revision(&self) -> i64 {
+        self.revision.load(Ordering::Acquire)
     }
 }
 

@@ -128,6 +128,11 @@ impl Service {
         Ok(response)
     }
 
+    /// The latest revision that this member applied.
+    pub(super) async fn applied_revision(&self) -> Result<i64, Status> {
+        Ok(self.forward_view().await?.revision())
+    }
+
     async fn forward_view(&self) -> Result<&ForwardView, Status> {
         let unavailable = || Status::unavailable("etcdserver: node unavailable");
         if self.events.is_closed() {

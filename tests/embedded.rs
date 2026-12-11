@@ -7,8 +7,8 @@ use slatedb_etcd::proto::etcdserverpb::{
     auth_client::AuthClient, kv_client::KvClient, lease_client::LeaseClient,
     maintenance_client::MaintenanceClient, watch_client::WatchClient, watch_request,
     AuthEnableRequest, AuthRoleAddRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
-    LeaseGrantRequest, PutRequest, RangeRequest, RangeResponse, StatusRequest, WatchCreateRequest,
-    WatchRequest,
+    LeaseGrantRequest, LeaseKeepAliveRequest, LeaseKeepAliveResponse, LeaseRevokeRequest,
+    PutRequest, RangeRequest, RangeResponse, StatusRequest, WatchCreateRequest, WatchRequest,
 };
 use slatedb_etcd::proto::mvccpb::KeyValue;
 use slatedb_etcd::server::{HostServices, RaftState, Server, ServerConfig};
@@ -138,9 +138,7 @@ async fn peers_replicate_a_write_near_the_entry_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_request_size_limit_covers_every_proposal() {
     use slatedb_etcd::proto::authpb::Permission;
-    use slatedb_etcd::proto::etcdserverpb::{
-        AuthRoleGrantPermissionRequest, CompactionRequest, LeaseRevokeRequest,
-    };
+    use slatedb_etcd::proto::etcdserverpb::{AuthRoleGrantPermissionRequest, CompactionRequest};
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::single_node(dir.path());
     config.max_request_bytes = 1024;
@@ -416,6 +414,108 @@ async fn embedded_three_members_fail_over_and_rejoin() {
         assert_eq!(get(server, b"after").await, b"available");
     }
     for server in servers.into_iter().flatten() {
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// The value of `key` in the applied state of `server`, without a ReadIndex.
+async fn local_value(server: &Server, key: &[u8]) -> Option<Vec<u8>> {
+    let result = KvClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .range(RangeRequest {
+            key: key.to_vec(),
+            serializable: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    result.kvs.into_iter().next().map(|kv| kv.value)
+}
+
+async fn keep_alive(server: &Server, id: i64) -> LeaseKeepAliveResponse {
+    let request = tokio_stream::iter([LeaseKeepAliveRequest { id }]);
+    let mut stream = LeaseClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .lease_keep_alive(request)
+        .await
+        .unwrap()
+        .into_inner();
+    stream.message().await.unwrap().unwrap()
+}
+
+async fn apply_delay(server: &Server, delay_ms: u64) {
+    reqwest::Client::new()
+        .post(format!("{}/debug/apply-delay", server.client_url()))
+        .json(&serde_json::json!({ "delay_ms": delay_ms }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+/// Like etcd, a follower answers a KeepAlive with the TTL of the leader. It does not wait until
+/// its own apply reaches the leader: under load that wait made renewals late by tens of seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_renews_a_lease_without_waiting_for_its_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let servers = start_three_members(dir.path(), |config| config.fault_controls = true).await;
+    let servers: Vec<_> = servers.into_iter().flatten().collect();
+    let status = MaintenanceClient::connect(servers[0].client_url())
+        .await
+        .unwrap()
+        .status(StatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let leader = &servers[status.leader as usize - 1];
+    let follower = servers
+        .iter()
+        .find(|s| s.config().id != status.leader)
+        .unwrap();
+    let mut leases = LeaseClient::connect(leader.client_url()).await.unwrap();
+    let lease = leases
+        .lease_grant(LeaseGrantRequest { ttl: 60, id: 0 })
+        .await
+        .unwrap()
+        .into_inner();
+    put(leader, b"before", b"applied").await;
+    for _ in 0..100 {
+        if local_value(follower, b"before").await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(local_value(follower, b"before").await.is_some());
+
+    // The follower applies each entry 5 s late, so a wait for its apply shows.
+    apply_delay(follower, 5000).await;
+    put(leader, b"pending", b"unapplied").await;
+    let started = std::time::Instant::now();
+    let renewed = keep_alive(follower, lease.id).await;
+    assert_eq!(renewed.ttl, 60);
+    assert_eq!(renewed.id, lease.id);
+    assert_eq!(renewed.header.unwrap().member_id, follower.config().id);
+    assert_eq!(
+        local_value(follower, b"pending").await,
+        None,
+        "the renewal waited {:?} for the follower's apply",
+        started.elapsed()
+    );
+
+    // The leader decides: the follower still holds the revoked lease, but reports TTL 0.
+    leases
+        .lease_revoke(LeaseRevokeRequest { id: lease.id })
+        .await
+        .unwrap();
+    assert_eq!(keep_alive(follower, lease.id).await.ttl, 0);
+    assert_eq!(local_value(follower, b"pending").await, None);
+
+    apply_delay(follower, 0).await;
+    for server in servers {
         server.shutdown().await.unwrap();
     }
 }
