@@ -411,7 +411,7 @@ pub(crate) async fn serve_until<S: ConnectionService>(
                 .1
                 .peer_certificates()
                 .and_then(|chain| chain.first())
-                .and_then(names::common_name);
+                .and_then(|cert| names::common_name(cert).ok().flatten());
             let app = if let Some(user) = user {
                 app.with_user(VerifiedUser(user))
             } else {
