@@ -630,9 +630,12 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         };
         let ids: Vec<_> = replies.iter().map(|reply| reply.id.as_str()).collect();
         assert_eq!(ids, ["21", "22", "23", "24"]);
+        let Reply::Lease(outcome) = &replies[0].reply else {
+            panic!("expected a lease reply");
+        };
         assert!(matches!(
-            replies[0].lease,
-            Some(LeaseCommand::Grant { id: 77, .. })
+            &outcome.result,
+            Ok(LeaseReply::Grant(grant)) if grant.id == 77 && grant.ttl == 60
         ));
         assert_eq!(replies[1].change.as_ref().unwrap().node_id, 9);
         assert!(replies[2..].iter().all(|reply| reply.change.is_none()));

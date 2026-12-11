@@ -2347,6 +2347,41 @@ async fn keep_alive(node: &mut Node, id: i64) -> std::result::Result<i64, ApiErr
 }
 
 #[tokio::test]
+async fn logged_renewal_counts_after_disconnect_and_skips_restart_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    grant_lease(&mut node, 7, 60).await;
+
+    let (tx, reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: node.options.id,
+            id: "disconnected-renewal".into(),
+            lease: LeaseCommand::KeepAlive { id: 7 },
+        },
+        tx,
+    )
+    .unwrap();
+    drop(reply);
+    commit_with_peer(&mut node).await;
+    let generation = node.state.leases[&7].generation;
+    assert_eq!(node.metrics.renewed_leases.get(), 1);
+    drop(node);
+
+    let (events, _) = mpsc::channel(256);
+    let mut restarted =
+        Node::open_with_transport(options(dir.path()), events, Some(BTreeMap::new()))
+            .await
+            .unwrap();
+    assert!(restarted.state.applied < generation);
+    restarted.drive_ready().await.unwrap();
+    restarted.drain_log().await.unwrap();
+    restarted.drain_apply().await.unwrap();
+    assert_eq!(restarted.state.leases[&7].generation, generation);
+    assert_eq!(restarted.metrics.renewed_leases.get(), 0);
+}
+
+#[tokio::test]
 async fn leader_renews_a_lease_without_a_log_append() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = leader_node(dir.path()).await;

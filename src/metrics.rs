@@ -91,6 +91,7 @@ pub(crate) struct Member {
     pub leader_changes: IntCounter,
     pub failed_proposals: IntCounter,
     pub failed_read_indexes: IntCounter,
+    pub renewed_leases: IntCounter,
     pub refused_peer_stores: IntCounter,
     /// 1 while apply holds on corrupt stored data.
     pub apply_held: IntGauge,
@@ -162,6 +163,11 @@ impl Member {
                 &registry,
                 "etcd_server_read_indexes_failed_total",
                 "Failed Raft read proofs.",
+            )?,
+            renewed_leases: counter(
+                &registry,
+                "etcd_debugging_lease_renewed_total",
+                "Successful lease renewals.",
             )?,
             refused_peer_stores: counter(
                 &registry,

@@ -292,6 +292,7 @@ impl Node {
         if !self.lease_clock.renew(id, ttl) {
             return 0;
         }
+        self.metrics.renewed_leases.inc();
         ttl
     }
 }
