@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use tokio_rustls::rustls::{
     self,
-    client::danger::HandshakeSignatureValid,
-    pki_types::{CertificateDer, UnixTime},
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    client::WebPkiServerVerifier,
+    pki_types::{CertificateDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
     CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, SignatureScheme,
 };
@@ -92,6 +93,59 @@ impl ClientCertVerifier for Allowed<dyn ClientCertVerifier> {
 
     fn requires_raw_public_keys(&self) -> bool {
         self.inner.requires_raw_public_keys()
+    }
+}
+
+/// etcd's client configuration checks the server CN too. The inner verifier first checks the
+/// chain and the host name, so the name check adds to the host name check.
+impl ServerCertVerifier for Allowed<WebPkiServerVerifier> {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        check(&self.names, end_entity)?;
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
+        self.inner.root_hint_subjects()
     }
 }
 
@@ -216,7 +270,7 @@ pub(super) mod tests {
         let pki = Pki::new();
         let client = |cns: &[&str]| {
             let (cert, key) = pki.issue(&cns.join("-"), cns, &[]);
-            peer_clients(&pki.ca, &cert, &key).unwrap().http
+            peer_clients(&pki.ca, &cert, &key, &[]).unwrap().http
         };
         let (alice, bob) = (client(&["alice"]), client(&["bob"]));
         for (allowed, bob_allowed) in [
@@ -248,7 +302,7 @@ pub(super) mod tests {
             (&[][..], Some("")),
         ] {
             let (cert, key) = pki.issue("client", cns, &[]);
-            let client = peer_clients(&pki.ca, &cert, &key).unwrap().http;
+            let client = peer_clients(&pki.ca, &cert, &key, &[]).unwrap().http;
             assert_eq!(get(&client, &url).await.ok().as_deref(), user, "{cns:?}");
         }
         task.abort();
@@ -262,7 +316,7 @@ pub(super) mod tests {
         options.allowed_cns = vec!["alice".into()];
         let config = options.server().unwrap().unwrap().last();
         let (cert, key) = pki.issue("bob", &["bob"], &[]);
-        let clients = peer_clients(&pki.ca, &cert, &key).unwrap();
+        let clients = peer_clients(&pki.ca, &cert, &key, &[]).unwrap();
         let (client, server) = tokio::io::duplex(1 << 16);
         let accept = tokio_rustls::TlsAcceptor::from(config).accept(server);
         let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
@@ -289,6 +343,71 @@ pub(super) mod tests {
         assert!(options.server().is_err());
     }
 
+    /// A peer client with allowed CNs connects to a server certificate of the CA only when the
+    /// host name matches and the last CN is allowed. One check never replaces the other.
+    #[tokio::test]
+    async fn peer_clients_check_the_server_cn_and_the_host_name() {
+        let pki = Pki::new();
+        let (cert, key) = pki.issue("client", &["peer"], &[]);
+        let peer = vec!["peer".to_owned()];
+        for (allowed, cns, san, accepted) in [
+            (&peer, &["peer"][..], "peer.test", true),
+            // A trusted certificate with a matching DNS SAN and a disallowed CN.
+            (&peer, &["intruder"][..], "peer.test", false),
+            (&peer, &["peer", "intruder"][..], "peer.test", false),
+            (&peer, &["intruder", "peer"][..], "peer.test", true),
+            // A trusted certificate with an allowed CN and a mismatched DNS SAN.
+            (&peer, &["peer"][..], "other.test", false),
+            (&vec![], &["intruder"][..], "peer.test", true),
+            (&vec![], &["peer"][..], "other.test", false),
+        ] {
+            let (server_cert, server_key) = pki.issue("server", cns, &[san]);
+            let options = Options {
+                cert: Some(server_cert),
+                key: Some(server_key),
+                ca: Some(pki.ca.clone()),
+                client_auth: true,
+                ..Options::default()
+            };
+            let (url, task) = listen(&options).await;
+            let uri: Uri = url.replace("https", "http").parse().unwrap();
+            let clients = peer_clients(&pki.ca, &cert, &key, allowed).unwrap();
+            let result = connect_tls(clients.grpc, uri, "peer.test".into()).await;
+            let case = format!("{allowed:?} {cns:?} {san}");
+            match result {
+                Ok(_) => assert!(accepted, "{case}"),
+                Err(error) => {
+                    assert!(!accepted, "{case}: {error}");
+                    let name_error = cns.last() != Some(&"peer") && !allowed.is_empty();
+                    let text = if name_error {
+                        super::NOT_ALLOWED
+                    } else {
+                        "not valid for name"
+                    };
+                    assert!(error.to_string().contains(text), "{case}: {error}");
+                }
+            }
+            task.abort();
+        }
+    }
+
+    /// The peer HTTP client checks the server CN too.
+    #[tokio::test]
+    async fn the_peer_http_client_checks_the_server_cn() {
+        let pki = Pki::new();
+        let (url, task) = listen(&pki.server("server")).await;
+        let (cert, key) = pki.issue("client", &["peer"], &[]);
+        for (allowed, accepted) in [("server", true), ("peer", false)] {
+            let clients = peer_clients(&pki.ca, &cert, &key, &[allowed.into()]).unwrap();
+            assert_eq!(
+                get(&clients.http, &url).await.is_ok(),
+                accepted,
+                "{allowed}"
+            );
+        }
+        task.abort();
+    }
+
     /// The verified user of a certificate with two CNs is the last CN, as in etcd.
     #[tokio::test]
     async fn the_verified_user_is_the_last_cn() {
@@ -296,7 +415,7 @@ pub(super) mod tests {
         let (url, task) = listen(&pki.server("server")).await;
         for (cns, user) in [(&["first", "last"][..], "last"), (&[][..], "")] {
             let (cert, key) = pki.issue("client", cns, &[]);
-            let client = peer_clients(&pki.ca, &cert, &key).unwrap().http;
+            let client = peer_clients(&pki.ca, &cert, &key, &[]).unwrap().http;
             assert_eq!(get(&client, &url).await.unwrap(), user, "{cns:?}");
         }
         task.abort();

@@ -28,8 +28,10 @@ pub struct Options {
     /// Generate a self-signed identity valid for this many years.
     pub auto_tls: Option<std::num::NonZeroU32>,
     /// Allowed certificate common names, as etcd's `TLSInfo.AllowedCNs`. The listener accepts
-    /// only client certificates whose CN is in the list. The CN is the last CN attribute, as in
-    /// Go. An empty list allows any name. A list requires client certificate authentication.
+    /// only client certificates whose CN is in the list. Peer connections also accept only
+    /// servers whose CN is in the list, after the host name check. The CN is the last CN
+    /// attribute, as in Go. An empty list allows any name. A list requires client certificate
+    /// authentication.
     pub allowed_cns: Vec<String>,
 }
 
@@ -127,13 +129,18 @@ fn roots(ca: &Path) -> Result<RootCertStore> {
     Ok(roots)
 }
 
-fn peer_clients(ca: &Path, cert: &Path, key: &Path) -> Result<PeerClients> {
+fn peer_clients(ca: &Path, cert: &Path, key: &Path, allowed_cns: &[String]) -> Result<PeerClients> {
     let certificates = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
         .collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
+    let verifier = names::Allowed {
+        inner: rustls::client::WebPkiServerVerifier::builder(Arc::new(roots(ca)?)).build()?,
+        names: allowed_cns.to_vec(),
+    };
     let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots(ca)?)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(certificates, key)?;
     let mut http = config.clone();
     http.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -207,7 +214,8 @@ impl Options {
         let cert = self.cert.clone().unwrap();
         let key = self.key.clone().context("peer TLS requires a key")?;
         let paths = vec![ca.clone(), cert.clone(), key.clone()];
-        let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key))?;
+        let allowed_cns = self.allowed_cns.clone();
+        let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key, &allowed_cns))?;
         // `http()` takes the current client. A default client would need system CA roots.
         let http = clients.last().http.clone();
         Ok(Transport {
@@ -586,7 +594,7 @@ mod reload_tests {
             let _stream = acceptor.accept(stream).await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
-        let clients = peer_clients(&ca, &cert, &key).unwrap();
+        let clients = peer_clients(&ca, &cert, &key, &[]).unwrap();
         let uri: Uri = format!("http://{address}").parse().unwrap();
         let error = connect_tls(clients.grpc, uri, "127.0.0.1".into())
             .await
