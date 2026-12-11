@@ -1679,6 +1679,86 @@ mod tests {
         f.close().await;
     }
 
+    /// A delete of many keys writes more than 128 KiB of journal rows. The feed keeps such a
+    /// batch, so the stream serves it from memory and reads no storage.
+    #[tokio::test]
+    async fn a_large_delete_stays_in_the_feed() {
+        let mut f = Fixture::new().await;
+        let pad = "x".repeat(64);
+        for n in 0..1000 {
+            let batch = f.put(&format!("job/{n:04}/{pad}"), "1").await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        f.watch(WatchCreateRequest {
+            watch_id: 1,
+            key: "job/".into(),
+            range_end: "job0".into(),
+            ..Default::default()
+        })
+        .await;
+        f.watch(request(2, "other", 0)).await;
+        let batch = f
+            .apply(Op::RequestDeleteRange(DeleteRangeRequest {
+                key: "job/".into(),
+                range_end: "job0".into(),
+                ..Default::default()
+            }))
+            .await;
+        assert!(batch.bytes() > 128 << 10, "{} bytes", batch.bytes());
+        assert!(batch.journals().is_some());
+        f.stream.batch(&batch).await.unwrap();
+        assert!(!f.stream.unsynced());
+        let events = f.events();
+        assert_eq!(events.len(), 1000);
+        assert!(events.iter().all(|&event| event == (1, batch.revision, 1)));
+        f.close().await;
+    }
+
+    /// The feed counts the bytes of the batches that the channel holds. A batch that would pass
+    /// the limit is incomplete. The next batch fits again after the channel replaces its oldest
+    /// batch.
+    #[tokio::test]
+    async fn the_feed_bounds_the_bytes_of_its_last_batches() {
+        let mut f = Fixture::new().await;
+        let value = "x".repeat(1000);
+        let size = f.put("k", &value).await.bytes();
+        let mut feed = crate::watch::FeedBytes::new(4, 2 * size + size / 2);
+        let (events, mut stalled) = broadcast::channel(4);
+        for _ in 0..5 {
+            feed.send(&events, f.put("k", &value).await);
+        }
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(1))
+        ));
+        let mut held = vec![];
+        while let Ok(batch) = stalled.try_recv() {
+            held.push(batch.journals().is_some());
+        }
+        // The stalled stream lagged past the first batch. It holds the last four.
+        assert_eq!(held, [true, false, false, true]);
+        f.close().await;
+    }
+
+    /// A batch that every stream has read does not count. After a burst of large batches, small
+    /// batches stay complete while a fast stream reads each one.
+    #[tokio::test]
+    async fn the_feed_does_not_count_batches_that_streams_read() {
+        let mut f = Fixture::new().await;
+        let value = "x".repeat(1000);
+        let size = f.put("k", &value).await.bytes();
+        let mut feed = crate::watch::FeedBytes::new(4, 2 * size + size / 2);
+        let (events, mut fast) = broadcast::channel(4);
+        let large = "x".repeat(2000);
+        let mut complete = vec![];
+        for value in [&large, &large, &value, &value, &value, &value, &value] {
+            feed.send(&events, f.put("k", value).await);
+            complete.push(fast.try_recv().unwrap().journals().is_some());
+        }
+        assert_eq!(complete, [true; 7]);
+        f.close().await;
+    }
+
     #[tokio::test]
     async fn incomplete_batch_uses_storage_catch_up() {
         let mut f = Fixture::new().await;

@@ -5,7 +5,7 @@
 //! deletes the same rows at the same index. The progress record shares the write batch with
 //! the apply marker, so a restart resumes from the last applied step.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use super::*;
 use crate::maintenance::HASH;
@@ -21,6 +21,12 @@ const HASH_CACHE: &[u8] = b"etcd/hash-cache";
 const STEP_COST: usize = 2048;
 /// A hash row lookup costs about as much as 12 sequential rows.
 const LOOKUP_COST: usize = 12;
+
+// Hash records that the fallback scan of `delete_hash` reads on this thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HASH_SCAN_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Phase {
@@ -252,7 +258,11 @@ impl Drop for Ready {
 
 async fn read_step(db: &impl StateRead, mut progress: Progress) -> Result<Step> {
     let mut batch = WriteBatch::new();
-    let finished = Reader { db }.work(&mut progress, &mut batch).await?;
+    let mut reader = Reader {
+        db,
+        next_hash: HashMap::new(),
+    };
+    let finished = reader.work(&mut progress, &mut batch).await?;
     Ok(Step {
         progress,
         batch,
@@ -263,6 +273,10 @@ async fn read_step(db: &impl StateRead, mut progress: Progress) -> Result<Step> 
 /// Read-only compaction work. It reads storage and records deletes in the step batch.
 struct Reader<'a, R> {
     db: &'a R,
+    /// The subrevision after the last hash record that `delete_hash` found, by revision.
+    /// A delete of several keys writes their records at consecutive subrevisions, and the
+    /// history phase reads the keys in the same order. So that record is usually the next one.
+    next_hash: HashMap<i64, i64>,
 }
 
 impl StateMachine {
@@ -386,7 +400,7 @@ impl StateMachine {
 
 impl<R: StateRead> Reader<'_, R> {
     /// Return true when at least one physical target is complete.
-    async fn work(&self, state: &mut Progress, batch: &mut WriteBatch) -> Result<bool> {
+    async fn work(&mut self, state: &mut Progress, batch: &mut WriteBatch) -> Result<bool> {
         let mut budget = STEP_COST;
         let mut finished = false;
         let mut cache: Option<Vec<Value>> = None;
@@ -544,7 +558,7 @@ impl<R: StateRead> Reader<'_, R> {
     }
 
     async fn history_phase(
-        &self,
+        &mut self,
         target: Target,
         state: &mut Progress,
         batch: &mut WriteBatch,
@@ -552,8 +566,8 @@ impl<R: StateRead> Reader<'_, R> {
     ) -> Result<bool> {
         let mut end = mvcc::HISTORY.to_vec();
         *end.last_mut().unwrap() += 1;
-        let mut scan = self
-            .db
+        let db = self.db;
+        let mut scan = db
             .scan_range(Self::start(state, mvcc::HISTORY)..end, &scan_options())
             .await?;
         let mut group: Vec<HistoryRow> = vec![];
@@ -602,7 +616,7 @@ impl<R: StateRead> Reader<'_, R> {
 
     /// Keep the latest version at or before the boundary, including tombstones.
     async fn prune_versions(
-        &self,
+        &mut self,
         target: Target,
         state: &mut Progress,
         versions: &[HistoryRow],
@@ -626,7 +640,7 @@ impl<R: StateRead> Reader<'_, R> {
     }
 
     async fn delete_hash(
-        &self,
+        &mut self,
         version: &HistoryRow,
         batch: &mut WriteBatch,
         budget: &mut usize,
@@ -635,11 +649,19 @@ impl<R: StateRead> Reader<'_, R> {
         let matches = |value: &Bytes| -> Result<bool> {
             Ok(hash::hash_record_key(value)? == version.user_key)
         };
-        let key = hash::hash_key(version.revision, 0, version.tombstone);
-        if let Some(value) = self.db.get(&key).await? {
-            if matches(&value)? {
-                batch.delete_known(key.into(), value.len());
-                return Ok(());
+        // A revision has one record for each key. Try the subrevision after the last match,
+        // then subrevision zero, and scan the revision only when both miss. Without the first
+        // guess, each tombstone of a large delete needs a new scan. That scan also reads the
+        // records that this step already deletes, so a step of K tombstones reads K * K / 2.
+        let next = self.next_hash.get(&version.revision).copied();
+        for sub in next.into_iter().chain((next != Some(0)).then_some(0)) {
+            let key = hash::hash_key(version.revision, sub, version.tombstone);
+            if let Some(value) = self.db.get(&key).await? {
+                if matches(&value)? {
+                    batch.delete_known(key.into(), value.len());
+                    self.next_hash.insert(version.revision, sub + 1);
+                    return Ok(());
+                }
             }
         }
         // Transactions record later changes at higher sub-revisions.
@@ -648,7 +670,12 @@ impl<R: StateRead> Reader<'_, R> {
         prefix.push(b'_');
         let mut scan = self.db.scan_under(&prefix, &Default::default()).await?;
         while let Some(row) = scan.next().await? {
+            #[cfg(test)]
+            HASH_SCAN_ROWS.with(|rows| rows.set(rows.get() + 1));
             if (row.key.len() == HASH.len() + 18) == version.tombstone && matches(&row.value)? {
+                let sub = row.key[prefix.len()..prefix.len() + 8].try_into()?;
+                self.next_hash
+                    .insert(version.revision, i64::from_be_bytes(sub) + 1);
                 batch.delete_known(row.key, row.value.len());
                 break;
             }

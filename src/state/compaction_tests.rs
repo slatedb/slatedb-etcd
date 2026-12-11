@@ -253,6 +253,69 @@ async fn stepped_compaction_matches_single_batch_compaction() {
     }
 }
 
+/// A delete of N keys writes N tombstones at one revision. Compaction must find their hash
+/// records without a scan for each tombstone. Before the fix, this test read 39,202 records.
+#[tokio::test]
+async fn compaction_finds_the_hash_records_of_a_large_delete() {
+    const KEYS: u64 = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = StateMachine::open_test(&dir.path().join("stepped"))
+        .await
+        .unwrap();
+    let mut reference = StateMachine::open_test(&dir.path().join("reference"))
+        .await
+        .unwrap();
+    let mut requests: Vec<RequestOp> = (0..KEYS)
+        .map(|n| put(&format!("job/{n:04}"), "1"))
+        .collect();
+    // The records of a transaction do not follow key order.
+    requests.extend([put("t/a", "1"), put("t/b", "1"), put("t/c", "1")]);
+    requests.push(RequestOp {
+        request: Some(Op::RequestTxn(TxnRequest {
+            success: vec![put("t/b", "2"), put("t/a", "2"), delete("t/c", "")],
+            ..Default::default()
+        })),
+    });
+    requests.extend([put("t/a", "3"), put("t/b", "3")]);
+    requests.push(delete("job/", "job0"));
+    // Compaction removes a tombstone record only below the boundary.
+    requests.push(put("after", "1"));
+    for request in &requests {
+        for state in [&mut state, &mut reference] {
+            let index = state.applied + 1;
+            state
+                .apply_etcd(index, request)
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        }
+    }
+    let request = CompactionRequest {
+        revision: state.revision,
+        physical: false,
+    };
+    assert!(reference_compaction(&mut reference, &request).await);
+    state
+        .apply_compaction(state.applied + 1, &request)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    compaction::HASH_SCAN_ROWS.set(0);
+    finish(&mut state).await;
+    // Each step starts without a hint, so it scans once to its first tombstone.
+    let scanned = compaction::HASH_SCAN_ROWS.get();
+    assert!(scanned < KEYS, "{scanned}");
+    assert_eq!(rows(&state).await, rows(&reference).await);
+    assert_eq!(
+        serde_json::to_value(state.hash_kv(state.revision).await).unwrap(),
+        serde_json::to_value(reference.hash_kv(reference.revision).await).unwrap()
+    );
+    state.close().await.unwrap();
+    reference.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn compact_applies_without_deleting_a_large_history() {
     let dir = tempfile::tempdir().unwrap();

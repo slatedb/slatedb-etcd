@@ -107,8 +107,12 @@ async fn previous_value(
 
 /// Capacity of the in-memory event feed, in apply batches.
 pub(crate) const FEED_BATCHES: usize = 1024;
-/// Journal bytes above this limit make a batch incomplete. Watchers then read storage.
-pub(crate) const FEED_BATCH_BYTES: usize = 128 * 1024;
+/// Encoded journal and history bytes that the batches in the feed hold together. The node
+/// publishes a batch that would pass this limit as incomplete. This is the old bound of 1,024
+/// batches of 128 KiB. Decoded events and batches that streams took from the feed are outside it.
+pub(crate) const FEED_BYTES: usize = 128 << 20;
+/// Journal bytes above this limit make one batch incomplete. Watchers then read storage.
+pub(crate) const FEED_BATCH_BYTES: usize = 4 << 20;
 /// Maximum journal revisions in one storage catch-up page.
 pub(crate) const PAGE_REVISIONS: usize = 32;
 
@@ -172,7 +176,8 @@ impl Capture {
     pub(crate) fn record(&mut self, key: &bytes::Bytes, value: Option<&bytes::Bytes>) {
         if let (true, Some(value)) = (key.starts_with(mvcc::HISTORY), value) {
             if self.complete {
-                self.bytes += value.len();
+                // The batch holds the encoded history key too.
+                self.bytes += key.len() + value.len();
                 if self.bytes > FEED_BATCH_BYTES {
                     return self.invalidate();
                 }
@@ -213,6 +218,7 @@ impl Capture {
             revision,
             rows: capture.complete.then_some(capture.rows),
             history: capture.history,
+            bytes: if capture.complete { capture.bytes } else { 0 },
             decoded: std::sync::OnceLock::new(),
         })
     }
@@ -225,10 +231,30 @@ pub(crate) struct Batch {
     pub revision: i64,
     rows: Option<Vec<(i64, bytes::Bytes)>>,
     history: Vec<(bytes::Bytes, bytes::Bytes)>,
+    /// Journal and history bytes of a complete batch.
+    bytes: usize,
     decoded: std::sync::OnceLock<Option<Journals>>,
 }
 
 impl Batch {
+    /// Journal and history bytes. An incomplete batch has none.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The same revisions without rows. Watchers read their events from storage.
+    fn incomplete(&self) -> Self {
+        Self {
+            previous: self.previous,
+            revision: self.revision,
+            rows: None,
+            history: vec![],
+            bytes: 0,
+            decoded: std::sync::OnceLock::new(),
+        }
+    }
+
     /// Decode once on the first reader. `None` means that watchers must read storage.
     /// Journals that omit values get them from the history versions of the same job.
     pub(crate) fn journals(&self) -> Option<&[(i64, Journal)]> {
@@ -262,6 +288,80 @@ impl Batch {
                     .collect()
             })
             .as_deref()
+    }
+}
+
+/// The journal bytes of the batches that the feed channel still holds.
+///
+/// The channel keeps each of its last `batches` batches until every stream has read it. The sum
+/// of their bytes bounds the memory of the feed. A limit for each batch alone sent every stream
+/// to storage after each multi-key delete above that limit.
+#[derive(Debug)]
+pub(crate) struct FeedBytes {
+    batches: usize,
+    limit: usize,
+    sizes: std::collections::VecDeque<usize>,
+    total: usize,
+}
+
+impl FeedBytes {
+    pub(crate) fn new(batches: usize, limit: usize) -> Self {
+        Self {
+            batches,
+            limit,
+            sizes: std::collections::VecDeque::with_capacity(batches),
+            total: 0,
+        }
+    }
+
+    /// Send `batch` to the streams, or an incomplete copy if the held batches would pass the byte
+    /// limit. An error only means that no stream is subscribed. The channel then stores nothing.
+    pub(crate) fn send(
+        &mut self,
+        events: &tokio::sync::broadcast::Sender<std::sync::Arc<Batch>>,
+        batch: std::sync::Arc<Batch>,
+    ) {
+        // The count can include batches that every stream has read. The channel dropped those,
+        // and only its newest `len()` batches still use memory. `len()` locks the channel and
+        // searches its slots, so ask only when the count would refuse the batch.
+        if !self.fits(batch.bytes) {
+            self.retire(events.len());
+        }
+        let batch = if self.fits(batch.bytes) {
+            batch
+        } else {
+            std::sync::Arc::new(batch.incomplete())
+        };
+        if events.send(batch.clone()).is_ok() {
+            self.stored(&batch);
+        }
+    }
+
+    /// Whether a batch of `bytes` keeps the counted batches within the limit.
+    fn fits(&self, bytes: usize) -> bool {
+        // A new batch replaces the oldest one in a full channel.
+        let replaced = if self.sizes.len() == self.batches {
+            self.sizes[0]
+        } else {
+            0
+        };
+        self.total - replaced + bytes <= self.limit
+    }
+
+    /// Forget the oldest counted batches beyond the `queued` batches that the channel still holds.
+    fn retire(&mut self, queued: usize) {
+        while self.sizes.len() > queued {
+            self.total -= self.sizes.pop_front().unwrap_or_default();
+        }
+    }
+
+    /// Count a batch that the channel stored.
+    fn stored(&mut self, batch: &Batch) {
+        if self.sizes.len() == self.batches {
+            self.total -= self.sizes.pop_front().unwrap_or_default();
+        }
+        self.sizes.push_back(batch.bytes);
+        self.total += batch.bytes;
     }
 }
 

@@ -1553,7 +1553,7 @@ impl Node {
     }
 
     /// Publish the current view, header, and leader, then the optional event batch.
-    fn publish_watch(&self, batch: Option<std::sync::Arc<crate::watch::Batch>>) {
+    fn publish_watch(&mut self, batch: Option<std::sync::Arc<crate::watch::Batch>>) {
         let mut header = ResponseHeader::default();
         self.fill_header(Some(&mut header));
         self.watch_feed.publish(
