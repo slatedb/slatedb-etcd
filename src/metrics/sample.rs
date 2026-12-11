@@ -4,8 +4,9 @@ use prometheus::proto::{Counter, Gauge, LabelPair, Metric, MetricFamily, MetricT
 
 use super::Sample;
 
-/// The families that `Sample::collect` adds to a scrape. The registry does not hold them, so
-/// [`Reserved`] holds their names there. A host that registers one of them gets an error.
+/// The families of `Sample::collect`. A scrape builds them outside the registry, and one
+/// [`SnapshotFamily`] collector for each name returns them from the registry. So they get the
+/// prefix and the common labels of the registry, and a host that registers one gets an error.
 pub(super) const FAMILIES: [&str; 27] = [
     "etcd_server_has_leader",
     "etcd_server_is_leader",
@@ -36,10 +37,35 @@ pub(super) const FAMILIES: [&str; 27] = [
     super::peer::RTT_NAME,
 ];
 
-/// A collector that holds the name of one snapshot family and collects nothing.
-pub(super) struct Reserved(prometheus::core::Desc);
+thread_local! {
+    /// The snapshot families of the scrape that gathers on this thread.
+    static SNAPSHOT: std::cell::RefCell<Vec<MetricFamily>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
 
-impl Reserved {
+/// Run `gather` on this thread while the [`SnapshotFamily`] collectors return `snapshot`.
+/// Another gather, such as a gather of the host, sees no snapshot families.
+pub(super) fn gather_with(
+    snapshot: Vec<MetricFamily>,
+    gather: impl FnOnce() -> Vec<MetricFamily>,
+) -> Vec<MetricFamily> {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SNAPSHOT.with_borrow_mut(Vec::clear);
+        }
+    }
+    SNAPSHOT.set(snapshot);
+    let _clear = Clear;
+    gather()
+}
+
+/// A collector of one snapshot family. It returns the family from the snapshot of the scrape
+/// that gathers on this thread, and nothing at other times.
+pub(super) struct SnapshotFamily(prometheus::core::Desc);
+
+impl SnapshotFamily {
     pub fn new(name: &str) -> prometheus::Result<Self> {
         prometheus::core::Desc::new(
             name.to_owned(),
@@ -51,13 +77,19 @@ impl Reserved {
     }
 }
 
-impl prometheus::core::Collector for Reserved {
+impl prometheus::core::Collector for SnapshotFamily {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
         vec![&self.0]
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        Vec::new()
+        SNAPSHOT.with_borrow_mut(|families| {
+            let index = families.iter().position(|f| f.name() == self.0.fq_name);
+            index
+                .map(|index| families.swap_remove(index))
+                .into_iter()
+                .collect()
+        })
     }
 }
 
@@ -285,7 +317,7 @@ mod tests {
 
     /// `FAMILIES` names every family of a snapshot that has all its optional parts.
     #[test]
-    fn reserved_names_cover_the_snapshot() {
+    fn family_names_cover_the_snapshot() {
         let traffic = Arc::new(PeerTraffic::default());
         traffic.failed(1);
         traffic
@@ -313,7 +345,7 @@ mod tests {
         let mut families = Vec::new();
         sample.collect(Some(1), &mut families);
         let collected: BTreeSet<_> = families.iter().map(|f| f.name().to_owned()).collect();
-        let reserved: BTreeSet<_> = FAMILIES.iter().map(|name| name.to_string()).collect();
-        assert_eq!(collected, reserved);
+        let names: BTreeSet<_> = FAMILIES.iter().map(|name| name.to_string()).collect();
+        assert_eq!(collected, names);
     }
 }

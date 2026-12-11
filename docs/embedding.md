@@ -200,6 +200,7 @@ config.host_services = HostServices::default().metrics_registry(registry);
 The member registers its meters in this registry when it starts.
 `/metrics` on the client listener and on each `listen_metrics_urls` listener serves the registry.
 One scrape then returns the host metrics and the member metrics.
+The prefix and the common labels of a registry from `Registry::new_custom` apply to all of them.
 Use the `prometheus` crate that `slatedb_etcd::prometheus` re-exports.
 The member does not read the default registry of the `prometheus` crate.
 

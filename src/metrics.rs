@@ -155,7 +155,7 @@ impl Member {
             Box::new(prometheus::process_collector::ProcessCollector::for_self()),
         )?;
         for name in sample::FAMILIES {
-            add(&registry, Box::new(sample::Reserved::new(name)?))?;
+            add(&registry, Box::new(sample::SnapshotFamily::new(name)?))?;
         }
         let scraping = gauge(
             &registry,
@@ -281,8 +281,9 @@ where
         .and_then(Result::ok);
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let _permit = permit;
-            let mut families = member.registry.gather();
-            sample.collect(physical, &mut families);
+            let mut snapshot = Vec::new();
+            sample.collect(physical, &mut snapshot);
+            let families = sample::gather_with(snapshot, || member.registry.gather());
             let mut body = Vec::new();
             TextEncoder::new().encode(&families, &mut body)?;
             Ok(body)

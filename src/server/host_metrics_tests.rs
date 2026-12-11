@@ -78,6 +78,48 @@ async fn a_taken_metric_name_fails_the_start() {
     }
 }
 
+/// The prefix and the common labels of a host registry apply to every family, the snapshot
+/// families included. A host family with the final name of a snapshot family stays unique.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registry_prefix_and_labels_apply_to_every_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let labels = std::collections::HashMap::from([("site".to_owned(), "west".to_owned())]);
+    let registry = prometheus::Registry::new_custom(Some("etcd".into()), Some(labels)).unwrap();
+    let host = prometheus::IntGauge::new("server_has_leader", "A host gauge.").unwrap();
+    registry.register(Box::new(host.clone())).unwrap();
+    host.set(5);
+    let services = HostServices::default().metrics_registry(registry);
+    let server = Server::start(config(dir.path(), services)).await.unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    let text = scrape(&server).await;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        if let Some(type_line) = line.strip_prefix("# TYPE ") {
+            names.push(type_line.split(' ').next().unwrap().to_owned());
+        } else if !line.starts_with('#') && !line.is_empty() {
+            assert!(line.contains("site=\"west\""), "{line}");
+        }
+    }
+    let unique: BTreeSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), names.len(), "{text}");
+    assert!(
+        names.iter().all(|name| name.starts_with("etcd_")),
+        "{names:?}"
+    );
+    let site = [("site", "west")];
+    assert_eq!(value(&text, "etcd_server_has_leader", &site), Some(5.0));
+    assert_eq!(
+        value(&text, "etcd_etcd_server_has_leader", &site),
+        Some(1.0)
+    );
+    let peers = [("site", "west"), ("Local", "1"), ("Remote", "1")];
+    assert_eq!(
+        value(&text, "etcd_etcd_network_known_peers", &peers),
+        Some(1.0)
+    );
+    server.shutdown().await.unwrap();
+}
+
 /// With a host registry, a scrape has the families of a member without one, and the host
 /// families.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
