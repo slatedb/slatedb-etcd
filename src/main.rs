@@ -125,8 +125,9 @@ struct Args {
     #[arg(long)]
     peer_trusted_ca_file: Option<PathBuf>,
     /// Comma-separated CNs that peer certificates must have, for incoming and outgoing peer
-    /// connections. The CN is the last CN attribute, as in etcd.
-    #[arg(long, value_delimiter = ',')]
+    /// connections. The CN is the last CN attribute, as in etcd. A repeated flag replaces the
+    /// list, as in etcd.
+    #[arg(long)]
     peer_cert_allowed_cn: Vec<String>,
     /// Repeat as --peer 1=127.0.0.1:7001. Include this node.
     #[arg(long = "peer", required = true)]
@@ -301,7 +302,7 @@ async fn run(args: Args) -> Result<()> {
             cert: args.peer_cert_file,
             key: args.peer_key_file,
             ca: args.peer_trusted_ca_file,
-            allowed_cns: args.peer_cert_allowed_cn,
+            allowed_cns: last_list(args.peer_cert_allowed_cn),
         },
         object_store: args.object_store.config()?,
         snapshot_every: args.snapshot_every,
@@ -393,11 +394,46 @@ fn parse_peers(flag: &str, peers: Vec<String>) -> Result<BTreeMap<u64, String>> 
     Ok(result)
 }
 
+/// The list of the last occurrence of a comma-separated flag. etcd's `StringsValue` splits each
+/// occurrence and keeps the last (pkg/flags/strings.go).
+fn last_list(occurrences: Vec<String>) -> Vec<String> {
+    occurrences
+        .last()
+        .map(|list| list.split(',').map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{parse_member_id, parse_peers, Args};
+    use super::{last_list, parse_member_id, parse_peers, Args};
+
+    #[test]
+    fn a_repeated_peer_cert_allowed_cn_replaces_the_list() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec![
+                "slatedb-etcd",
+                "--id",
+                "1",
+                "--listen",
+                "127.0.0.1:7001",
+                "--peer",
+                "1=127.0.0.1:7001",
+                "--dir",
+                "data",
+            ];
+            for flag in flags {
+                args.extend(["--peer-cert-allowed-cn", flag]);
+            }
+            last_list(Args::try_parse_from(args).unwrap().peer_cert_allowed_cn)
+        };
+        assert_eq!(parse(&[]), Vec::<String>::new());
+        assert_eq!(parse(&["a,b"]), ["a", "b"]);
+        assert_eq!(parse(&["a,b", "c"]), ["c"]);
+        // etcd's strings.Split keeps empty names.
+        assert_eq!(parse(&["a,,b"]), ["a", "", "b"]);
+    }
 
     #[test]
     fn the_id_flag_accepts_a_hexadecimal_id() {
