@@ -120,6 +120,79 @@ async fn a_registry_prefix_and_labels_apply_to_every_family() {
     server.shutdown().await.unwrap();
 }
 
+/// A host collector that gathers another registry, and keeps the family names it saw.
+struct GatherOther {
+    desc: prometheus::core::Desc,
+    other: prometheus::Registry,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl prometheus::core::Collector for GatherOther {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        vec![&self.desc]
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let names = self.other.gather().into_iter().map(|f| f.name().to_owned());
+        self.seen.lock().unwrap().extend(names);
+        Vec::new()
+    }
+}
+
+/// Two members in one process. During a scrape of member A, a host collector gathers the
+/// registry of member B. B shows none of A's snapshot families, and A's scrape has all of them.
+/// The unit tests of `metrics::sample` cover both collector orders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_gather_of_another_member_takes_no_snapshot_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a_registry, b_registry) = (prometheus::Registry::new(), prometheus::Registry::new());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = GatherOther {
+        desc: prometheus::core::Desc::new(
+            "host_gather_other".into(),
+            "A probe.".into(),
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap(),
+        other: b_registry.clone(),
+        seen: seen.clone(),
+    };
+    a_registry.register(Box::new(probe)).unwrap();
+    let mut servers = Vec::new();
+    for (name, registry) in [("a", a_registry), ("b", b_registry)] {
+        let services = HostServices::default().metrics_registry(registry);
+        let server = Server::start(config(&dir.path().join(name), services))
+            .await
+            .unwrap();
+        server.wait_ready(Duration::from_secs(15)).await.unwrap();
+        servers.push(server);
+    }
+    let text = scrape(&servers[0]).await;
+    let found = families(&text);
+    // A one-member scrape has every snapshot family but the peer traffic and physical size.
+    let expected: Vec<_> = crate::metrics::SNAPSHOT_FAMILIES
+        .iter()
+        .filter(|name| !name.starts_with("etcd_network_") || **name == "etcd_network_known_peers")
+        .filter(|name| **name != "etcd_mvcc_db_total_size_in_bytes")
+        .collect();
+    assert_eq!(expected.len(), 20);
+    for name in expected {
+        assert!(found.contains(*name), "{name}\n{text}");
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|name| name == "etcd_mvcc_put_total"),
+        "{seen:?}"
+    );
+    for name in crate::metrics::SNAPSHOT_FAMILIES {
+        assert!(!seen.iter().any(|seen| seen == name), "{name}");
+    }
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
 /// With a host registry, a scrape has the families of a member without one, and the host
 /// families.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

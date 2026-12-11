@@ -7,7 +7,7 @@ use super::Sample;
 /// The families of `Sample::collect`. A scrape builds them outside the registry, and one
 /// [`SnapshotFamily`] collector for each name returns them from the registry. So they get the
 /// prefix and the common labels of the registry, and a host that registers one gets an error.
-pub(super) const FAMILIES: [&str; 27] = [
+pub(crate) const FAMILIES: [&str; 27] = [
     "etcd_server_has_leader",
     "etcd_server_is_leader",
     "etcd_server_is_learner",
@@ -37,54 +37,79 @@ pub(super) const FAMILIES: [&str; 27] = [
     super::peer::RTT_NAME,
 ];
 
+/// The member that owns a set of [`SnapshotFamily`] collectors. Each member gets its own, so a
+/// collector returns only a snapshot of its member, also when two members share a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Owner(u64);
+
+impl Owner {
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 thread_local! {
-    /// The snapshot families of the scrape that gathers on this thread.
-    static SNAPSHOT: std::cell::RefCell<Vec<MetricFamily>> = const {
+    /// The snapshots of the scrapes that gather on this thread, by member, the innermost last.
+    /// A collector of a scrape can gather another registry, so the scrapes nest.
+    static SNAPSHOTS: std::cell::RefCell<Vec<(Owner, Vec<MetricFamily>)>> = const {
         std::cell::RefCell::new(Vec::new())
     };
 }
 
-/// Run `gather` on this thread while the [`SnapshotFamily`] collectors return `snapshot`.
-/// Another gather, such as a gather of the host, sees no snapshot families.
+/// Run `gather` on this thread while the [`SnapshotFamily`] collectors of `owner` return
+/// `snapshot`. The collectors of other members, and other gathers of the registry, such as a
+/// gather of the host, see none of it. The previous state returns on exit and on unwind.
 pub(super) fn gather_with(
+    owner: Owner,
     snapshot: Vec<MetricFamily>,
     gather: impl FnOnce() -> Vec<MetricFamily>,
 ) -> Vec<MetricFamily> {
-    struct Clear;
-    impl Drop for Clear {
+    struct Restore(usize);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            SNAPSHOT.with_borrow_mut(Vec::clear);
+            SNAPSHOTS.with_borrow_mut(|scrapes| scrapes.truncate(self.0));
         }
     }
-    SNAPSHOT.set(snapshot);
-    let _clear = Clear;
+    let depth = SNAPSHOTS.with_borrow_mut(|scrapes| {
+        scrapes.push((owner, snapshot));
+        scrapes.len() - 1
+    });
+    let _restore = Restore(depth);
     gather()
 }
 
-/// A collector of one snapshot family. It returns the family from the snapshot of the scrape
-/// that gathers on this thread, and nothing at other times.
-pub(super) struct SnapshotFamily(prometheus::core::Desc);
+/// A collector of one snapshot family of one member. It returns the family from the innermost
+/// scrape of its member that gathers on this thread, and nothing at other times.
+pub(super) struct SnapshotFamily {
+    desc: prometheus::core::Desc,
+    owner: Owner,
+}
 
 impl SnapshotFamily {
-    pub fn new(name: &str) -> prometheus::Result<Self> {
-        prometheus::core::Desc::new(
+    pub fn new(name: &str, owner: Owner) -> prometheus::Result<Self> {
+        let desc = prometheus::core::Desc::new(
             name.to_owned(),
             "A family of the member snapshot.".to_owned(),
             Vec::new(),
             Default::default(),
-        )
-        .map(Self)
+        )?;
+        Ok(Self { desc, owner })
     }
 }
 
 impl prometheus::core::Collector for SnapshotFamily {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
-        vec![&self.0]
+        vec![&self.desc]
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        SNAPSHOT.with_borrow_mut(|families| {
-            let index = families.iter().position(|f| f.name() == self.0.fq_name);
+        SNAPSHOTS.with_borrow_mut(|scrapes| {
+            let Some((_, families)) = scrapes.iter_mut().rev().find(|(o, _)| *o == self.owner)
+            else {
+                return Vec::new();
+            };
+            let index = families.iter().position(|f| f.name() == self.desc.fq_name);
             index
                 .map(|index| families.swap_remove(index))
                 .into_iter()
@@ -347,5 +372,98 @@ mod tests {
         let collected: BTreeSet<_> = families.iter().map(|f| f.name().to_owned()).collect();
         let names: BTreeSet<_> = FAMILIES.iter().map(|name| name.to_string()).collect();
         assert_eq!(collected, names);
+    }
+
+    /// A snapshot with one gauge of `value` in each family.
+    fn snapshot(value: i64) -> Vec<MetricFamily> {
+        let mut families = Vec::new();
+        for name in FAMILIES {
+            append(
+                &mut families,
+                name,
+                "help",
+                MetricType::GAUGE,
+                vec![gauge(value, [])],
+            );
+        }
+        families
+    }
+
+    /// The registry of the snapshot family collectors of `owner`.
+    fn registry(owner: Owner) -> prometheus::Registry {
+        let registry = prometheus::Registry::new();
+        for name in FAMILIES {
+            let collector = SnapshotFamily::new(name, owner).unwrap();
+            registry.register(Box::new(collector)).unwrap();
+        }
+        registry
+    }
+
+    /// The family names and the values of their first samples.
+    fn values(families: &[MetricFamily]) -> BTreeSet<(String, i64)> {
+        families
+            .iter()
+            .map(|f| {
+                (
+                    f.name().to_owned(),
+                    f.get_metric()[0].get_gauge().get_value() as i64,
+                )
+            })
+            .collect()
+    }
+
+    /// During the gather of member A, a collector gathers the registry of member B, before or
+    /// after the collectors of A, and with or without a scrape of B. B gets only its own
+    /// snapshot, and A gets all of its own.
+    #[test]
+    fn a_nested_gather_sees_only_its_own_member() {
+        let all = |value| values(&snapshot(value));
+        for nested_first in [true, false] {
+            for b_scrapes in [false, true] {
+                let (a, b) = (Owner::new(), Owner::new());
+                let a_collectors: Vec<_> = FAMILIES
+                    .iter()
+                    .map(|name| SnapshotFamily::new(name, a).unwrap())
+                    .collect();
+                let b_registry = registry(b);
+                let gather_b = || match b_scrapes {
+                    true => gather_with(b, snapshot(2), || b_registry.gather()),
+                    false => b_registry.gather(),
+                };
+                let (mut seen_by_b, mut seen_by_a) = (Vec::new(), Vec::new());
+                gather_with(a, snapshot(1), || {
+                    if nested_first {
+                        seen_by_b = gather_b();
+                    }
+                    for collector in &a_collectors {
+                        seen_by_a.extend(prometheus::core::Collector::collect(collector));
+                    }
+                    if !nested_first {
+                        seen_by_b = gather_b();
+                    }
+                    Vec::new()
+                });
+                let case = format!("nested first {nested_first}, B scrapes {b_scrapes}");
+                assert_eq!(values(&seen_by_a), all(1), "{case}");
+                let expected = if b_scrapes { all(2) } else { BTreeSet::new() };
+                assert_eq!(values(&seen_by_b), expected, "{case}");
+                // Each scrape is gone after it ends.
+                assert!(registry(a).gather().is_empty() && b_registry.gather().is_empty());
+            }
+        }
+    }
+
+    /// A scrape that unwinds leaves no snapshot behind.
+    #[test]
+    fn an_unwinding_gather_restores_the_previous_state() {
+        let owner = Owner::new();
+        let registry = registry(owner);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gather_with(owner, snapshot(1), || panic!("gather fails"))
+        }));
+        assert!(result.is_err());
+        assert!(registry.gather().is_empty());
+        let families = gather_with(owner, snapshot(3), || registry.gather());
+        assert_eq!(values(&families), values(&snapshot(3)));
     }
 }

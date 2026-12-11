@@ -8,6 +8,8 @@ pub(crate) use rpc::{
     GrpcMethod, Observation as RpcObservation, ObservedBody, Observer as RpcObserver,
 };
 mod sample;
+#[cfg(test)]
+pub(crate) use sample::FAMILIES as SNAPSHOT_FAMILIES;
 mod state;
 pub(crate) use state::{Active, StateMeters, WatchMeters, Writes};
 
@@ -101,6 +103,8 @@ impl Wal {
 
 pub(crate) struct Member {
     registry: Registry,
+    /// The owner of the snapshot family collectors of this member.
+    owner: sample::Owner,
     admin: std::sync::RwLock<Arc<slatedb::admin::Admin>>,
     permits: Arc<tokio::sync::Semaphore>,
     scraping: IntGauge,
@@ -154,8 +158,12 @@ impl Member {
             &registry,
             Box::new(prometheus::process_collector::ProcessCollector::for_self()),
         )?;
+        let owner = sample::Owner::new();
         for name in sample::FAMILIES {
-            add(&registry, Box::new(sample::SnapshotFamily::new(name)?))?;
+            add(
+                &registry,
+                Box::new(sample::SnapshotFamily::new(name, owner)?),
+            )?;
         }
         let scraping = gauge(
             &registry,
@@ -216,6 +224,7 @@ impl Member {
                 "Log entries above the entry that apply holds on.",
             )?,
             registry,
+            owner,
             admin: std::sync::RwLock::new(admin),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
             scraping,
@@ -283,7 +292,7 @@ where
             let _permit = permit;
             let mut snapshot = Vec::new();
             sample.collect(physical, &mut snapshot);
-            let families = sample::gather_with(snapshot, || member.registry.gather());
+            let families = sample::gather_with(member.owner, snapshot, || member.registry.gather());
             let mut body = Vec::new();
             TextEncoder::new().encode(&families, &mut body)?;
             Ok(body)
