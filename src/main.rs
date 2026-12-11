@@ -288,6 +288,8 @@ async fn run(args: Args) -> Result<()> {
             key: args.key_file,
             ca: args.trusted_ca_file,
             client_auth: args.client_cert_auth,
+            // etcd has no client flag. Its configuration file sets `allowed-cn`.
+            allowed_cns: Vec::new(),
         },
         peer_tls: slatedb_etcd::tls::Options {
             client_auth: args.peer_cert_file.is_some(),
@@ -295,6 +297,7 @@ async fn run(args: Args) -> Result<()> {
             cert: args.peer_cert_file,
             key: args.peer_key_file,
             ca: args.peer_trusted_ca_file,
+            allowed_cns: Vec::new(),
         },
         object_store: args.object_store.config()?,
         snapshot_every: args.snapshot_every,

@@ -1,6 +1,17 @@
-//! Read certificate names as Go and etcd read them.
+//! Read and check certificate names as Go and etcd do.
 
-use tokio_rustls::rustls::pki_types::CertificateDer;
+use std::sync::Arc;
+use tokio_rustls::rustls::{
+    self,
+    client::danger::HandshakeSignatureValid,
+    pki_types::{CertificateDer, UnixTime},
+    server::danger::{ClientCertVerified, ClientCertVerifier},
+    CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, SignatureScheme,
+};
+
+/// etcd's error when a certificate name is not allowed (`TLSInfo.baseConfig` in
+/// client/pkg/transport/listener.go). etcd uses it for the client and the server certificate.
+const NOT_ALLOWED: &str = "client certificate authentication failed";
 
 /// The common name as Go's `Subject.CommonName` reads it: the last CN attribute of the subject.
 /// etcd takes the user name of a client certificate from it.
@@ -8,6 +19,80 @@ pub(super) fn common_name(cert: &CertificateDer<'_>) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
     let name = cert.subject().iter_common_name().last()?.as_str().ok()?;
     Some(name.to_owned())
+}
+
+/// Check `cert` against etcd's `AllowedCNs`. An empty list allows any name. As in Go, a
+/// certificate without a CN has the empty name.
+fn check(allowed: &[String], cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+    if allowed.is_empty() {
+        return Ok(());
+    }
+    let name = common_name(cert).unwrap_or_default();
+    if allowed.contains(&name) {
+        return Ok(());
+    }
+    let error = Arc::new(std::io::Error::other(NOT_ALLOWED));
+    Err(CertificateError::Other(OtherError(error)).into())
+}
+
+/// A certificate verifier that checks the CN after the `inner` verifier accepts the certificate.
+#[derive(Debug)]
+pub(super) struct Allowed<V: ?Sized> {
+    pub(super) inner: Arc<V>,
+    pub(super) names: Vec<String>,
+}
+
+impl ClientCertVerifier for Allowed<dyn ClientCertVerifier> {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        check(&self.names, end_entity)?;
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +207,86 @@ pub(super) mod tests {
             let cert = CertificateDer::from_pem_file(cert).unwrap();
             assert_eq!(common_name(&cert).as_deref(), expected, "{cns:?}");
         }
+    }
+
+    /// The listener with `allowed` CNs accepts `alice` and refuses `bob` of the same CA. An
+    /// empty list accepts both. The result does not depend on the order of the list.
+    #[tokio::test]
+    async fn the_listener_accepts_only_allowed_cns() {
+        let pki = Pki::new();
+        let client = |cns: &[&str]| {
+            let (cert, key) = pki.issue(&cns.join("-"), cns, &[]);
+            peer_clients(&pki.ca, &cert, &key).unwrap().http
+        };
+        let (alice, bob) = (client(&["alice"]), client(&["bob"]));
+        for (allowed, bob_allowed) in [
+            (vec![], true),
+            (vec!["alice"], false),
+            (vec!["carol", "alice"], false),
+            (vec!["bob", "alice"], true),
+        ] {
+            let mut options = pki.server("server");
+            options.allowed_cns = allowed.iter().map(|name| name.to_string()).collect();
+            let (url, task) = listen(&options).await;
+            assert_eq!(get(&alice, &url).await.unwrap(), "alice", "{allowed:?}");
+            assert_eq!(get(&bob, &url).await.is_ok(), bob_allowed, "{allowed:?}");
+            task.abort();
+        }
+    }
+
+    /// The check reads the last CN, like the verified user. A certificate without a CN has the
+    /// empty name, as in Go.
+    #[tokio::test]
+    async fn the_listener_checks_the_last_cn() {
+        let pki = Pki::new();
+        let mut options = pki.server("server");
+        options.allowed_cns = vec!["last".into(), "".into()];
+        let (url, task) = listen(&options).await;
+        for (cns, user) in [
+            (&["first", "last"][..], Some("last")),
+            (&["last", "first"][..], None),
+            (&[][..], Some("")),
+        ] {
+            let (cert, key) = pki.issue("client", cns, &[]);
+            let client = peer_clients(&pki.ca, &cert, &key).unwrap().http;
+            assert_eq!(get(&client, &url).await.ok().as_deref(), user, "{cns:?}");
+        }
+        task.abort();
+    }
+
+    /// A refused name fails the handshake with etcd's error text, before any request.
+    #[tokio::test]
+    async fn a_refused_name_fails_the_handshake() {
+        let pki = Pki::new();
+        let mut options = pki.server("server");
+        options.allowed_cns = vec!["alice".into()];
+        let config = options.server().unwrap().unwrap().last();
+        let (cert, key) = pki.issue("bob", &["bob"], &[]);
+        let clients = peer_clients(&pki.ca, &cert, &key).unwrap();
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let accept = tokio_rustls::TlsAcceptor::from(config).accept(server);
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let connect = tokio_rustls::TlsConnector::from(clients.grpc).connect(name, client);
+        let (accepted, _) = tokio::join!(accept, connect);
+        let error = accepted.err().unwrap().to_string();
+        assert!(error.contains(super::NOT_ALLOWED), "{error}");
+    }
+
+    /// Allowed names need client certificates, which AutoTLS cannot verify.
+    #[test]
+    fn allowed_cns_require_client_authentication() {
+        let pki = Pki::new();
+        let mut options = pki.server("server");
+        options.allowed_cns = vec!["alice".into()];
+        options.client_auth = false;
+        let error = options.server().err().unwrap().to_string();
+        assert!(error.contains("require client certificate"), "{error}");
+        let options = Options {
+            auto_tls: std::num::NonZeroU32::new(1),
+            allowed_cns: vec!["alice".into()],
+            ..Options::default()
+        };
+        assert!(options.server().is_err());
     }
 
     /// The verified user of a certificate with two CNs is the last CN, as in etcd.

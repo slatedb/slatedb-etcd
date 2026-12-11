@@ -27,6 +27,10 @@ pub struct Options {
     pub client_auth: bool,
     /// Generate a self-signed identity valid for this many years.
     pub auto_tls: Option<std::num::NonZeroU32>,
+    /// Allowed certificate common names, as etcd's `TLSInfo.AllowedCNs`. The listener accepts
+    /// only client certificates whose CN is in the list. The CN is the last CN attribute, as in
+    /// Go. An empty list allows any name. A list requires client certificate authentication.
+    pub allowed_cns: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -89,16 +93,22 @@ pub struct PeerClients {
     http: reqwest::Client,
 }
 
-fn server_config(cert: &Path, key: &Path, ca: Option<&Path>) -> Result<rustls::ServerConfig> {
+fn server_config(
+    cert: &Path,
+    key: &Path,
+    ca: Option<&Path>,
+    allowed_cns: &[String],
+) -> Result<rustls::ServerConfig> {
     let certificates = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
         .collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
     let config = rustls::ServerConfig::builder();
     let config = match ca {
-        Some(ca) => config.with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(ca)?)).build()?,
-        ),
+        Some(ca) => config.with_client_cert_verifier(Arc::new(names::Allowed {
+            inner: rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(ca)?)).build()?,
+            names: allowed_cns.to_vec(),
+        })),
         None => config.with_no_client_auth(),
     };
     let mut config = config.with_single_cert(certificates, key)?;
@@ -143,6 +153,10 @@ impl Options {
     /// The listener TLS configuration. It reloads when the certificate, key, or CA files change.
     pub fn server(&self) -> Result<Option<Arc<ServerTls>>> {
         ensure!(
+            self.allowed_cns.is_empty() || self.client_auth,
+            "allowed CNs require client certificate authentication"
+        );
+        ensure!(
             self.cert.is_some() == self.key.is_some(),
             "TLS requires both certificate and key"
         );
@@ -165,7 +179,8 @@ impl Options {
         };
         let mut paths = vec![cert.clone(), key.clone()];
         paths.extend(ca.clone());
-        let load = move || server_config(&cert, &key, ca.as_deref());
+        let allowed_cns = self.allowed_cns.clone();
+        let load = move || server_config(&cert, &key, ca.as_deref(), &allowed_cns);
         Ok(Some(Arc::new(Watched::open(paths, load)?)))
     }
 
@@ -512,7 +527,7 @@ mod reload_tests {
             key: Some(key.clone()),
             ca: Some(ca.clone()),
             client_auth: true,
-            auto_tls: None,
+            ..Options::default()
         };
         let server = options.server().unwrap().unwrap();
         let transport = options.transport().unwrap();
@@ -561,7 +576,7 @@ mod reload_tests {
         let dir = tempfile::tempdir().unwrap();
         let [ca, cert, key] = ["ca.pem", "cert.pem", "key.pem"].map(|name| dir.path().join(name));
         write_pki(&ca, &cert, &key, "alpn");
-        let mut config = server_config(&cert, &key, Some(&ca)).unwrap();
+        let mut config = server_config(&cert, &key, Some(&ca), &[]).unwrap();
         config.alpn_protocols.clear();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
