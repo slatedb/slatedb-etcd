@@ -6,6 +6,11 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 
 ## Identity and listeners
 
+Use decimal member IDs or prefix hexadecimal IDs with `0x` or `0X`.
+etcdctl prints member IDs in hexadecimal, so `--id 0x<ID>` accepts its output unchanged.
+For `--id`, `--peer`, and `--client-peer`, `16` and `0x10` select the same member.
+The valid range is 1 through 18446744073709551615.
+
 | Flag | Meaning and default |
 | --- | --- |
 | `--id` | Required nonzero member ID. Keep it with its existing data directory. |

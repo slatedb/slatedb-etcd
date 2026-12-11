@@ -69,7 +69,7 @@ struct Args {
     #[arg(long)]
     runtime_workers: Option<std::num::NonZeroUsize>,
     /// Persistent member ID. Keep it with its data directory.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_member_id)]
     id: u64,
     /// Human-readable member name in member lists, as etcd's flag. The default is `node-<ID>`.
     #[arg(long)]
@@ -278,8 +278,8 @@ async fn run(args: Args) -> Result<()> {
         peer_listen: args.peer_listen,
         listen_metrics_urls: args.listen_metrics_urls,
         metrics: args.metrics,
-        peers: parse_peers(args.peers)?,
-        client_peers: parse_peers(args.client_peers)?,
+        peers: parse_peers("--peer", args.peers)?,
+        client_peers: parse_peers("--client-peer", args.client_peers)?,
         allow_remote: args.allow_remote,
         allow_insecure_remote: false,
         client_tls: slatedb_etcd::tls::Options {
@@ -353,14 +353,136 @@ async fn run(args: Args) -> Result<()> {
     }
 }
 
-fn parse_peers(peers: Vec<String>) -> Result<BTreeMap<u64, String>> {
+fn parse_member_id(value: &str) -> std::result::Result<u64, String> {
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"));
+    let parsed = match hex {
+        Some(digits) if !digits.starts_with('+') => u64::from_str_radix(digits, 16),
+        _ => value.parse::<u64>(),
+    };
+    let id = parsed.map_err(|_| {
+        format!("invalid member ID '{value}': expected decimal or 0x-prefixed hexadecimal")
+    })?;
+    if id == 0 {
+        return Err(format!("member ID '{value}' must be nonzero"));
+    }
+    Ok(id)
+}
+
+fn parse_peers(flag: &str, peers: Vec<String>) -> Result<BTreeMap<u64, String>> {
     let mut result = BTreeMap::new();
     for peer in peers {
-        let (id, address) = peer.split_once('=').context("peer must be ID=URL")?;
+        let (id_text, address) = peer
+            .split_once('=')
+            .with_context(|| format!("{flag} value '{peer}' must be ID=URL"))?;
+        let id = parse_member_id(id_text)
+            .map_err(|error| anyhow::anyhow!("{flag} value '{peer}': {error}"))?;
         ensure!(
-            result.insert(id.parse()?, address.to_owned()).is_none(),
-            "duplicate peer id"
+            result.insert(id, address.to_owned()).is_none(),
+            "duplicate member ID '{id_text}' in {flag} (value '{peer}')"
         );
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{parse_member_id, parse_peers, Args};
+
+    #[test]
+    fn the_id_flag_accepts_a_hexadecimal_id() {
+        let parse = |id: &str| {
+            Args::try_parse_from([
+                "slatedb-etcd",
+                "--id",
+                id,
+                "--listen",
+                "127.0.0.1:7001",
+                "--peer",
+                "16=127.0.0.1:7001",
+                "--dir",
+                "data",
+            ])
+        };
+        assert_eq!(parse("0x10").unwrap().id, 16);
+        assert!(parse("0").is_err());
+        assert!(parse("ff").is_err());
+    }
+
+    #[test]
+    fn member_ids_accept_decimal_and_prefixed_hexadecimal() {
+        assert_eq!(parse_member_id("16").unwrap(), 16);
+        assert_eq!(parse_member_id("+16").unwrap(), 16);
+        assert_eq!(parse_member_id("0x10").unwrap(), 16);
+        assert_eq!(parse_member_id("0X10").unwrap(), 16);
+    }
+
+    #[test]
+    fn member_ids_accept_the_full_nonzero_u64_range() {
+        for value in ["1", "0x01"] {
+            assert_eq!(parse_member_id(value).unwrap(), 1);
+        }
+        for value in ["18446744073709551615", "0XffffFFFFffffFFFF"] {
+            assert_eq!(parse_member_id(value).unwrap(), u64::MAX);
+        }
+        for value in ["0x0", "18446744073709551616", "0x10000000000000000"] {
+            assert!(parse_member_id(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn hexadecimal_member_ids_require_digits_after_the_prefix() {
+        for value in ["0x", "0x+10", "0X-1", "0x 1", "0xg"] {
+            assert!(parse_member_id(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn member_ids_reject_zero_and_unprefixed_hexadecimal() {
+        assert!(parse_member_id("0").unwrap_err().contains("nonzero"));
+        assert!(parse_member_id("deadbeef")
+            .unwrap_err()
+            .contains("0x-prefixed"));
+    }
+
+    #[test]
+    fn peer_maps_accept_hexadecimal_ids() {
+        let peers = parse_peers(
+            "--peer",
+            vec![
+                "1=127.0.0.1:7001".to_owned(),
+                "0x10=127.0.0.1:7016".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(peers.get(&1).map(String::as_str), Some("127.0.0.1:7001"));
+        assert_eq!(peers.get(&16).map(String::as_str), Some("127.0.0.1:7016"));
+    }
+
+    #[test]
+    fn peer_errors_name_the_flag_and_bad_value() {
+        let error = parse_peers("--peer", vec!["x=127.0.0.1:1".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--peer"));
+        assert!(error.contains("x"));
+    }
+
+    #[test]
+    fn duplicate_peer_ids_name_the_flag_and_second_value() {
+        let error = parse_peers(
+            "--client-peer",
+            vec![
+                "16=http://127.0.0.1:7016".to_owned(),
+                "0x10=http://127.0.0.1:8016".to_owned(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--client-peer"));
+        assert!(error.contains("0x10"));
+    }
 }
