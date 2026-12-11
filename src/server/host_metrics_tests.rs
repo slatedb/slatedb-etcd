@@ -244,6 +244,11 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Host {
 
 /// The encoded descriptors of `test.Host`.
 fn host_descriptors() -> Vec<u8> {
+    described_host(false)
+}
+
+/// The encoded descriptors of `test.Host`, with a streaming `Echo` if `streaming_echo`.
+fn described_host(streaming_echo: bool) -> Vec<u8> {
     use prost::Message as _;
     use prost_types::{
         FileDescriptorProto, FileDescriptorSet, MethodDescriptorProto, ServiceDescriptorProto,
@@ -269,7 +274,7 @@ fn host_descriptors() -> Vec<u8> {
                 service(
                     "Host",
                     vec![
-                        method("Echo", false),
+                        method("Echo", streaming_echo),
                         method("Fail", false),
                         method("Stream", true),
                         method("Unused", false),
@@ -323,9 +328,11 @@ async fn call_host(server: &Server, method: &'static str) -> Result<usize, tonic
     }
 }
 
+/// The services of `test.Host`. The same descriptors come twice, and count once.
 fn host_services() -> HostServices {
     HostServices::default()
         .add_grpc_service(Host)
+        .add_grpc_descriptors(&host_descriptors())
         .add_grpc_descriptors(&host_descriptors())
 }
 
@@ -496,7 +503,7 @@ async fn a_dropped_host_stream_counts_once() {
     server.shutdown().await.unwrap();
 }
 
-/// A host gRPC service needs method descriptors, and they must decode.
+/// A host gRPC service needs method descriptors. They must decode and agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_grpc_services_need_descriptors() {
     let dir = tempfile::tempdir().unwrap();
@@ -510,6 +517,11 @@ async fn host_grpc_services_need_descriptors() {
                 .add_grpc_service(Host)
                 .add_grpc_descriptors(b"\xff"),
             "does not decode",
+        ),
+        (
+            host_services().add_grpc_descriptors(&described_host(true)),
+            "the host gRPC method /test.Host/Echo has conflicting descriptors: \
+             unary and server_stream",
         ),
     ] {
         let error = Server::start(config(dir.path(), services))

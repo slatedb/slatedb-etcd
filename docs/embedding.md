@@ -173,6 +173,7 @@ The built-in etcd services and HTTP paths keep precedence.
 It also rejects a service name that is added twice.
 It also rejects a gRPC service that no descriptor set of `add_grpc_descriptors` describes.
 `tonic_prost_build::Builder::file_descriptor_set_path` writes such a set.
+Two sets can describe a method in the same way. `start` rejects two different descriptions.
 A host HTTP route on a built-in path, such as `/metrics`, is never reached.
 A request that matches no route gets the usual 404 or gRPC reply.
 A separate peer listener serves no host route.

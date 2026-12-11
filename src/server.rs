@@ -71,7 +71,8 @@ impl HostServices {
     /// Describe the methods of the host gRPC services with an encoded protobuf
     /// `FileDescriptorSet`, such as the file of `tonic_prost_build`'s `file_descriptor_set_path`.
     /// The set can describe other services too. The member uses the methods of the services that
-    /// the host adds, and counts their calls in the `grpc_server_*` meters.
+    /// the host adds, and counts their calls in the `grpc_server_*` meters. Two sets can describe
+    /// a method in the same way, but `Server::start` rejects two different descriptions.
     pub fn add_grpc_descriptors(mut self, file_descriptor_set: &[u8]) -> Self {
         self.descriptors.push(file_descriptor_set.to_vec());
         self
@@ -111,13 +112,29 @@ impl HostServices {
                 "the host gRPC service {name} is added twice"
             );
         }
-        let mut methods = Vec::new();
+        let mut methods: Vec<crate::metrics::GrpcMethod> = Vec::new();
         for encoded in &self.descriptors {
             let set = prost_types::FileDescriptorSet::decode(encoded.as_slice())
                 .context("a host gRPC file descriptor set does not decode")?;
-            methods.extend(crate::metrics::GrpcMethod::described(&set, |name| {
-                self.names.contains(&name)
-            }));
+            let described =
+                crate::metrics::GrpcMethod::described(&set, |name| self.names.contains(&name));
+            // Keep one copy of a method that two sets describe in the same way.
+            for method in described {
+                let known = methods.iter().find(|known| {
+                    (&known.service, &known.method) == (&method.service, &method.method)
+                });
+                match known {
+                    Some(known) => ensure!(
+                        known.shape == method.shape,
+                        "the host gRPC method /{}/{} has conflicting descriptors: {} and {}",
+                        method.service,
+                        method.method,
+                        known.shape,
+                        method.shape
+                    ),
+                    None => methods.push(method),
+                }
+            }
         }
         for name in &self.names {
             ensure!(
