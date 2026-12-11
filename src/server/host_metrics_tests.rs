@@ -172,8 +172,8 @@ use crate::proto::etcdserverpb::{RangeRequest, RangeResponse};
 use crate::proto::mvccpb::KeyValue;
 
 /// A host gRPC service `test.Host`. `Echo` answers with the request key, `Fail` fails with
-/// `NotFound`, and `Stream` sends three replies. The descriptors also name `Unused`, which
-/// nobody calls.
+/// `NotFound`, `Stream` sends three replies, and `Pending` sends one reply and never ends. The
+/// descriptors also name `Unused`, which nobody calls.
 #[derive(Clone)]
 struct Host;
 
@@ -204,8 +204,9 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Host {
     }
 
     fn call(&mut self, request: axum::http::Request<tonic::body::Body>) -> Self::Future {
-        type Stream =
-            futures::stream::Iter<std::vec::IntoIter<Result<RangeResponse, tonic::Status>>>;
+        type Stream = std::pin::Pin<
+            Box<dyn futures::Stream<Item = Result<RangeResponse, tonic::Status>> + Send>,
+        >;
         struct Unary(bool);
         impl tonic::server::UnaryService<RangeRequest> for Unary {
             type Response = RangeResponse;
@@ -218,16 +219,24 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Host {
                 })
             }
         }
-        struct Replies;
+        struct Replies {
+            pending: bool,
+        }
         impl tonic::server::ServerStreamingService<RangeRequest> for Replies {
             type Response = RangeResponse;
             type ResponseStream = Stream;
             type Future = std::future::Ready<Result<tonic::Response<Stream>, tonic::Status>>;
 
             fn call(&mut self, request: tonic::Request<RangeRequest>) -> Self::Future {
+                use futures::StreamExt as _;
                 let key = request.into_inner().key;
-                let replies = vec![Ok(reply(key)); 3];
-                std::future::ready(Ok(tonic::Response::new(futures::stream::iter(replies))))
+                let stream: Stream = match self.pending {
+                    false => Box::pin(futures::stream::iter(vec![Ok(reply(key)); 3])),
+                    true => Box::pin(
+                        futures::stream::iter([Ok(reply(key))]).chain(futures::stream::pending()),
+                    ),
+                };
+                std::future::ready(Ok(tonic::Response::new(stream)))
             }
         }
         Box::pin(async move {
@@ -235,7 +244,14 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Host {
             Ok(match request.uri().path() {
                 "/test.Host/Echo" => grpc.unary(Unary(true), request).await,
                 "/test.Host/Fail" => grpc.unary(Unary(false), request).await,
-                "/test.Host/Stream" => grpc.server_streaming(Replies, request).await,
+                "/test.Host/Stream" => {
+                    let replies = Replies { pending: false };
+                    grpc.server_streaming(replies, request).await
+                }
+                "/test.Host/Pending" => {
+                    let replies = Replies { pending: true };
+                    grpc.server_streaming(replies, request).await
+                }
                 _ => tonic::Status::unimplemented("no such method").into_http(),
             })
         })
@@ -277,6 +293,7 @@ fn described_host(streaming_echo: bool) -> Vec<u8> {
                         method("Echo", streaming_echo),
                         method("Fail", false),
                         method("Stream", true),
+                        method("Pending", true),
                         method("Unused", false),
                     ],
                 ),
@@ -451,10 +468,10 @@ async fn host_grpc_calls_share_the_etcd_meters() {
     }
 }
 
-/// A host stream that the client drops counts once in `grpc_server_handled_total`: `OK` when
-/// the server finished first, or `Canceled`, like an etcd stream.
+/// A host stream that the client cancels while the server keeps it open counts once, as
+/// `Canceled`, like an etcd stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dropped_host_stream_counts_once() {
+async fn a_canceled_host_stream_counts_as_canceled() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(dir.path(), host_services()))
         .await
@@ -462,7 +479,7 @@ async fn a_dropped_host_stream_counts_once() {
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let mut grpc = host_client(&server).await;
     grpc.ready().await.unwrap();
-    let path = axum::http::uri::PathAndQuery::from_static("/test.Host/Stream");
+    let path = axum::http::uri::PathAndQuery::from_static("/test.Host/Pending");
     let codec = tonic_prost::ProstCodec::<RangeRequest, RangeResponse>::default();
     let request = tonic::Request::new(RangeRequest::default());
     let mut stream = grpc
@@ -471,35 +488,47 @@ async fn a_dropped_host_stream_counts_once() {
         .unwrap()
         .into_inner();
     stream.message().await.unwrap().unwrap();
-    drop((stream, grpc));
     let labels = [
         ("grpc_service", "test.Host"),
-        ("grpc_method", "Stream"),
+        ("grpc_method", "Pending"),
         ("grpc_type", "server_stream"),
     ];
-    let mut handled = None;
-    for _ in 0..100 {
-        let text = scrape(&server).await;
-        let ok = value(
-            &text,
-            "grpc_server_handled_total",
-            &[labels.as_slice(), &[("grpc_code", "OK")]].concat(),
-        );
-        let canceled = value(
-            &text,
-            "grpc_server_handled_total",
-            &[labels.as_slice(), &[("grpc_code", "Canceled")]].concat(),
-        );
-        handled = ok.or(canceled).map(|_| (ok, canceled));
-        if handled.is_some() {
+    let handled = |text: &str, code| {
+        let labels = [labels.as_slice(), &[("grpc_code", code)]].concat();
+        value(text, "grpc_server_handled_total", &labels)
+    };
+    // The stream is open: started, one reply sent, and no code yet.
+    let text = scrape(&server).await;
+    assert_eq!(
+        value(&text, "grpc_server_started_total", &labels),
+        Some(1.0)
+    );
+    assert_eq!(
+        value(&text, "grpc_server_msg_sent_total", &labels),
+        Some(1.0)
+    );
+    for code in ["OK", "Canceled"] {
+        assert_eq!(handled(&text, code), None, "{code}");
+    }
+    // Dropping the response stream resets the HTTP/2 stream.
+    drop(stream);
+    let mut text = String::new();
+    for _ in 0..250 {
+        text = scrape(&server).await;
+        if handled(&text, "Canceled").is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        matches!(handled, Some((None, Some(1.0))) | Some((Some(1.0), None))),
-        "{handled:?}"
-    );
+    assert_eq!(handled(&text, "Canceled"), Some(1.0), "{text}");
+    let codes = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("grpc_server_handled_total{") && line.contains("\"Pending\"")
+        })
+        .count();
+    assert_eq!(codes, 1, "{text}");
+    drop(grpc);
     server.shutdown().await.unwrap();
 }
 
