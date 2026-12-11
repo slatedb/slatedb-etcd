@@ -230,7 +230,7 @@ func TestMaintenanceAlarmDifferential(t *testing.T) {
 		name string
 		api  *clientv3.Client
 	}{
-		{"slatedb", client(t, c.addresses)}, {"etcd", reference(t)},
+		{"slatedb", client(t, []string{c.addresses[c.leader()-1]})}, {"etcd", reference(t)},
 	} {
 		t.Run(target.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -246,6 +246,10 @@ func TestMaintenanceAlarmDifferential(t *testing.T) {
 					MemberID: written.Header.MemberId, Alarm: alarm}
 				_, err = maintenance.Alarm(ctx, request)
 				require.NoError(t, err)
+				status, err := api.Status(ctx, api.Endpoints()[0])
+				require.NoError(t, err)
+				member := &pb.AlarmMember{MemberID: request.MemberID, Alarm: alarm}
+				require.Equal(t, []string{member.String()}, status.Errors)
 				expected := rpctypes.ErrNoSpace
 				if alarm == pb.AlarmType_CORRUPT {
 					expected = rpctypes.ErrCorrupt

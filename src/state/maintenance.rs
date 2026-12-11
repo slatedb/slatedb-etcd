@@ -8,6 +8,19 @@ use serde_json::{json, Value};
 use slatedb::compactor::{CompactionSpec, CompactionStatus, SourceId};
 use tonic::Code;
 
+fn alarm_text(alarm: &AlarmMember) -> String {
+    let member = if alarm.member_id == 0 {
+        String::new()
+    } else {
+        format!("memberID:{} ", alarm.member_id)
+    };
+    match AlarmType::try_from(alarm.alarm) {
+        Ok(AlarmType::None) => member,
+        Ok(kind) => format!("{member}alarm:{} ", kind.as_str_name()),
+        Err(_) => format!("{member}alarm:{} ", alarm.alarm),
+    }
+}
+
 impl StateMachine {
     pub fn logical_size(&self) -> u64 {
         self.logical_bytes.total()
@@ -34,11 +47,7 @@ impl StateMachine {
                 status.db_size_in_use = size as i64;
                 status.db_size = self.physical_size().await?.max(size) as i64;
                 status.raft_applied_index = self.applied;
-                status.errors = self
-                    .alarms
-                    .iter()
-                    .map(|a| format!("alarm:{}", a.alarm))
-                    .collect();
+                status.errors = self.alarms.iter().map(alarm_text).collect();
                 Ok(serde_json::to_value(status)?)
             }
             Command::Hash(revision) => self.hash_kv(*revision).await,
@@ -408,5 +417,30 @@ pub(crate) async fn compact_all(
         if let Some(manifest) = done {
             return Ok(manifest);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alarm_text;
+    use crate::proto::etcdserverpb::{AlarmMember, AlarmType};
+
+    /// etcd puts `AlarmMember.String()`, the compact protobuf text, in `Status.errors`.
+    #[test]
+    fn alarm_text_matches_the_etcd_protobuf_text() {
+        let text = |member_id, alarm| alarm_text(&AlarmMember { member_id, alarm });
+        let nospace = AlarmType::Nospace as i32;
+        assert_eq!(text(7, nospace), "memberID:7 alarm:NOSPACE ");
+        assert_eq!(
+            text(7, AlarmType::Corrupt as i32),
+            "memberID:7 alarm:CORRUPT "
+        );
+        assert_eq!(
+            text(u64::MAX, nospace),
+            format!("memberID:{} alarm:NOSPACE ", u64::MAX)
+        );
+        assert_eq!(text(0, nospace), "alarm:NOSPACE ");
+        assert_eq!(text(7, 9), "memberID:7 alarm:9 ");
+        assert_eq!(text(0, AlarmType::None as i32), "");
     }
 }
