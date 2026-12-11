@@ -163,6 +163,7 @@ use slatedb_etcd::server::HostServices;
 
 config.host_services = HostServices::default()
     .add_grpc_service(my_pb::my_server::MyServer::new(service))
+    .add_grpc_descriptors(include_bytes!(concat!(env!("OUT_DIR"), "/my_descriptor.bin")))
     .merge_http(axum::Router::new().route("/my/api", axum::routing::get(handler)));
 ```
 
@@ -170,12 +171,17 @@ The services must use the Tonic 0.14 and axum 0.8 versions of this crate.
 The built-in etcd services and HTTP paths keep precedence.
 `start` rejects a gRPC service with a built-in name, such as `etcdserverpb.KV`.
 It also rejects a service name that is added twice.
+It also rejects a gRPC service that no descriptor set of `add_grpc_descriptors` describes.
+`tonic_prost_build::Builder::file_descriptor_set_path` writes such a set.
 A host HTTP route on a built-in path, such as `/metrics`, is never reached.
 A request that matches no route gets the usual 404 or gRPC reply.
 A separate peer listener serves no host route.
 
 Host services use the client TLS settings of the listener.
-They do not use etcd authentication, and they record no etcd RPC metrics.
+They do not use etcd authentication.
+The `grpc_server_*` meters count host gRPC calls like etcd calls, by service and method.
+Set `ServerConfig::metrics` to `MetricsLevel::Extensive` for `grpc_server_handling_seconds`.
+This level adds only that histogram. See [host gRPC services](metrics.md#host-grpc-services).
 
 ## Export host metrics
 

@@ -4,7 +4,9 @@ mod peer;
 pub(crate) use peer::PeerTraffic;
 pub(crate) mod reads;
 mod rpc;
-pub(crate) use rpc::{Observation as RpcObservation, ObservedBody, Observer as RpcObserver};
+pub(crate) use rpc::{
+    GrpcMethod, Observation as RpcObservation, ObservedBody, Observer as RpcObserver,
+};
 mod sample;
 mod state;
 pub(crate) use state::{Active, StateMeters, WatchMeters, Writes};
@@ -28,6 +30,9 @@ use tokio::sync::{mpsc, oneshot};
 pub enum MetricsLevel {
     #[default]
     Basic,
+    /// Basic, and the `grpc_server_handling_seconds` histogram of every gRPC method on the
+    /// client listener, host methods included. Like etcd's `--metrics extensive`, it adds
+    /// nothing else.
     Extensive,
 }
 
@@ -228,10 +233,15 @@ impl Member {
         self.admin.read().unwrap().clone()
     }
 
-    /// Register the per-RPC and watch meters of the client listener.
-    pub(crate) fn rpc(&self, level: MetricsLevel) -> Result<(Arc<WatchMeters>, Arc<RpcObserver>)> {
+    /// Register the per-RPC and watch meters of the client listener. The per-RPC meters also
+    /// count the host methods `host`.
+    pub(crate) fn rpc(
+        &self,
+        level: MetricsLevel,
+        host: &[GrpcMethod],
+    ) -> Result<(Arc<WatchMeters>, Arc<RpcObserver>)> {
         let watch = Arc::new(WatchMeters::new(&self.registry)?);
-        let rpc = rpc::Observer::new(&self.registry, level)?;
+        let rpc = rpc::Observer::new(&self.registry, level, host)?;
         Ok((watch, Arc::new(rpc)))
     }
 

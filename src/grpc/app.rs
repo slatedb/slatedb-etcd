@@ -146,8 +146,16 @@ where
             let host = inner.host.as_ref().filter(|host| {
                 service(req.uri().path()).is_some_and(|name| host.names.contains(&name))
             });
-            let router = host.map_or(&inner.fallback, |host| &host.router);
-            return AppFuture::Http(Box::new(router.clone().call(req)));
+            let Some(host) = host else {
+                return AppFuture::Http(Box::new(inner.fallback.clone().call(req)));
+            };
+            // The host methods share the per-call meters of the etcd methods.
+            let (req, outgoing) = match &inner.observer {
+                Some(observer) => observer.request(req),
+                None => (req.map(ObservedBody::plain), None),
+            };
+            let fut = Box::new(host.router.clone().call(req));
+            return AppFuture::Host { fut, outgoing };
         };
         let extensions = req.extensions_mut();
         match inner.listener {
@@ -187,6 +195,11 @@ pub(crate) enum AppFuture {
         fut: BoxFuture<Response<tonic::body::Body>, Infallible>,
         outgoing: Option<crate::metrics::RpcObservation>,
     },
+    // Boxed: the future is large.
+    Host {
+        fut: Box<axum::routing::future::RouteFuture<Infallible>>,
+        outgoing: Option<crate::metrics::RpcObservation>,
+    },
     // Boxed: diagnostics and scrapes are rare, and the future is large.
     Http(Box<axum::routing::future::RouteFuture<Infallible>>),
 }
@@ -202,6 +215,11 @@ impl Future for AppFuture {
                 let response = RpcObserver::response(outgoing.take(), response);
                 Poll::Ready(Ok(response.map(AppBody::Grpc)))
             }
+            Self::Host { fut, outgoing } => {
+                let Ok(response) = std::task::ready!(Pin::new(&mut **fut).poll(cx));
+                let response = RpcObserver::response(outgoing.take(), response);
+                Poll::Ready(Ok(response.map(AppBody::Host)))
+            }
             Self::Http(fut) => Pin::new(&mut **fut)
                 .poll(cx)
                 .map(|result| result.map(|response| response.map(AppBody::Http))),
@@ -211,6 +229,7 @@ impl Future for AppFuture {
 
 pub(crate) enum AppBody {
     Grpc(ObservedBody<tonic::body::Body>),
+    Host(ObservedBody<axum::body::Body>),
     Http(axum::body::Body),
 }
 
@@ -226,6 +245,9 @@ impl HttpBody for AppBody {
             Self::Grpc(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|result| result.map_err(Into::into))),
+            Self::Host(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map(|frame| frame.map(|result| result.map_err(Into::into))),
             Self::Http(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|result| result.map_err(Into::into))),
@@ -235,6 +257,7 @@ impl HttpBody for AppBody {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Grpc(body) => body.is_end_stream(),
+            Self::Host(body) => body.is_end_stream(),
             Self::Http(body) => body.is_end_stream(),
         }
     }
@@ -242,6 +265,7 @@ impl HttpBody for AppBody {
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Grpc(body) => body.size_hint(),
+            Self::Host(body) => body.size_hint(),
             Self::Http(body) => body.size_hint(),
         }
     }
