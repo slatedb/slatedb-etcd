@@ -124,6 +124,10 @@ struct Args {
     /// Trusted peer CA certificates. Peer TLS requires mutual authentication.
     #[arg(long)]
     peer_trusted_ca_file: Option<PathBuf>,
+    /// Comma-separated CNs that peer certificates must have, for incoming and outgoing peer
+    /// connections. The CN is the last CN attribute, as in etcd.
+    #[arg(long, value_delimiter = ',')]
+    peer_cert_allowed_cn: Vec<String>,
     /// Repeat as --peer 1=127.0.0.1:7001. Include this node.
     #[arg(long = "peer", required = true)]
     peers: Vec<String>,
@@ -297,7 +301,7 @@ async fn run(args: Args) -> Result<()> {
             cert: args.peer_cert_file,
             key: args.peer_key_file,
             ca: args.peer_trusted_ca_file,
-            allowed_cns: Vec::new(),
+            allowed_cns: args.peer_cert_allowed_cn,
         },
         object_store: args.object_store.config()?,
         snapshot_every: args.snapshot_every,
