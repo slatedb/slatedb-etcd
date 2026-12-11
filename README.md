@@ -68,6 +68,25 @@ docker compose start member-3
 docker compose exec member-3 etcdctl get still
 ```
 
+The image runs as user and group 10001. Older images ran as root, so the member volumes of an
+older demo belong to root. On the new image, these members fail with `Permission denied`.
+Get the new image with `docker compose pull`, or `docker compose build` for a local build.
+Then give the member volumes to user 10001. The members share the network of the `rustfs`
+container, so start it first; this also works after `docker compose down` kept the volumes. The
+RustFS volume needs no change.
+
+```sh
+docker compose stop member-1 member-2 member-3
+docker compose up -d --wait rustfs
+for member in member-1 member-2 member-3; do
+  docker compose run --rm --no-deps --user 0 --entrypoint chown "$member" -R 10001:10001 /data
+done
+docker compose up -d --wait
+```
+
+A bind mount at `/data` needs the same owner. To discard the demo data instead, run
+`docker compose down -v`, then `docker compose up -d --wait`.
+
 Remove the cluster and its data with `docker compose down -v`.
 The demo has no TLS or authentication and runs on one host.
 
