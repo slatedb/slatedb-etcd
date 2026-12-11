@@ -17,6 +17,8 @@ TOOL_CPUS=${TOOL_CPUS:-2,6,3,7}
 BENCH=${BENCH:-$HOME/se-bench}
 COMMON=${COMMON:-"-steady-duration 45s -ddl-duration 15s -churn-duration 20s -failover-iters 8 -raw-duration 6s -raw-warmup 2s"}
 ONLY=${ONLY:-.}
+CPUMON_LOG=${CPUMON_LOG:-}
+FOREIGN_LIMIT=${FOREIGN_LIMIT:-1.5}
 mkdir -p "$OUT"
 
 # name|flags
@@ -44,6 +46,7 @@ EOF
 
 log() { echo "$(date '+%F %T') $*" | tee -a "$OUT/run.log"; }
 
+for pass in 1 2 3; do
 for rep in $(seq 1 "$REPS"); do
   # Alternate the server order in each repetition.
   if ((rep % 2 == 1)); then servers="etcd slatedb"; else servers="slatedb etcd"; fi
@@ -55,9 +58,27 @@ for rep in $(seq 1 "$REPS"); do
         if [[ -s $OUT/$run.json ]] && grep -q '"finished": "2' "$OUT/$run.json"; then
           continue
         fi
+        # Wait while other users load the host. cpumon.py writes the log that foreign.py reads.
+        if [[ -n $CPUMON_LOG ]]; then
+          timeout 3600 python3 "$HERE/foreign.py" "$CPUMON_LOG" wait "$FOREIGN_LIMIT" || true
+        fi
         log "start $run"
-        "$HERE/cluster.sh" start "$server" "$members" "$run-$(date +%s)" >>"$OUT/run.log"
-        sleep 3
+        t_start=$(date +%T)
+        ok=0
+        for _ in 1 2 3; do
+          if "$HERE/cluster.sh" start "$server" "$members" "$run-$(date +%s)" >>"$OUT/run.log" 2>&1; then
+            ok=1
+            break
+          fi
+          log "cluster start failed for $run; retry"
+          "$HERE/cluster.sh" stop
+          sleep 5
+        done
+        if ((ok == 0)); then
+          log "skip $run: cluster does not start"
+          continue
+        fi
+        sleep 1
         eps=$(cat "$BENCH/state/endpoints")
         pids=$(cat "$BENCH/state/pids")
         set +e
@@ -67,7 +88,17 @@ for rep in $(seq 1 "$REPS"); do
           >"$OUT/$run.txt" 2>&1
         rc=$?
         set -e
-        log "end $run rc=$rc load=$(cut -d' ' -f1-3 /proc/loadavg)"
+        foreign=nan
+        if [[ -n $CPUMON_LOG ]]; then
+          foreign=$(python3 "$HERE/foreign.py" "$CPUMON_LOG" avg "$t_start" "$(date +%T)")
+        fi
+        log "end $run rc=$rc load=$(cut -d' ' -f1-3 /proc/loadavg) foreign_cores=$foreign"
+        # A run with heavy foreign load is moved aside; the next pass repeats it.
+        if [[ $foreign != nan ]] && python3 -c "import sys; sys.exit(0 if float('$foreign') > float('$FOREIGN_LIMIT') else 1)"; then
+          mkdir -p "$OUT/invalid"
+          mv "$OUT/$run".* "$OUT/invalid/" 2>/dev/null || true
+          log "invalid $run: foreign load $foreign cores"
+        fi
         for f in "$BENCH"/logs/"$run"-*-m*.log; do
           if [[ -s $f ]]; then gzip -c "$f" >"$OUT/logs-$(basename "$f").gz"; fi
           rm -f "$f"
@@ -76,5 +107,6 @@ for rep in $(seq 1 "$REPS"); do
       done
     done <<<"$CASES"
   done
+done
 done
 log "matrix done"

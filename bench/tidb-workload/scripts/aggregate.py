@@ -15,6 +15,11 @@ import re
 import statistics
 import sys
 
+# Window counters that show stress on sessions and schema sync.
+HEALTH = ("keepalive_late", "lease_lost", "session_restart", "owner_session_refresh",
+          "sync_timeout", "mdl_wait_round_timeout", "jobs_skipped_backpressure",
+          "rewatch_global_ver", "observe_restart", "campaign_err_deadline")
+
 NAME = re.compile(r"^(etcd|slatedb)-(\d)m-(.+)-r(\d+)\.json$")
 
 # (group prefix, [(headline key, label, kind)]). kind "hi" means higher is better.
@@ -79,6 +84,7 @@ def main():
     anomalies = []
     errors = collections.Counter()
     teardown = collections.defaultdict(list)
+    health = collections.defaultdict(list)
     for p in sorted(root.glob("*.json")):
         mt = NAME.match(p.name)
         if not mt:
@@ -90,12 +96,31 @@ def main():
         for c in rep_data.get("cases", []):
             data[(members, c["case"])][server].append(c)
             for a in c.get("anomalies") or []:
+                # Tool versions before the fix flagged this check after a failed Compact.
+                if a.startswith("compaction_not_reported") and (c.get("checks") or {}).get("compact_error"):
+                    continue
+                if a.startswith("only ") and "after compaction" in a:
+                    # Older tool versions stored this check note as an anomaly.
+                    continue
                 anomalies.append(f"{server} {members}m {c['case']} r{rep}: {a}")
+            ch = c.get("checks") or {}
+            # Older tool versions lost this anomaly when the post-compaction check also failed.
+            if (str(ch.get("watch_compact_revision")) == "0" and not ch.get("compact_error")
+                    and not any(a.startswith("compaction_not_reported") for a in c.get("anomalies") or [])):
+                anomalies.append(f"{server} {members}m {c['case']} r{rep}: compaction_not_reported:"
+                                 " watch from a compacted revision returned compact_rev=0")
             for ph in ("setup", "window", "teardown"):
                 w = c.get(ph) or {}
                 for op, s in (w.get("ops") or {}).items():
                     for cls, n in (s.get("errors") or {}).items():
+                        # The teardown cancels the loops of the stopping servers on purpose.
+                        if ph == "teardown" and "canceled" in cls:
+                            continue
                         errors[(server, members, c["case"], ph, op, cls)] += n
+            wc = (c.get("window") or {}).get("counters") or {}
+            for k in HEALTH:
+                if wc.get(k):
+                    health[(server, members, c["case"], k)].append(wc[k])
             td = (c.get("teardown") or {}).get("counters") or {}
             teardown[(server, members, c["case"])].append(td.get("leases_after_teardown", 0))
     out = []
@@ -130,6 +155,14 @@ def main():
         out.append("| --- | --- | --- | --- | --- | --- | ---: |")
         for (s, m, c, ph, op, cls), n in sorted(errors.items()):
             out.append(f"| {s} | {m} | {c} | {ph} | {op} | {cls} | {n} |")
+    else:
+        out.append("None.")
+    out.append("\n### Stress counters in the window (values per run)\n")
+    if health:
+        out.append("| Server | Members | Case | Counter | Per run |")
+        out.append("| --- | --- | --- | --- | --- |")
+        for (s, m, c, k), v in sorted(health.items()):
+            out.append(f"| {s} | {m} | {c} | {k} | {v} |")
     else:
         out.append("None.")
     out.append("\n### Leases left after a graceful teardown\n")

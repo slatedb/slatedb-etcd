@@ -17,6 +17,8 @@ STATE=$BENCH/state
 LOGS=$BENCH/logs
 SERVER_CPUS=${SERVER_CPUS:-0,4,1,5}
 QUOTA=8589934592
+# Ports stay below the Linux ephemeral range (32768-60999), so that client connections of the
+# load tool cannot hold them.
 S3_ADDR=${S3_ADDR:-127.0.0.1:39000}
 S3_BUCKET=slatedb-bench
 mkdir -p "$DATA" "$STATE" "$LOGS"
@@ -68,10 +70,10 @@ start)
   if [[ $kind == etcd ]]; then
     ic=""
     for i in $(seq 1 "$members"); do
-      ic+="${ic:+,}m$i=http://127.0.0.1:$((32380 + 10 * (i - 1)))"
+      ic+="${ic:+,}m$i=http://127.0.0.1:$((24380 + 10 * (i - 1)))"
     done
     for i in $(seq 1 "$members"); do
-      cp=$((32379 + 10 * (i - 1))) pp=$((32380 + 10 * (i - 1)))
+      cp=$((24379 + 10 * (i - 1))) pp=$((24380 + 10 * (i - 1)))
       rm -rf "$DATA/etcd-m$i"
       taskset -c "$SERVER_CPUS" "$BIN/etcd" --name "m$i" --data-dir "$DATA/etcd-m$i" \
         --listen-client-urls "http://127.0.0.1:$cp" --advertise-client-urls "http://127.0.0.1:$cp" \
@@ -84,21 +86,28 @@ start)
   elif [[ $kind == slatedb ]]; then
     s3_env
     peers=()
-    for i in $(seq 1 "$members"); do peers+=(--peer "$i=127.0.0.1:$((37000 + i))"); done
+    for i in $(seq 1 "$members"); do peers+=(--peer "$i=127.0.0.1:$((27000 + i))"); done
     for i in $(seq 1 "$members"); do
       rm -rf "$DATA/sle-m$i"
       RUST_LOG=${RUST_LOG:-warn} taskset -c "$SERVER_CPUS" "$SLATEDB_BIN" --id "$i" \
-        --listen "127.0.0.1:$((37000 + i))" "${peers[@]}" --dir "$DATA/sle-m$i" \
+        --listen "127.0.0.1:$((27000 + i))" "${peers[@]}" --dir "$DATA/sle-m$i" \
         --cluster-id "$run" --s3-bucket "$S3_BUCKET" --s3-endpoint "http://$S3_ADDR" \
         --s3-allow-http --s3-prefix "$run" --quota-backend-bytes "$QUOTA" \
         >"$LOGS/$run-m$i.log" 2>&1 &
-      pids+=($!) eps+=("127.0.0.1:$((37000 + i))")
+      pids+=($!) eps+=("127.0.0.1:$((27000 + i))")
     done
   else
     echo "unknown kind $kind" >&2
     exit 2
   fi
   (IFS=,; echo "${pids[*]}") >"$STATE/pids"
+  sleep 2
+  for p in "${pids[@]}"; do
+    if ! kill -0 "$p" 2>/dev/null; then
+      echo "member pid $p exited at start; see $LOGS/$run-m*.log" >&2
+      exit 1
+    fi
+  done
   (IFS=,; echo "${eps[*]}") >"$STATE/endpoints"
   echo "$kind" >"$STATE/kind"
   echo "started $kind x$members pids $(cat "$STATE/pids") endpoints $(cat "$STATE/endpoints")"

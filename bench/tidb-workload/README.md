@@ -62,11 +62,21 @@ The tool prints one line per case with the headline metrics, then one line per o
 `scripts/` runs the comparison on one Linux host:
 
 - `cluster.sh` starts RustFS, then a 1- or 3-member cluster of Go etcd or slatedb-etcd with an
-  8 GiB quota, on CPUs `0,4,1,5`.
+  8 GiB quota, on CPUs `0,4,1,5`. The client ports are 24379, 24389, and 24399 for etcd and 27001
+  to 27003 for slatedb-etcd. These ports are below the Linux ephemeral port range, so a client
+  socket cannot hold them. The script checks that each member is alive after 2 s.
 - `run-matrix.sh RESULTS_DIR` starts a new cluster for each case and server, runs the cases
   three times with the server order swapped in each repetition, and stores the reports and the
-  server logs.
-- `aggregate.py RESULTS_DIR` prints the median and range tables and the anomalies.
+  server logs. The tool runs on CPUs `2,6,3,7`. If a start fails, the script tries again up to
+  3 times. It skips the runs that have a report, so you can start it again after a stop.
+- `cpumon.py LOG` writes the CPU use of the tool, the servers, RustFS, and other processes on the
+  host every 2 s. Processes of other users have the label `other-<comm>`.
+- `foreign.py LOG wait LIMIT` waits until the CPU use of other processes is below `LIMIT` cores.
+  `foreign.py LOG avg START END` gives the average for a time range. If `CPUMON_LOG` is set,
+  `run-matrix.sh` uses these scripts: it waits before each case, and it moves a run to
+  `invalid/` if the foreign load during the run is more than `FOREIGN_LIMIT` cores (default 1.5).
+- `aggregate.py RESULTS_DIR` prints the median and range tables, the anomalies, the request
+  errors, the stress counters, and the leases that stay after the teardown.
 
 ## Limits
 
