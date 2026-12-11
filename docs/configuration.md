@@ -55,7 +55,8 @@ The recovered member store controls the current voters and transport addresses.
 CN. Outgoing peer connections refuse such a server certificate, after the host name check. The CN
 is the last CN attribute of the subject, as in Go. etcd has no client listener flag; an embedding
 host sets `client_tls.allowed_cns`. Unlike etcd, an allowed CN list without client certificate
-authentication is an error, not ignored.
+authentication is an error, not ignored. Client and peer certificates whose issuer or subject
+names Go 1.25 cannot decode fail verification, as in Go PD, with or without a list.
 
 AutoTLS stores each identity in `fixtures/client` or `fixtures/peer` under the data directory.
 Restarts reuse the certificate and key. Explicit certificate and key files take precedence.

@@ -31,7 +31,8 @@ pub struct Options {
     /// only client certificates whose CN is in the list. Peer connections also accept only
     /// servers whose CN is in the list, after the host name check. The CN is the last CN
     /// attribute, as in Go. An empty list allows any name. A list requires client certificate
-    /// authentication.
+    /// authentication. With or without a list, a certificate whose issuer or subject names Go
+    /// 1.25 cannot decode fails.
     pub allowed_cns: Vec<String>,
 }
 

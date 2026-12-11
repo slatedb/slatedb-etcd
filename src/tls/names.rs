@@ -10,48 +10,53 @@ use tokio_rustls::rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, SignatureScheme,
 };
 use x509_parser::asn1_rs::{Any, Tag};
+use x509_parser::oid_registry::OID_X509_COMMON_NAME;
 
 /// etcd's error when a certificate name is not allowed (`TLSInfo.baseConfig` in
 /// client/pkg/transport/listener.go). etcd uses it for the client and the server certificate.
 const NOT_ALLOWED: &str = "client certificate authentication failed";
 
-/// A certificate that does not parse, or a CN string that does not decode. Go refuses such a
-/// certificate.
+/// A certificate that does not parse, or a name attribute that does not decode. Go refuses such
+/// a certificate.
 #[derive(Debug, PartialEq)]
 pub(super) struct BadName;
 
-/// The common name as Go's `Subject.CommonName` reads it: the last CN attribute with a string
-/// value. `None` means that the subject has no such CN. etcd takes the user name of a client
-/// certificate from it.
+/// The common name as Go's `Subject.CommonName` reads it: the last CN attribute of the subject.
+/// `None` means that the subject has no CN. etcd takes the user name of a client certificate from
+/// it.
+///
+/// Go 1.25, the version of Go PD, decodes every issuer and subject attribute with
+/// `parseASN1String` and refuses the certificate if one fails. So does this function.
 pub(super) fn common_name(cert: &CertificateDer<'_>) -> Result<Option<String>, BadName> {
     let (_, cert) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|_| BadName)?;
+    for attribute in cert.issuer().iter_attributes() {
+        decode(attribute.attr_value())?;
+    }
     let mut name = None;
-    for cn in cert.subject().iter_common_name() {
-        // Go refuses a string that does not decode, and skips a value of another type.
-        if let Some(value) = decode(cn.attr_value())? {
+    for attribute in cert.subject().iter_attributes() {
+        let value = decode(attribute.attr_value())?;
+        if attribute.attr_type() == &OID_X509_COMMON_NAME {
             name = Some(value);
         }
     }
     Ok(name)
 }
 
-/// Decode an attribute value as Go's `parseASN1String` (crypto/x509/parser.go). Return `None`
-/// for a value that is not a string, which Go's `FillFromRDNSequence` skips.
-fn decode(value: &Any<'_>) -> Result<Option<String>, BadName> {
+/// Decode an attribute value as Go 1.25's `parseASN1String` (crypto/x509/parser.go). Go refuses
+/// a value of any other type.
+fn decode(value: &Any<'_>) -> Result<String, BadName> {
     let bytes = value.data;
-    let latin1 = || bytes.iter().map(|&b| char::from(b)).collect();
-    let name = match value.tag() {
+    let latin1 = || Ok(bytes.iter().map(|&b| char::from(b)).collect());
+    match value.tag() {
         // Go reads T.61 as Latin-1.
         Tag::T61String => latin1(),
-        Tag::Utf8String => String::from_utf8(bytes.to_vec()).map_err(|_| BadName)?,
-        Tag::BmpString => bmp(bytes)?,
+        Tag::Utf8String => String::from_utf8(bytes.to_vec()).map_err(|_| BadName),
+        Tag::BmpString => bmp(bytes),
         Tag::PrintableString if bytes.iter().all(|&b| printable(b)) => latin1(),
         Tag::Ia5String if bytes.is_ascii() => latin1(),
         Tag::NumericString if bytes.iter().all(|&b| b.is_ascii_digit() || b == b' ') => latin1(),
-        Tag::PrintableString | Tag::Ia5String | Tag::NumericString => return Err(BadName),
-        _ => return Ok(None),
-    };
-    Ok(Some(name))
+        _ => Err(BadName),
+    }
 }
 
 /// Go's PrintableString characters, with `*` and `&`, which Go also accepts.
@@ -75,21 +80,19 @@ fn bmp(bytes: &[u8]) -> Result<String, BadName> {
 }
 
 /// Check `cert` against etcd's `AllowedCNs`. An empty list allows any name. As in Go, a
-/// certificate without a CN has the empty name. A list refuses a CN that does not decode.
+/// certificate without a CN has the empty name. A name that does not decode always fails, as Go
+/// cannot parse the certificate.
 fn check(allowed: &[String], cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
-    if allowed.is_empty() {
+    let name = common_name(cert).map_err(|BadName| CertificateError::BadEncoding)?;
+    if allowed.is_empty() || allowed.contains(&name.unwrap_or_default()) {
         return Ok(());
-    }
-    if let Ok(name) = common_name(cert) {
-        if allowed.contains(&name.unwrap_or_default()) {
-            return Ok(());
-        }
     }
     let error = Arc::new(std::io::Error::other(NOT_ALLOWED));
     Err(CertificateError::Other(OtherError(error)).into())
 }
 
-/// A certificate verifier that checks the CN after the `inner` verifier accepts the certificate.
+/// A certificate verifier that checks the names after the `inner` verifier accepts the
+/// certificate.
 #[derive(Debug)]
 pub(super) struct Allowed<V: ?Sized> {
     pub(super) inner: Arc<V>,
@@ -207,7 +210,7 @@ pub(super) mod tests {
     use super::super::*;
     use super::{check, common_name, BadName};
     use rcgen::{
-        string::{BmpString, TeletexString},
+        string::{BmpString, PrintableString, TeletexString, UniversalString},
         BasicConstraints, CertificateParams, DistinguishedName, DnType, DnValue,
         ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     };
@@ -243,18 +246,22 @@ pub(super) mod tests {
         /// Issue a certificate with the subject CNs `cns` in order, and with the SANs `sans`.
         /// Return the paths of its certificate and key.
         pub(crate) fn issue(&self, file: &str, cns: &[&str], sans: &[&str]) -> (PathBuf, PathBuf) {
+            let names = cns.iter().map(|cn| DnValue::from(*cn)).collect();
+            self.issue_names(file, cn_names(names), sans)
+        }
+
+        /// Issue a certificate with the subject attributes `names` and the SANs `sans`.
+        pub(crate) fn issue_names(
+            &self,
+            file: &str,
+            names: Vec<(DnType, DnValue)>,
+            sans: &[&str],
+        ) -> (PathBuf, PathBuf) {
             let sans: Vec<String> = sans.iter().map(|san| san.to_string()).collect();
             let mut params = CertificateParams::new(sans).unwrap();
             params.distinguished_name = DistinguishedName::new();
-            // rcgen keeps one value for each attribute type. A custom type with the CN object
-            // identifier adds a second CN.
-            assert!(cns.len() <= 2);
-            for (i, cn) in cns.iter().enumerate() {
-                let kind = match i {
-                    0 => DnType::CommonName,
-                    _ => DnType::CustomDnType(vec![2, 5, 4, 3]),
-                };
-                params.distinguished_name.push(kind, *cn);
+            for (kind, value) in names {
+                params.distinguished_name.push(kind, value);
             }
             params.extended_key_usages = vec![
                 ExtendedKeyUsagePurpose::ServerAuth,
@@ -303,85 +310,139 @@ pub(super) mod tests {
         client.get(url).send().await?.text().await
     }
 
-    /// A self-signed certificate whose subject has the CNs `cns`, in order. In the subject, the
-    /// bytes `from` become `to`. The signature then fails, but the parser does not check it.
-    fn subject(cns: Vec<DnValue>, from: &[u8], to: &[u8]) -> CertificateDer<'static> {
+    /// The second CN type. rcgen keeps one value for each attribute type, so a custom type with
+    /// the CN object identifier adds a second CN.
+    fn cn2() -> DnType {
+        DnType::CustomDnType(vec![2, 5, 4, 3])
+    }
+
+    /// Subject attributes for the CNs `cns`, in order. rcgen takes at most two.
+    fn cn_names(cns: Vec<DnValue>) -> Vec<(DnType, DnValue)> {
+        assert!(cns.len() <= 2);
+        let kinds = [DnType::CommonName, cn2()];
+        kinds.into_iter().zip(cns).collect()
+    }
+
+    /// Where `self_signed` changes bytes. The issuer repeats the subject, before it.
+    #[derive(Clone, Copy, Debug)]
+    enum Patch {
+        None,
+        Subject(&'static [u8], &'static [u8]),
+        Issuer(&'static [u8], &'static [u8]),
+    }
+
+    /// A self-signed certificate with the subject attributes `names`, and the change `patch`. The
+    /// signature then fails, but the parser does not check it.
+    fn self_signed(names: Vec<(DnType, DnValue)>, patch: Patch) -> CertificateDer<'static> {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.distinguished_name = DistinguishedName::new();
-        assert!(cns.len() <= 2);
-        for (i, cn) in cns.into_iter().enumerate() {
-            let kind = match i {
-                0 => DnType::CommonName,
-                _ => DnType::CustomDnType(vec![2, 5, 4, 3]),
-            };
-            params.distinguished_name.push(kind, cn);
+        for (kind, value) in names {
+            params.distinguished_name.push(kind, value);
         }
         let mut der = params
             .self_signed(&KeyPair::generate().unwrap())
             .unwrap()
             .der()
             .to_vec();
-        if from != to {
-            // The issuer repeats the subject, which comes after it.
-            let at = der.windows(from.len()).rposition(|w| w == from).unwrap();
-            der[at..at + from.len()].copy_from_slice(to);
-        }
+        let (from, to, at) = match patch {
+            Patch::None => return CertificateDer::from(der),
+            Patch::Subject(from, to) => {
+                (from, to, der.windows(from.len()).rposition(|w| w == from))
+            }
+            Patch::Issuer(from, to) => (from, to, der.windows(from.len()).position(|w| w == from)),
+        };
+        let at = at.unwrap();
+        der[at..at + from.len()].copy_from_slice(to);
         CertificateDer::from(der)
     }
 
-    /// The parser tells apart an absent CN, a decoded CN, and a CN that does not decode, as Go's
-    /// `parseASN1String` does.
+    fn utf8(value: &str) -> DnValue {
+        DnValue::Utf8String(value.into())
+    }
+
+    fn universal(value: &str) -> DnValue {
+        DnValue::UniversalString(UniversalString::try_from(value).unwrap())
+    }
+
+    /// The parser tells apart an absent CN, a decoded CN, and a name that does not decode, as Go
+    /// 1.25's `parseName` does. Go refuses the certificate for a bad value in any issuer or
+    /// subject attribute, also a value that is not a supported string type.
     #[test]
     fn common_names_decode_as_in_go() {
-        let utf8 = |name: &str| DnValue::Utf8String(name.into());
         let bmp = |name: &str| DnValue::BmpString(BmpString::try_from(name).unwrap());
-        let none: &[u8] = &[];
-        for (cns, from, to, expected) in [
-            (vec![], none, none, Ok(None)),
-            (vec![utf8("first")], none, none, Ok(Some("first"))),
+        let t61 = DnValue::TeletexString(TeletexString::try_from("t61x").unwrap());
+        let printable = DnValue::PrintableString(PrintableString::try_from("org").unwrap());
+        let (cn, org) = (DnType::CommonName, DnType::OrganizationName);
+        let bad_utf8 = Patch::Subject(b"bad!", b"bad\xff");
+        for (names, patch, expected) in [
+            (vec![], Patch::None, Ok(None)),
             (
-                vec![bmp("\u{fc}n\u{ef}")],
-                none,
-                none,
+                vec![(cn.clone(), utf8("first"))],
+                Patch::None,
+                Ok(Some("first")),
+            ),
+            (
+                vec![(cn.clone(), bmp("\u{fc}n\u{ef}"))],
+                Patch::None,
                 Ok(Some("\u{fc}n\u{ef}")),
             ),
             // One trailing NUL ends a BMPString.
-            (vec![bmp("ab\0")], none, none, Ok(Some("ab"))),
+            (vec![(cn.clone(), bmp("ab\0"))], Patch::None, Ok(Some("ab"))),
             // A surrogate does not decode.
             (
-                vec![bmp("zz")],
-                &[0, b'z', 0, b'z'][..],
-                &[0xd8, 0, 0, b'z'][..],
+                vec![(cn.clone(), bmp("zz"))],
+                Patch::Subject(&[0, b'z', 0, b'z'], &[0xd8, 0, 0, b'z']),
                 Err(BadName),
             ),
-            (vec![utf8("bad!")], b"bad!", b"bad\xff", Err(BadName)),
+            (vec![(cn.clone(), utf8("bad!"))], bad_utf8, Err(BadName)),
             // Go reads T.61 as Latin-1.
             (
-                vec![DnValue::TeletexString(
-                    TeletexString::try_from("t61x").unwrap(),
-                )],
-                b"t61x",
-                b"t61\xe9",
+                vec![(cn.clone(), t61)],
+                Patch::Subject(b"t61x", b"t61\xe9"),
                 Ok(Some("t61\u{e9}")),
             ),
-            // Go skips a CN that is not a string: an OCTET STRING here.
+            // A CN that is not a string: an OCTET STRING, then a UniversalString.
             (
-                vec![utf8("first"), utf8("skip")],
-                b"\x0c\x04skip",
-                b"\x04\x04skip",
-                Ok(Some("first")),
+                vec![(cn.clone(), utf8("first")), (cn2(), utf8("skip"))],
+                Patch::Subject(b"\x0c\x04skip", b"\x04\x04skip"),
+                Err(BadName),
             ),
-            // A bad CN refuses the certificate, even before the last CN.
             (
-                vec![utf8("bad!"), utf8("last")],
-                b"bad!",
-                b"bad\xff",
+                vec![(cn.clone(), universal("u"))],
+                Patch::None,
+                Err(BadName),
+            ),
+            // A bad CN before the last CN.
+            (
+                vec![(cn.clone(), utf8("bad!")), (cn2(), utf8("last"))],
+                bad_utf8,
+                Err(BadName),
+            ),
+            // Another subject attribute: valid, bad UTF-8, or not a supported string.
+            (
+                vec![(cn.clone(), utf8("peer")), (org.clone(), printable)],
+                Patch::None,
+                Ok(Some("peer")),
+            ),
+            (
+                vec![(cn.clone(), utf8("peer")), (org.clone(), utf8("bad!"))],
+                bad_utf8,
+                Err(BadName),
+            ),
+            (
+                vec![(cn.clone(), utf8("peer")), (org, universal("u"))],
+                Patch::None,
+                Err(BadName),
+            ),
+            // The issuer name.
+            (
+                vec![(cn, utf8("bad!"))],
+                Patch::Issuer(b"bad!", b"bad\xff"),
                 Err(BadName),
             ),
         ] {
-            let case = format!("{cns:?} {to:?}");
-            let cert = subject(cns, from, to);
-            let name = common_name(&cert);
+            let case = format!("{names:?} {patch:?}");
+            let name = common_name(&self_signed(names, patch));
             assert_eq!(
                 name.as_ref().map(Option::as_deref),
                 expected.as_ref().copied(),
@@ -390,18 +451,79 @@ pub(super) mod tests {
         }
     }
 
-    /// An allowed list with the empty name accepts a certificate without a CN, as in Go. It
-    /// refuses a CN that does not decode.
+    /// A list with the empty name accepts a certificate without a CN, as in Go. A name that does
+    /// not decode fails with an empty list too.
     #[test]
-    fn a_cn_that_does_not_decode_is_never_allowed() {
+    fn a_name_that_does_not_decode_is_refused() {
         let allowed = ["".to_owned(), "bad".to_owned()];
-        let utf8 = |name: &str| DnValue::Utf8String(name.into());
-        assert!(check(&allowed, &subject(vec![], &[], &[])).is_ok());
-        assert!(check(&allowed, &subject(vec![utf8("bad")], &[], &[])).is_ok());
-        let bad = subject(vec![utf8("bad!")], b"bad!", b"bad\xff");
-        let error = check(&allowed, &bad).unwrap_err().to_string();
-        assert!(error.contains(super::NOT_ALLOWED), "{error}");
-        assert!(check(&[], &bad).is_ok());
+        let no_cn = self_signed(vec![], Patch::None);
+        assert!(check(&allowed, &no_cn).is_ok());
+        assert!(check(&[], &no_cn).is_ok());
+        let good = self_signed(cn_names(vec![utf8("bad")]), Patch::None);
+        assert!(check(&allowed, &good).is_ok());
+        let bad = self_signed(
+            cn_names(vec![utf8("bad!")]),
+            Patch::Subject(b"bad!", b"bad\xff"),
+        );
+        for allowed in [&allowed[..], &[]] {
+            let error = check(allowed, &bad).unwrap_err().to_string();
+            assert!(error.contains("BadEncoding"), "{error}");
+        }
+    }
+
+    /// Without a list, the listener refuses a client certificate with a CN or another attribute
+    /// that Go cannot parse. A certificate without a CN still connects.
+    #[tokio::test]
+    async fn the_listener_refuses_names_that_do_not_decode() {
+        let pki = Pki::new();
+        let (url, task) = listen(&pki.server("server")).await;
+        let org = DnType::OrganizationName;
+        for (names, accepted) in [
+            (vec![], true),
+            (vec![(org.clone(), utf8("org"))], true),
+            (cn_names(vec![universal("u")]), false),
+            (vec![(org, universal("u"))], false),
+        ] {
+            let case = format!("{names:?}");
+            let (cert, key) = pki.issue_names("client", names, &[]);
+            let client = peer_clients(&pki.ca, &cert, &key, &[]).unwrap().http;
+            assert_eq!(get(&client, &url).await.is_ok(), accepted, "{case}");
+        }
+        task.abort();
+    }
+
+    /// Without a list, a peer client refuses a server certificate with a CN that Go cannot
+    /// parse.
+    #[tokio::test]
+    async fn peer_clients_refuse_names_that_do_not_decode() {
+        let pki = Pki::new();
+        let (cert, key) = pki.issue("client", &["peer"], &[]);
+        for (names, accepted) in [
+            (cn_names(vec![utf8("peer")]), true),
+            (cn_names(vec![universal("u")]), false),
+        ] {
+            let case = format!("{names:?}");
+            let (server_cert, server_key) = pki.issue_names("server", names, &["peer.test"]);
+            let options = Options {
+                cert: Some(server_cert),
+                key: Some(server_key),
+                ca: Some(pki.ca.clone()),
+                client_auth: true,
+                ..Options::default()
+            };
+            let (url, task) = listen(&options).await;
+            let uri: Uri = url.replace("https", "http").parse().unwrap();
+            let clients = peer_clients(&pki.ca, &cert, &key, &[]).unwrap();
+            let result = connect_tls(clients.grpc, uri, "peer.test".into()).await;
+            match result {
+                Ok(_) => assert!(accepted, "{case}"),
+                Err(error) => {
+                    assert!(!accepted, "{case}: {error}");
+                    assert!(error.to_string().contains("BadEncoding"), "{case}: {error}");
+                }
+            }
+            task.abort();
+        }
     }
 
     #[test]
