@@ -274,8 +274,16 @@ impl Node {
                         self.checkpoints.membership_changed(self.state.applied);
                         self.prune_write_proofs();
                     }
-                    if let Some(LeaseCommand::Expire { id, generation }) = command.lease {
-                        self.lease_clock.expired(id, generation);
+                    match command.lease {
+                        Some(apply::AppliedLease::Expire { id, generation }) => {
+                            self.lease_clock.expired(id, generation);
+                        }
+                        Some(apply::AppliedLease::RenewedHere { term }) => {
+                            if term > self.startup_term {
+                                self.metrics.renewed_leases.inc();
+                            }
+                        }
+                        None => {}
                     }
                     match command.reply {
                         Reply::PhysicalCompact {
