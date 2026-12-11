@@ -491,6 +491,14 @@ async fn a_follower_renews_a_lease_without_waiting_for_its_apply() {
     }
     assert!(local_value(follower, b"before").await.is_some());
 
+    let applied = MaintenanceClient::connect(follower.client_url())
+        .await
+        .unwrap()
+        .status(StatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+
     // The follower applies each entry 5 s late, so a wait for its apply shows.
     apply_delay(follower, 5000).await;
     put(leader, b"pending", b"unapplied").await;
@@ -498,13 +506,18 @@ async fn a_follower_renews_a_lease_without_waiting_for_its_apply() {
     let renewed = keep_alive(follower, lease.id).await;
     assert_eq!(renewed.ttl, 60);
     assert_eq!(renewed.id, lease.id);
-    assert_eq!(renewed.header.unwrap().member_id, follower.config().id);
+    let header = renewed.header.unwrap();
+    assert_eq!(header.member_id, follower.config().id);
     assert_eq!(
         local_value(follower, b"pending").await,
         None,
         "the renewal waited {:?} for the follower's apply",
         started.elapsed()
     );
+    // The header is the follower's own, like etcd's: its term and the revision that it had
+    // applied, not the leader's.
+    assert_eq!(header.raft_term, applied.raft_term);
+    assert_eq!(header.revision, applied.header.unwrap().revision);
 
     // The leader decides: the follower still holds the revoked lease, but reports TTL 0.
     leases

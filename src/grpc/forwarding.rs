@@ -7,6 +7,24 @@ use std::sync::Mutex;
 use tokio::sync::OnceCell;
 use tonic::transport::Channel;
 
+/// The header fields that a member fills from its own state, like etcd's header filler, when it
+/// returns a reply that it forwarded.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalHeader {
+    pub(super) revision: i64,
+    pub(super) term: u64,
+}
+
+impl LocalHeader {
+    /// Replace the revision and Raft term of a reply from another member.
+    pub(super) fn fill(self, header: Option<&mut ResponseHeader>) {
+        if let Some(header) = header {
+            header.revision = self.revision;
+            header.raft_term = self.term;
+        }
+    }
+}
+
 pub(super) struct Forwarding {
     view: OnceCell<ForwardView>,
     /// Like etcd, a changed peer URL applies when the connection fails. A cached channel can
@@ -128,9 +146,13 @@ impl Service {
         Ok(response)
     }
 
-    /// The latest revision that this member applied.
-    pub(super) async fn applied_revision(&self) -> Result<i64, Status> {
-        Ok(self.forward_view().await?.revision())
+    /// This member's applied revision and Raft term, for the header of a forwarded reply.
+    pub(super) async fn local_header(&self) -> Result<LocalHeader, Status> {
+        let view = self.forward_view().await?;
+        Ok(LocalHeader {
+            revision: view.revision(),
+            term: view.term(),
+        })
     }
 
     async fn forward_view(&self) -> Result<&ForwardView, Status> {
@@ -229,5 +251,39 @@ impl Service {
             .await?
             .map_err(|e| Status::unavailable(e.error))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forwarded reply keeps the leader's answer but never its revision or term: a term change
+    /// during forwarding must not mix the leader's later term with this member's revision.
+    #[test]
+    fn a_forwarded_reply_takes_the_local_revision_and_term() {
+        let mut reply = LeaseKeepAliveResponse {
+            header: Some(ResponseHeader {
+                cluster_id: 11,
+                member_id: 2,
+                revision: 900,
+                raft_term: 9,
+            }),
+            id: 5,
+            ttl: 60,
+        };
+        LocalHeader {
+            revision: 700,
+            term: 8,
+        }
+        .fill(reply.header.as_mut());
+        let header = reply.header.unwrap();
+        assert_eq!((header.revision, header.raft_term), (700, 8));
+        assert_eq!((header.cluster_id, reply.id, reply.ttl), (11, 5, 60));
+        LocalHeader {
+            revision: 1,
+            term: 1,
+        }
+        .fill(None);
     }
 }

@@ -28,6 +28,8 @@ impl Node {
         // the queue full.
         while self.raw.has_ready() && self.log.takes_ready() {
             let mut ready = self.raw.ready();
+            // A term change always comes with a HardState, so each Ready publishes the term.
+            self.forwarding.set_term(self.raw.raft.term);
             if let Some(state) = ready.ss() {
                 if state.leader_id != 0 && self.last_observed_leader != state.leader_id {
                     self.metrics.leader_changes.inc();

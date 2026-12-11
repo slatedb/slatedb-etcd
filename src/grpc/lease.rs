@@ -89,15 +89,16 @@ impl Service {
 
     /// Renew a lease on the leader, as an etcd follower forwards `LeaseRenew`. A renewal changes
     /// no replicated state, so this member does not wait for its own apply. Like etcd, the header
-    /// takes the local revision from before the renewal. The leader decides the TTL, so a lease
-    /// that the leader revoked or expired gets TTL 0.
+    /// takes the local revision and Raft term from before the renewal, so it never mixes them with
+    /// the leader's. The leader decides the TTL, so a lease that the leader revoked or expired gets
+    /// TTL 0.
     async fn forward_keep_alive(
         &self,
         leader: u64,
         id: i64,
         credentials: &crate::auth::Credentials,
     ) -> KeepAliveResult {
-        let revision = self.applied_revision().await?;
+        let local = self.local_header().await?;
         let channel = self.peer_channel(leader).await?;
         let request = forward_auth(
             tokio_stream::iter([LeaseKeepAliveRequest { id }]),
@@ -114,9 +115,7 @@ impl Service {
         }
         .await;
         let mut response = self.forwarded(leader, result)?;
-        if let Some(header) = response.header.as_mut() {
-            header.revision = revision;
-        }
+        local.fill(response.header.as_mut());
         Ok(response)
     }
 
