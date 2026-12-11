@@ -2478,11 +2478,12 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
     assert!(error.error.contains("renewal cancelled"), "{}", error.error);
     assert!(node.renewals.is_empty());
 
-    // The new leader does not know the old deadline. Like etcd, it grants the full TTL plus the
-    // longest election timeout, so an in-memory renewal by the old leader cannot outlive it.
+    // The new leader does not know the old deadline. Like etcd, it grants the full TTL plus one
+    // election timeout, the limit from a proof request to a renewal, so an in-memory renewal by
+    // the old leader cannot outlive it.
     node.sync_lease_deadlines();
     let extend = node.promote_extend();
-    assert_eq!(extend, Duration::from_secs(2));
+    assert_eq!(extend, Duration::from_secs(1));
     let remaining = node
         .lease_clock
         .deadline(7)
@@ -2503,14 +2504,15 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
 
 /// With a 500 ms heartbeat and a 5 s election timeout, a grant gets etcd's minimum TTL of
 /// 1.5 election timeouts, a shorter stored lease renews for that minimum, and a new leader
-/// extends inherited deadlines by the longest randomized election timeout of that timing.
+/// extends inherited deadlines by one election timeout of that timing.
 #[tokio::test]
 async fn lease_timing_follows_a_slow_raft_timing() {
     let dir = tempfile::tempdir().unwrap();
     let timing = RaftTiming::new(500, 5000).unwrap();
     let mut node = leader_node_with(dir.path(), |options| options.raft_timing = timing).await;
     assert_eq!(node.raw.raft.election_timeout(), 10);
-    assert_eq!(node.promote_extend(), Duration::from_secs(10));
+    // Ten ticks of 500 ms.
+    assert_eq!(node.promote_extend(), Duration::from_secs(5));
 
     for (id, ttl, granted) in [(7, 1, 8), (8, -5, 8), (9, 8, 8), (10, 60, 60)] {
         let (tx, reply) = oneshot::channel();
@@ -2568,7 +2570,7 @@ async fn lease_timing_follows_a_slow_raft_timing() {
     }
     assert_eq!(node.state.leases[&11].ttl, 2, "the stored record stays");
 
-    // A new leader of this timing grants the full TTL plus 10 s, and at least the minimum.
+    // A new leader of this timing grants the full TTL plus 5 s, and at least the minimum.
     let term = node.raw.raft.term;
     node.raw.raft.become_follower(term + 1, 2);
     node.raw.raft.become_candidate();
@@ -2579,7 +2581,7 @@ async fn lease_timing_follows_a_slow_raft_timing() {
         .deadline(7)
         .saturating_duration_since(Instant::now());
     assert!(
-        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        remaining > Duration::from_secs(8 + 5 - 1) && remaining <= Duration::from_secs(13),
         "{remaining:?}"
     );
     let remaining = node
@@ -2587,7 +2589,7 @@ async fn lease_timing_follows_a_slow_raft_timing() {
         .deadline(11)
         .saturating_duration_since(Instant::now());
     assert!(
-        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        remaining > Duration::from_secs(8 + 5 - 1) && remaining <= Duration::from_secs(13),
         "{remaining:?}"
     );
 }
@@ -2622,6 +2624,64 @@ async fn a_renewal_with_a_stale_proof_is_cancelled() {
 
     // A fresh proof renews again.
     assert_eq!(keep_alive(&mut node, 7).await.unwrap(), 60);
+}
+
+/// The next leader takes office after the proof request at the earliest, as after a transfer,
+/// and gives each lease its TTL plus the extension from then. A renewal within the extension of
+/// its proof request ends no later than that deadline; a later one is cancelled.
+#[tokio::test]
+async fn a_renewal_within_the_extension_ends_before_the_next_leader_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    // A 5 s extension leaves the renewal 1 s of real time to finish below the limit.
+    let timing = RaftTiming::new(500, 5000).unwrap();
+    let mut node = leader_node_with(dir.path(), |options| options.raft_timing = timing).await;
+    grant_lease(&mut node, 7, 60).await;
+    let extend = node.promote_extend();
+    assert_eq!(
+        extend,
+        timing.tick() * timing.election_ticks() as u32,
+        "one election timeout"
+    );
+    let ttl = Duration::from_secs(60);
+
+    // Just under the limit: the renewal holds.
+    let (tx, mut reply) = oneshot::channel();
+    node.keep_alive(7, None, tx).unwrap();
+    node.drive_ready().await.unwrap();
+    let batch = node.renewals.batches.back_mut().unwrap();
+    batch.issued = Instant::now() - (extend - Duration::from_secs(1));
+    let (issued, context) = (batch.issued, batch.context);
+    confirm_read(&mut node, &context).await;
+    node.drain_apply().await.unwrap();
+    node.drive_ready().await.unwrap();
+    reply.try_recv().unwrap().unwrap();
+    let renewed = node.lease_clock.deadline(7);
+    // The earliest deadline of the next leader: it takes office right after the proof request.
+    let next_leader = issued + ttl + extend;
+    assert!(renewed <= next_leader, "{renewed:?} > {next_leader:?}");
+    assert!(renewed > next_leader - Duration::from_secs(1) - Duration::from_millis(500));
+
+    // Past the limit: the renewal is cancelled, and the deadline stays where it was.
+    let (tx, mut reply) = oneshot::channel();
+    node.keep_alive(7, None, tx).unwrap();
+    node.drive_ready().await.unwrap();
+    let batch = node.renewals.batches.back_mut().unwrap();
+    batch.issued = Instant::now() - extend - Duration::from_millis(1);
+    let context = batch.context;
+    confirm_read(&mut node, &context).await;
+    node.drain_apply().await.unwrap();
+    node.drive_ready().await.unwrap();
+    let error = reply.try_recv().unwrap().unwrap_err();
+    assert!(error.error.contains("renewal cancelled"), "{}", error.error);
+    assert_eq!(node.lease_clock.deadline(7), renewed);
+
+    // A real new leader in the next term sets its deadline later than the renewal.
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term + 1, 2);
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.sync_lease_deadlines();
+    assert!(node.lease_clock.deadline(7) > renewed);
 }
 
 #[tokio::test]

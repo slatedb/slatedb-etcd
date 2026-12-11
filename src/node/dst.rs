@@ -2049,3 +2049,102 @@ async fn learners_get_periodic_heartbeats_while_a_read_waits() {
         );
     }
 }
+
+impl Simulation {
+    /// Deliver messages, with no faults, until none is left.
+    async fn deliver_all(&mut self) {
+        for _ in 0..500 {
+            if self.messages.is_empty() {
+                return;
+            }
+            self.deliver(false).await;
+        }
+        panic!("messages kept coming");
+    }
+}
+
+/// A leader asks for a renewal proof and then transfers leadership. The vote of a transfer skips
+/// the leader lease of check_quorum, so the new leader can take office right after the proof
+/// request and extends the lease by only one election timeout from then. The old leader is cut
+/// off, so it still believes it leads, and its apply waits 1.5 election timeouts. A renewal then
+/// would outlive the deadline of the new leader, so the old leader must cancel it.
+#[tokio::test]
+async fn a_renewal_after_a_transfer_and_a_late_apply_is_cancelled() {
+    let mut sim = Simulation::new(41).await;
+    sim.settle(5).await;
+    let old = sim.leader().unwrap();
+    let next = sim.follower(old);
+    sim.lease(LeaseCommand::Grant { id: 77, ttl: 60 }).await;
+    sim.settle(2).await;
+    let ttl = Duration::from_secs(60);
+    let extend = sim.nodes[&old].promote_extend();
+    assert_eq!(extend, Duration::from_secs(1));
+
+    // The old leader commits a Put that it does not apply, so its proof index is ahead of apply.
+    sim.paused_apply = Some(old);
+    sim.propose().await;
+    sim.deliver_all().await;
+    let node = &sim.nodes[&old];
+    assert!(node.state.applied < node.raw.raft.raft_log.committed);
+    let old_deadline = node.lease_clock.deadline(77);
+
+    let (tx, mut reply) = oneshot::channel();
+    sim.nodes
+        .get_mut(&old)
+        .unwrap()
+        .keep_alive(77, None, tx)
+        .unwrap();
+    sim.drive().await;
+    sim.deliver_all().await;
+    let batch = sim.nodes[&old].renewals.batches.front().unwrap();
+    assert!(batch.index.is_some(), "a quorum confirmed the proof");
+    let issued = batch.issued;
+    assert!(reply.try_recv().is_err(), "the renewal waits for apply");
+
+    // Transfer, then cut the old leader off before it learns of the new term.
+    let term = sim.nodes[&old].raw.raft.term;
+    sim.nodes.get_mut(&old).unwrap().raw.transfer_leader(next);
+    sim.drive().await;
+    let index = sim
+        .messages
+        .iter()
+        .position(|m| m.get_msg_type() == MessageType::MsgTimeoutNow && m.to == next)
+        .expect("the caught-up transferee gets MsgTimeoutNow");
+    let timeout_now = sim.messages.remove(index);
+    sim.isolated = Some(old);
+    sim.nodes
+        .get_mut(&next)
+        .unwrap()
+        .step_peer(timeout_now)
+        .unwrap();
+    sim.drive().await;
+    sim.deliver_all().await;
+    assert_eq!(sim.leader(), Some(next));
+    let node = sim.nodes.get_mut(&next).unwrap();
+    assert!(node.raw.raft.term > term);
+    node.sync_lease_deadlines();
+    let next_deadline = node.lease_clock.deadline(77);
+    let promoted = next_deadline - ttl - extend;
+    assert!(
+        promoted >= issued,
+        "the new leader took office after the proof request"
+    );
+
+    // Apply resumes 1.5 election timeouts after the proof request, and late enough that a
+    // renewal now would outlive the deadline of the new leader.
+    let resume = (issued + extend * 3 / 2).max(promoted + extend + Duration::from_millis(1));
+    tokio::time::sleep(resume.saturating_duration_since(Instant::now())).await;
+    assert!(Instant::now() + ttl > next_deadline);
+    sim.paused_apply = None;
+    sim.drive().await;
+    let node = &sim.nodes[&old];
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    assert_eq!(
+        node.raw.raft.term, term,
+        "the old leader did not learn of the new term"
+    );
+    assert!(node.state.applied >= node.raw.raft.raft_log.committed);
+    let error = reply.try_recv().expect("the renewal finished").unwrap_err();
+    assert!(error.error.contains("renewal cancelled"), "{}", error.error);
+    assert_eq!(node.lease_clock.deadline(77), old_deadline);
+}

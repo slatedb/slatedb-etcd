@@ -109,7 +109,8 @@ The minimum lease TTL is etcd's: 1.5 election timeouts counted in whole ticks (t
 dropped), times the heartbeat, then rounded up to whole seconds. It is never below two seconds;
 etcd grants one second when its minimum is one. Leases stored with a shorter TTL, for example
 under a shorter election timeout, renew for the minimum. A new leader extends each inherited
-lease by twice the election timeout, the longest randomized election timeout. The writer handoff
+lease by one election timeout, as etcd does; a leader cancels a renewal that would finish more than
+one election timeout after it asked for the renewal's ReadIndex proof. The writer handoff
 aborts a transfer that Raft still holds after two election timeouts; see
 [shared state](shared-state.md). ReadIndex retries stay on the 100 ms member tick.
 

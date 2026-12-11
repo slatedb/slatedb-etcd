@@ -57,14 +57,26 @@ impl Node {
         }
     }
 
-    /// The longest randomized election timeout.
+    /// The extension `E` that a new leader adds to each inherited lease, and the longest time
+    /// from the request of a renewal's ReadIndex proof to the renewal: one election timeout, as
+    /// etcd's `Promote(ElectionTimeout())`.
     ///
-    /// An old leader renews in memory after its ReadIndex proof, so the next leader does not see the
-    /// renewal. The followers that confirmed the proof reject votes for one election timeout. The
-    /// next leader then adds this extension to each inherited deadline. A renewal is cancelled when
-    /// it finishes more than this extension after its proof, so it cannot outlive that deadline.
+    /// A leader renews in memory, so the next leader does not see the renewal. One value bounds
+    /// both sides. Let leader A ask for a proof at `t0` and renew a lease at `t1`, with
+    /// `t1 - t0 <= E` (see `finish_renewals`). A's deadline is then `t1 + TTL`, where `TTL` is
+    /// the stored TTL raised to the minimum. The quorum that elects any later leader B shares a
+    /// member with the quorum that acknowledged the proof heartbeat, which A sent after `t0`.
+    /// That member acknowledged before it voted: after its vote it is in a higher term and
+    /// rejects A. So B takes office at some `T > t0`. It builds its deadlines at `T` or later and
+    /// gives each lease of its applied state `TTL + E` from then. So its deadline is later than
+    /// `t0 + E + TTL >= t1 + TTL`.
+    ///
+    /// The bound uses only this causal order. It does not depend on the leader lease of
+    /// check_quorum, which a transfer (`MsgTimeoutNow`) skips, on tick timing, or on the
+    /// randomized election timeout. It assumes that the monotonic clocks of the members run at
+    /// the same rate, and that all members have the same timing flags.
     pub(super) fn promote_extend(&self) -> Duration {
-        self.options.raft_timing.tick() * (2 * self.raw.raft.election_timeout()) as u32
+        self.options.raft_timing.tick() * self.raw.raft.election_timeout() as u32
     }
 
     pub(super) fn expire_leases(&mut self) -> Result<()> {
@@ -242,8 +254,11 @@ impl Node {
             .is_some_and(|index| index <= self.state.applied)
         {
             let batch = self.renewals.batches.pop_front().unwrap();
-            // A late apply would renew after the next leader could start its deadline.
-            let stale = batch.issued.elapsed() > self.promote_extend();
+            // A renewal more than the extension after its proof request could outlive the
+            // deadline of the next leader. See `promote_extend`. Each renewal of the batch uses
+            // this `now`, so the work after the check does not move a deadline past the bound.
+            let now = Instant::now();
+            let stale = now.saturating_duration_since(batch.issued) > self.promote_extend();
             if stale || batch.term != self.raw.raft.term || self.raw.raft.state != StateRole::Leader
             {
                 for renewal in batch.renewals {
@@ -262,7 +277,7 @@ impl Node {
                     self.propose_keep_alive(renewal.id, renewal.credentials, renewal.response)?;
                     continue;
                 }
-                let ttl = self.renew_lease(renewal.id);
+                let ttl = self.renew_lease(renewal.id, now);
                 let reply = crate::mvcc::Outcome {
                     result: Ok(LeaseReply::KeepAlive(
                         crate::proto::etcdserverpb::LeaseKeepAliveResponse {
@@ -278,18 +293,18 @@ impl Node {
         Ok(())
     }
 
-    /// Extend one lease deadline on the current leader and return its TTL. A lease stored with
-    /// a TTL below the minimum of this member's timing renews for the minimum.
+    /// Move one lease deadline on the current leader to `ttl` after `now`, and return the TTL. A
+    /// lease stored with a TTL below the minimum of this member's timing renews for the minimum.
     ///
     /// A lease past its deadline is not renewed, so an Expire proposal from this term stays
     /// valid. The reply then reports TTL 0, as etcd does for a missing lease.
-    pub(super) fn renew_lease(&mut self, id: i64) -> i64 {
+    pub(super) fn renew_lease(&mut self, id: i64, now: Instant) -> i64 {
         self.sync_lease_deadlines();
         let Some(lease) = self.state.leases.get(&id) else {
             return 0;
         };
         let ttl = lease.ttl.max(self.options.raft_timing.min_lease_ttl());
-        if !self.lease_clock.renew(id, ttl) {
+        if !self.lease_clock.renew(id, ttl, now) {
             return 0;
         }
         self.metrics.renewed_leases.inc();

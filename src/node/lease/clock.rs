@@ -111,13 +111,12 @@ impl LeaseClock {
         Some(deadline.saturating_duration_since(Instant::now()).as_secs() as i64)
     }
 
-    /// Move the deadline of a lease to `ttl` seconds from now. A lease past its deadline is not
-    /// renewed, so an Expire proposal from this term stays valid. Return whether it renewed.
-    pub(in crate::node) fn renew(&mut self, id: i64, ttl: i64) -> bool {
+    /// Move the deadline of a lease to `ttl` seconds after `now`. A lease past its deadline is
+    /// not renewed, so an Expire proposal from this term stays valid. Return whether it renewed.
+    pub(in crate::node) fn renew(&mut self, id: i64, ttl: i64, now: Instant) -> bool {
         let Some((_, deadline)) = self.deadlines.get_mut(&id) else {
             return false;
         };
-        let now = Instant::now();
         if *deadline <= now {
             return false;
         }
