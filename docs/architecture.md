@@ -695,7 +695,12 @@ A watch that needs compacted history is cancelled. Progress never passes undeliv
 Watch runs on the receiving replica and can lag the leader. It does not provide linearizable reads.
 After each apply job, the node publishes the new read view, then that job's journal rows.
 The feed is an in-memory broadcast channel with 1,024 batches.
-A batch with more than 128 KiB of journal rows, or a snapshot installation, is incomplete.
+The channel drops a batch when every stream has read it.
+The batches that it still holds have at most 128 MiB of journal rows and history rows together.
+This counts the encoded rows. Decoded events, and batches that a stream task has taken from the
+channel, are outside this bound.
+A batch with more than 4 MiB of journal rows, a batch that would pass the 128 MiB, or a snapshot
+installation is incomplete.
 Each stream filters feed events in memory for its synced watchers.
 A watcher that starts in history, follows a feed gap, or follows an incomplete batch reads the
 journal from the newest pinned view. That scan runs in the stream task, not on the apply worker.

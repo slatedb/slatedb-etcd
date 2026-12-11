@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, watch};
 
-use crate::watch::{Batch, FeedState, Subscription};
+use crate::watch::{Batch, FeedBytes, FeedState, Subscription};
 
 pub(super) struct Publisher {
     events: broadcast::Sender<Arc<Batch>>,
     state: watch::Sender<FeedState>,
+    bytes: FeedBytes,
 }
 
 impl Publisher {
@@ -16,6 +17,7 @@ impl Publisher {
         Self {
             events: broadcast::channel(crate::watch::FEED_BATCHES).0,
             state: watch::channel(state).0,
+            bytes: FeedBytes::new(crate::watch::FEED_BATCHES, crate::watch::FEED_BYTES),
         }
     }
 
@@ -28,7 +30,7 @@ impl Publisher {
     }
 
     /// Publish the view first. A stream that sees a batch can then read its storage rows.
-    pub(super) fn publish(&self, state: FeedState, batch: Option<Arc<Batch>>) {
+    pub(super) fn publish(&mut self, state: FeedState, batch: Option<Arc<Batch>>) {
         self.state.send_if_modified(|current| {
             let changed = !Arc::ptr_eq(&current.view, &state.view)
                 || current.header != state.header
@@ -39,8 +41,7 @@ impl Publisher {
             changed
         });
         if let Some(batch) = batch {
-            // An error only means that no stream is subscribed.
-            let _ = self.events.send(batch);
+            self.bytes.send(&self.events, batch);
         }
     }
 }
