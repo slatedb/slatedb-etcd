@@ -227,7 +227,31 @@ impl Node {
         self.state.durable_applied = durable;
         self.finish_revision_waiters();
 
-        self.sync_lease_deadlines();
+        // The deadlines take the Grant and KeepAlive entries of the batch in log order, so a
+        // lease that the batch revoked and granted again is a new lease.
+        let mut refreshed = vec![];
+        if let Output::Entries(commands) = &completed.output {
+            for command in commands {
+                if let Some(apply::AppliedLease::Refreshed {
+                    id,
+                    index,
+                    term,
+                    ttl,
+                    grant,
+                    ..
+                }) = command.lease
+                {
+                    refreshed.push(lease::clock::Refresh {
+                        id,
+                        index,
+                        ttl,
+                        grant,
+                        fresh: term == self.raw.raft.term,
+                    });
+                }
+            }
+        }
+        self.sync_lease_deadlines_after(&refreshed);
         self.expire_pending();
         self.finish_output(completed.output)?;
         // A member that waits for a snapshot can start with Raft ahead of its state. See
@@ -278,11 +302,16 @@ impl Node {
                         Some(apply::AppliedLease::Expire { id, generation }) => {
                             self.lease_clock.expired(id, generation);
                         }
-                        Some(apply::AppliedLease::RenewedHere { term }) => {
+                        Some(apply::AppliedLease::Refreshed {
+                            renewed_here: true,
+                            term,
+                            ..
+                        }) => {
                             if term > self.startup_term {
                                 self.metrics.renewed_leases.inc();
                             }
                         }
+                        Some(apply::AppliedLease::Refreshed { .. }) => {}
                         None => {}
                     }
                     match command.reply {

@@ -68,6 +68,7 @@ type healthTarget struct {
 }
 
 // referenceProcesses starts `size` members of the pinned etcd binary and returns their client URLs.
+// Each member gets `options`.
 func referenceProcesses(t *testing.T, size int, options ...string) ([]string, func(id int)) {
 	t.Helper()
 	dir := t.TempDir()
@@ -98,9 +99,7 @@ func referenceProcesses(t *testing.T, size int, options ...string) ([]string, fu
 			"--listen-client-urls", apis[i], "--advertise-client-urls", apis[i], "--listen-peer-urls", peers[i],
 			"--initial-advertise-peer-urls", peers[i], "--initial-cluster", strings.Join(initial, ","),
 			"--log-level", "error"}
-		if i == 0 {
-			args = append(args, options...)
-		}
+		args = append(args, options...)
 		cmd := exec.Command(binary, args...)
 		require.NoError(t, cmd.Start())
 		processes[i+1] = cmd
