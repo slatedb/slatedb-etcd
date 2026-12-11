@@ -15,7 +15,7 @@ runs:
         echo "key=rustfs-${RUNNER_OS}-${RUNNER_ARCH}-${version}" >> "$GITHUB_OUTPUT"
     - name: Restore the RustFS release archive
       id: restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: tmp/s3-tools
         key: ${{ steps.key.outputs.key }}
@@ -51,7 +51,7 @@ runs:
     - name: Save the RustFS release archive
       if: steps.restore.outputs.cache-hit != 'true'
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: tmp/s3-tools
         key: ${{ steps.key.outputs.key }}
