@@ -76,21 +76,7 @@ impl Service {
                             .await?
                             .into_inner(),
                     ),
-                    LeaseCommand::KeepAlive { id } => {
-                        let request = forward_auth(
-                            tokio_stream::iter([LeaseKeepAliveRequest { id }]),
-                            credentials,
-                        );
-                        let response = client
-                            .lease_keep_alive(request)
-                            .await?
-                            .into_inner()
-                            .message()
-                            .await?
-                            .ok_or_else(|| Status::unavailable("lease stream closed"))?;
-                        LeaseReply::KeepAlive(response)
-                    }
-                    LeaseCommand::Expire { .. } => {
+                    LeaseCommand::KeepAlive { .. } | LeaseCommand::Expire { .. } => {
                         return Err(Status::internal("internal lease command"))
                     }
                 })
@@ -98,6 +84,38 @@ impl Service {
             .await,
         )?;
         self.local_barrier().await?;
+        Ok(response)
+    }
+
+    /// Renew a lease on the leader, as an etcd follower forwards `LeaseRenew`. A renewal changes
+    /// no replicated state, so this member does not wait for its own apply. Like etcd, the header
+    /// takes the local revision and Raft term from before the renewal, so it never mixes them with
+    /// the leader's. The leader decides the TTL, so a lease that the leader revoked or expired gets
+    /// TTL 0.
+    async fn forward_keep_alive(
+        &self,
+        leader: u64,
+        id: i64,
+        credentials: &crate::auth::Credentials,
+    ) -> KeepAliveResult {
+        let local = self.local_header().await?;
+        let channel = self.peer_channel(leader).await?;
+        let request = forward_auth(
+            tokio_stream::iter([LeaseKeepAliveRequest { id }]),
+            credentials,
+        );
+        let result = async {
+            LeaseClient::new(channel)
+                .lease_keep_alive(request)
+                .await?
+                .into_inner()
+                .message()
+                .await?
+                .ok_or_else(|| Status::unavailable("lease stream closed"))
+        }
+        .await;
+        let mut response = self.forwarded(leader, result)?;
+        local.fill(response.header.as_mut());
         Ok(response)
     }
 
@@ -263,13 +281,7 @@ impl KeepAliveStream {
         let service = self.service.clone();
         let credentials = self.credentials.clone();
         self.state = KeepAliveState::Forward(Box::pin(async move {
-            match service
-                .forward_lease(leader, LeaseCommand::KeepAlive { id }, &credentials)
-                .await?
-            {
-                LeaseReply::KeepAlive(response) => Ok(response),
-                _ => Err(Status::internal("unexpected lease response")),
-            }
+            service.forward_keep_alive(leader, id, &credentials).await
         }));
     }
 }

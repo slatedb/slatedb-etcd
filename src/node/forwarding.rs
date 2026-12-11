@@ -43,6 +43,7 @@ pub(super) struct Publisher {
     local: LocalSlot,
     revision: Arc<AtomicI64>,
     leader: Arc<AtomicU64>,
+    term: Arc<AtomicU64>,
     compact: watch::Receiver<i64>,
     peers: watch::Sender<Arc<BTreeMap<u64, String>>>,
 }
@@ -52,6 +53,7 @@ pub struct ForwardView {
     local: LocalSlot,
     revision: Arc<AtomicI64>,
     leader: Arc<AtomicU64>,
+    term: Arc<AtomicU64>,
     pub(crate) compact: watch::Receiver<i64>,
     pub(crate) peers: watch::Receiver<Arc<BTreeMap<u64, String>>>,
 }
@@ -66,6 +68,7 @@ impl Publisher {
             local: Arc::default(),
             revision: Arc::new(AtomicI64::new(revision)),
             leader: Arc::default(),
+            term: Arc::default(),
             compact,
             peers: watch::channel(Arc::new(routes(peers))).0,
         }
@@ -76,6 +79,7 @@ impl Publisher {
             local: self.local.clone(),
             revision: self.revision.clone(),
             leader: self.leader.clone(),
+            term: self.term.clone(),
             compact: self.compact.clone(),
             peers: self.peers.subscribe(),
         }
@@ -105,6 +109,10 @@ impl Publisher {
         self.leader.store(id, Ordering::Relaxed);
     }
 
+    pub(super) fn set_term(&self, term: u64) {
+        self.term.store(term, Ordering::Relaxed);
+    }
+
     pub(super) fn update_peers(&self, peers: &BTreeMap<u64, String>) {
         self.peers.send_replace(Arc::new(routes(peers)));
     }
@@ -121,7 +129,17 @@ impl ForwardView {
     }
 
     pub(crate) fn applied(&self, revision: i64) -> bool {
-        self.revision.load(Ordering::Acquire) >= revision
+        self.revision() >= revision
+    }
+
+    /// The latest revision that this member applied.
+    pub(crate) fn revision(&self) -> i64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// The Raft term of this member.
+    pub(crate) fn term(&self) -> u64 {
+        self.term.load(Ordering::Relaxed)
     }
 }
 
