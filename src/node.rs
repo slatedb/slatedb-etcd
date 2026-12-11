@@ -93,6 +93,9 @@ pub enum Event {
     EtcdPropose(RequestOp, Response),
     EtcdRead(RequestOp, Response),
     LinearRead(RequestOp, Response),
+    /// Answer `Null` when the local apply reaches a ReadIndex proven after this event. It shares
+    /// the proof of the next read batch, like a waiter of etcd's `linearizableReadNotify`.
+    ReadBarrier(Response),
     EtcdCompact(CompactionRequest, Response),
     Lease(LeaseCommand, Response),
     /// One KeepAlive from a gRPC stream, with the caller's credentials.
@@ -1121,6 +1124,7 @@ impl Node {
             Event::LinearRead(request, response) => {
                 self.linear_read_auth(request, credentials, response)
             }
+            Event::ReadBarrier(response) => self.read_barrier(response),
             Event::WaitRevision(revision, response) => self.wait_revision(revision, response),
             Event::LogStats(response) => {
                 if self.log.jobs_full() {
@@ -1742,6 +1746,7 @@ impl Node {
             "snapshot_delay_ms": self.checkpoints.delay().as_millis() as u64,
             "apply_lag": self.raw.store().commit_index().saturating_sub(self.state.applied),
             "pending_read_indexes": self.reads.pending(),
+            "pending_read_barriers": self.reads.barriers(),
             "pending_revision_waiters": self.reads.revision_waiters(),
             "raft_commit_index": self.raw.raft.raft_log.committed,
             "cached_last_log_index": self.raw.store().last_index()?,

@@ -1786,6 +1786,67 @@ async fn pending_read_indexes_are_bounded_and_cancelled_on_leader_loss() {
     }
 }
 
+/// Like the waiters of etcd's linearizable read loop, read barriers share the ReadIndex of the
+/// next batch with the reads. A full read table does not refuse them: a forwarded Compact or
+/// lease request waits for its barrier under load instead of failing.
+#[tokio::test]
+async fn read_barriers_share_one_read_index_and_pass_a_full_read_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let (sender, mut messages) = mpsc::channel(256);
+    node.links.connect(2, sender);
+    let mut reads = vec![];
+    for _ in 0..MAX_PENDING_READS {
+        let (tx, rx) = oneshot::channel();
+        node.linear_read(range_request(), tx);
+        reads.push(rx);
+    }
+    let (tx, refused) = oneshot::channel();
+    node.linear_read(range_request(), tx);
+    assert!(refused
+        .await
+        .unwrap()
+        .unwrap_err()
+        .error
+        .contains("too many"));
+    let mut barriers = vec![];
+    for _ in 0..2 * MAX_PENDING_READS {
+        let (tx, rx) = oneshot::channel();
+        node.read_barrier(tx);
+        barriers.push(rx);
+    }
+    let context = node.reads.ids().next().unwrap();
+    node.drive_ready().await.unwrap();
+    let mut contexts = vec![];
+    while let Ok(message) = messages.try_recv() {
+        if message.get_msg_type() == MessageType::MsgHeartbeat && !message.context.is_empty() {
+            contexts.push(message.context.to_vec());
+        }
+    }
+    assert_eq!(contexts, vec![node.reads.context(context)], "one ReadIndex");
+    assert!(barriers
+        .iter_mut()
+        .all(|barrier| barrier.try_recv().is_err()));
+    confirm_read(&mut node, &context).await;
+    node.drain_apply().await.unwrap();
+    for barrier in barriers {
+        assert_eq!(barrier.await.unwrap().unwrap(), Value::Null);
+    }
+    assert_eq!(node.reads.barriers(), 0);
+    for read in reads {
+        assert!(read.await.unwrap().is_ok());
+    }
+
+    // A barrier without its proof fails when the leader changes, as a read does.
+    let (tx, barrier) = oneshot::channel();
+    node.read_barrier(tx);
+    node.drive_ready().await.unwrap();
+    node.raw.raft.become_follower(node.raw.raft.term + 1, 2);
+    node.drive_ready().await.unwrap();
+    assert!(barrier.await.unwrap().is_err());
+    assert_eq!(node.reads.barriers(), 0);
+}
+
 #[tokio::test]
 async fn shutdown_interrupts_the_log_fault_delay() {
     let dir = tempfile::tempdir().unwrap();
