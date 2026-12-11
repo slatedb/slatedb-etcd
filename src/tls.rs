@@ -1,6 +1,7 @@
 mod auto;
 mod coalesce;
 mod local;
+mod names;
 mod reload;
 mod self_signed;
 
@@ -387,14 +388,7 @@ pub(crate) async fn serve_until<S: ConnectionService>(
                 .1
                 .peer_certificates()
                 .and_then(|chain| chain.first())
-                .and_then(|cert| x509_parser::parse_x509_certificate(cert.as_ref()).ok())
-                .and_then(|(_, cert)| {
-                    cert.subject()
-                        .iter_common_name()
-                        .next()
-                        .and_then(|cn| cn.as_str().ok())
-                        .map(str::to_owned)
-                });
+                .and_then(names::common_name);
             let app = if let Some(user) = user {
                 app.with_user(VerifiedUser(user))
             } else {
