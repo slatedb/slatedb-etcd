@@ -89,9 +89,9 @@ impl ReadMeters {
 
     /// Add the read counters to a member registry.
     pub(crate) fn register(&self, registry: &Registry) -> Result<()> {
-        registry.register(Box::new(self.cache.clone()))?;
-        registry.register(Box::new(self.row_read.clone()))?;
-        registry.register(Box::new(self.shared.clone()))?;
+        super::register(registry, self.cache.clone())?;
+        super::register(registry, self.row_read.clone())?;
+        super::register(registry, self.shared.clone())?;
         Ok(())
     }
 }

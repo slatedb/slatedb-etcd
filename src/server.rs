@@ -33,12 +33,18 @@ pub const DEFAULT_QUOTA_WARNING_FRACTION: f64 = 0.8;
 /// The built-in gRPC services and HTTP paths keep precedence. `Server::start` rejects a gRPC
 /// service with the name of a built-in service, or a name that is added twice. A host HTTP
 /// route on a built-in path is never reached. A request that matches no route gets the usual
-/// reply. The host services see no etcd authentication and record no etcd RPC metrics.
+/// reply. The host services see no etcd authentication.
+///
+/// The `grpc_server_*` meters of the etcd services also count the host gRPC services. They
+/// read the methods from the descriptors of `add_grpc_descriptors`, and `Server::start` rejects
+/// a host gRPC service without them.
 #[derive(Clone, Default)]
 pub struct HostServices {
     names: Vec<&'static str>,
     grpc: tonic::service::Routes,
     http: Option<axum::Router>,
+    registry: Option<prometheus::Registry>,
+    descriptors: Vec<Vec<u8>>,
 }
 
 impl HostServices {
@@ -62,6 +68,16 @@ impl HostServices {
         self
     }
 
+    /// Describe the methods of the host gRPC services with an encoded protobuf
+    /// `FileDescriptorSet`, such as the file of `tonic_prost_build`'s `file_descriptor_set_path`.
+    /// The set can describe other services too. The member uses the methods of the services that
+    /// the host adds, and counts their calls in the `grpc_server_*` meters. Two sets can describe
+    /// a method in the same way, but `Server::start` rejects two different descriptions.
+    pub fn add_grpc_descriptors(mut self, file_descriptor_set: &[u8]) -> Self {
+        self.descriptors.push(file_descriptor_set.to_vec());
+        self
+    }
+
     /// Serve the routes of `router` after the built-in HTTP paths.
     pub fn merge_http(mut self, router: axum::Router) -> Self {
         self.http = Some(match self.http.take() {
@@ -71,7 +87,21 @@ impl HostServices {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Register the meters of the member in `registry`, and serve `registry` at `/metrics`.
+    /// The host registers its own metrics in it, and one scrape returns both.
+    ///
+    /// `Server::start` fails when the registry already has a metric name of the member. A later
+    /// host registration of such a name fails in the same way. The meters stay registered after
+    /// shutdown or a failed start, so give each start a new registry. Without a registry, the
+    /// member uses a registry of its own.
+    pub fn metrics_registry(mut self, registry: prometheus::Registry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// Check the services, and return the methods of the host gRPC services.
+    fn validate(&self) -> Result<Vec<crate::metrics::GrpcMethod>> {
+        use prost::Message as _;
         for (index, name) in self.names.iter().enumerate() {
             ensure!(
                 !crate::grpc::app::is_builtin(name),
@@ -82,7 +112,38 @@ impl HostServices {
                 "the host gRPC service {name} is added twice"
             );
         }
-        Ok(())
+        let mut methods: Vec<crate::metrics::GrpcMethod> = Vec::new();
+        for encoded in &self.descriptors {
+            let set = prost_types::FileDescriptorSet::decode(encoded.as_slice())
+                .context("a host gRPC file descriptor set does not decode")?;
+            let described =
+                crate::metrics::GrpcMethod::described(&set, |name| self.names.contains(&name));
+            // Keep one copy of a method that two sets describe in the same way.
+            for method in described {
+                let known = methods.iter().find(|known| {
+                    (&known.service, &known.method) == (&method.service, &method.method)
+                });
+                match known {
+                    Some(known) => ensure!(
+                        known.shape == method.shape,
+                        "the host gRPC method /{}/{} has conflicting descriptors: {} and {}",
+                        method.service,
+                        method.method,
+                        known.shape,
+                        method.shape
+                    ),
+                    None => methods.push(method),
+                }
+            }
+        }
+        for name in &self.names {
+            ensure!(
+                methods.iter().any(|method| method.service == *name),
+                "the host gRPC service {name} has no method descriptors: \
+                 add its file descriptor set with add_grpc_descriptors"
+            );
+        }
+        Ok(methods)
     }
 
     fn grpc(&self) -> Option<HostGrpc> {
@@ -287,7 +348,7 @@ impl Server {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         config.log_memory.validate()?;
         config.state_cache.validate()?;
-        config.host_services.validate()?;
+        let host_methods = config.host_services.validate()?;
         ensure!(
             config.max_request_bytes > 0,
             "the request size limit must be positive"
@@ -487,6 +548,7 @@ impl Server {
                 restore,
                 transport,
                 raft_timing: config.raft_timing,
+                registry: config.host_services.registry.clone(),
             },
             events.clone(),
         )
@@ -531,7 +593,7 @@ impl Server {
             .metrics
             .scrape_router(events.clone())
             .merge(health.clone());
-        let (watch_meters, rpc) = node.metrics.rpc(config.metrics)?;
+        let (watch_meters, rpc) = node.metrics.rpc(config.metrics, &host_methods)?;
         let scrape = node
             .metrics
             .scrape_router(events.clone())
@@ -769,3 +831,6 @@ fn resolve_port(address: &mut String, listener: SocketAddr) -> Result<()> {
 
 #[cfg(test)]
 mod raft_state_tests;
+
+#[cfg(test)]
+mod host_metrics_tests;

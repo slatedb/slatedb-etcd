@@ -4,15 +4,19 @@ mod peer;
 pub(crate) use peer::PeerTraffic;
 pub(crate) mod reads;
 mod rpc;
-pub(crate) use rpc::{Observation as RpcObservation, ObservedBody, Observer as RpcObserver};
+pub(crate) use rpc::{
+    GrpcMethod, Observation as RpcObservation, ObservedBody, Observer as RpcObserver,
+};
 mod sample;
+#[cfg(test)]
+pub(crate) use sample::FAMILIES as SNAPSHOT_FAMILIES;
 mod state;
 pub(crate) use state::{Active, StateMeters, WatchMeters, Writes};
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -28,16 +32,32 @@ use tokio::sync::{mpsc, oneshot};
 pub enum MetricsLevel {
     #[default]
     Basic,
+    /// Basic, and the `grpc_server_handling_seconds` histogram of every gRPC method on the
+    /// client listener, host methods included. Like etcd's `--metrics extensive`, it adds
+    /// nothing else.
     Extensive,
 }
 
-/// Register `metric` in `registry` and return it.
+/// Register `metric` in `registry` and return it. The error names the metric, because a
+/// registry that a host shares can already hold the name.
 pub(crate) fn register<T: Collector + Clone + 'static>(
     registry: &Registry,
     metric: T,
 ) -> Result<T> {
-    registry.register(Box::new(metric.clone()))?;
+    add(registry, Box::new(metric.clone()))?;
     Ok(metric)
+}
+
+fn add(registry: &Registry, collector: Box<dyn Collector>) -> Result<()> {
+    let names = collector
+        .desc()
+        .iter()
+        .map(|desc| desc.fq_name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    registry
+        .register(collector)
+        .with_context(|| format!("cannot register the metric {names}"))
 }
 
 /// Register a new counter in `registry`.
@@ -83,6 +103,8 @@ impl Wal {
 
 pub(crate) struct Member {
     registry: Registry,
+    /// The owner of the snapshot family collectors of this member.
+    owner: sample::Owner,
     admin: std::sync::RwLock<Arc<slatedb::admin::Admin>>,
     permits: Arc<tokio::sync::Semaphore>,
     scraping: IntGauge,
@@ -128,13 +150,21 @@ pub struct Sample {
 
 impl Member {
     pub fn new(wal: Wal, admin: Arc<slatedb::admin::Admin>, registry: Registry) -> Result<Self> {
-        registry.register(Box::new(wal.fsync))?;
-        registry.register(Box::new(wal.write))?;
-        registry.register(Box::new(wal.bytes))?;
+        register(&registry, wal.fsync)?;
+        register(&registry, wal.write)?;
+        register(&registry, wal.bytes)?;
         #[cfg(target_os = "linux")]
-        registry.register(Box::new(
-            prometheus::process_collector::ProcessCollector::for_self(),
-        ))?;
+        add(
+            &registry,
+            Box::new(prometheus::process_collector::ProcessCollector::for_self()),
+        )?;
+        let owner = sample::Owner::new();
+        for name in sample::FAMILIES {
+            add(
+                &registry,
+                Box::new(sample::SnapshotFamily::new(name, owner)?),
+            )?;
+        }
         let scraping = gauge(
             &registry,
             "promhttp_metric_handler_requests_in_flight",
@@ -194,6 +224,7 @@ impl Member {
                 "Log entries above the entry that apply holds on.",
             )?,
             registry,
+            owner,
             admin: std::sync::RwLock::new(admin),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
             scraping,
@@ -211,10 +242,15 @@ impl Member {
         self.admin.read().unwrap().clone()
     }
 
-    /// Register the per-RPC and watch meters of the client listener.
-    pub(crate) fn rpc(&self, level: MetricsLevel) -> Result<(Arc<WatchMeters>, Arc<RpcObserver>)> {
+    /// Register the per-RPC and watch meters of the client listener. The per-RPC meters also
+    /// count the host methods `host`.
+    pub(crate) fn rpc(
+        &self,
+        level: MetricsLevel,
+        host: &[GrpcMethod],
+    ) -> Result<(Arc<WatchMeters>, Arc<RpcObserver>)> {
         let watch = Arc::new(WatchMeters::new(&self.registry)?);
-        let rpc = rpc::Observer::new(&self.registry, level)?;
+        let rpc = rpc::Observer::new(&self.registry, level, host)?;
         Ok((watch, Arc::new(rpc)))
     }
 
@@ -254,8 +290,9 @@ where
         .and_then(Result::ok);
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let _permit = permit;
-            let mut families = member.registry.gather();
-            sample.collect(physical, &mut families);
+            let mut snapshot = Vec::new();
+            sample.collect(physical, &mut snapshot);
+            let families = sample::gather_with(member.owner, snapshot, || member.registry.gather());
             let mut body = Vec::new();
             TextEncoder::new().encode(&families, &mut body)?;
             Ok(body)

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use anyhow::Result;
@@ -33,8 +33,71 @@ const CODES: [&str; 17] = [
 ];
 
 pub(crate) struct Observer {
-    methods: HashMap<String, Arc<Method>>,
+    methods: HashMap<String, Entry>,
+    meters: Meters,
+}
+
+/// A gRPC method that the client listener serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GrpcMethod {
+    /// The full service name, such as `etcdserverpb.KV`.
+    pub service: String,
+    pub method: String,
+    /// The `grpc_type` label: `unary`, `client_stream`, `server_stream`, or `bidi_stream`.
+    pub shape: &'static str,
+}
+
+impl GrpcMethod {
+    /// The methods of the services in `set` whose full names pass `select`.
+    pub(crate) fn described(
+        set: &prost_types::FileDescriptorSet,
+        mut select: impl FnMut(&str) -> bool,
+    ) -> Vec<Self> {
+        let mut methods = Vec::new();
+        for file in &set.file {
+            for service in &file.service {
+                let name = match file.package() {
+                    "" => service.name().to_owned(),
+                    package => format!("{package}.{}", service.name()),
+                };
+                if !select(&name) {
+                    continue;
+                }
+                for method in &service.method {
+                    methods.push(Self {
+                        service: name.clone(),
+                        method: method.name().to_owned(),
+                        shape: match (method.client_streaming(), method.server_streaming()) {
+                            (false, false) => "unary",
+                            (false, true) => "server_stream",
+                            (true, false) => "client_stream",
+                            (true, true) => "bidi_stream",
+                        },
+                    });
+                }
+            }
+        }
+        methods
+    }
+}
+
+/// The meters of one method. etcd methods have them from the start, as etcd's do. Host
+/// methods get them at their first call, as the services that Go PD adds to etcd's server.
+struct Entry {
+    labels: GrpcMethod,
+    meters: OnceLock<Arc<Method>>,
+}
+
+/// The metric families of the per-call meters.
+struct Meters {
+    started: IntCounterVec,
+    received: IntCounterVec,
+    sent: IntCounterVec,
+    handled: IntCounterVec,
     requests: IntCounterVec,
+    duration: Option<prometheus::HistogramVec>,
+    received_bytes: IntCounter,
+    sent_bytes: IntCounter,
 }
 
 struct Traffic {
@@ -46,113 +109,151 @@ pub(crate) struct Method {
     started: IntCounter,
     received: Traffic,
     sent: Traffic,
-    handled: Vec<IntCounter>,
+    handled: Handled,
     duration: Option<prometheus::Histogram>,
     shape: &'static str,
     current_client: IntCounter,
     unknown_client: IntCounter,
 }
 
+/// The `grpc_server_handled_total` series of one method, one for each code.
+struct Handled {
+    vec: IntCounterVec,
+    labels: [String; 3],
+    codes: [OnceLock<IntCounter>; CODES.len()],
+}
+
+impl Handled {
+    fn get(&self, code: usize) -> &IntCounter {
+        self.codes[code].get_or_init(|| {
+            let [shape, service, method] = &self.labels;
+            self.vec
+                .with_label_values(&[shape.as_str(), service, method, CODES[code]])
+        })
+    }
+}
+
+impl Meters {
+    fn method(&self, labels: &GrpcMethod) -> Method {
+        let GrpcMethod {
+            service,
+            method,
+            shape,
+        } = labels;
+        let values = [*shape, service, method];
+        let kind = if *shape == "unary" { "unary" } else { "stream" };
+        Method {
+            current_client: self.requests.with_label_values(&[kind, "3.6"]),
+            unknown_client: self.requests.with_label_values(&[kind, "unknown"]),
+            started: self.started.with_label_values(&values),
+            duration: self
+                .duration
+                .as_ref()
+                .map(|vec| vec.with_label_values(&values)),
+            received: Traffic {
+                messages: self.received.with_label_values(&values),
+                bytes: self.received_bytes.clone(),
+            },
+            sent: Traffic {
+                messages: self.sent.with_label_values(&values),
+                bytes: self.sent_bytes.clone(),
+            },
+            handled: Handled {
+                vec: self.handled.clone(),
+                labels: values.map(str::to_owned),
+                codes: Default::default(),
+            },
+            shape,
+        }
+    }
+}
+
 impl Observer {
-    pub fn new(registry: &Registry, level: super::MetricsLevel) -> Result<Self> {
+    /// Create the meters of the etcd methods, and prepare those of the host methods `host`.
+    pub fn new(
+        registry: &Registry,
+        level: super::MetricsLevel,
+        host: &[GrpcMethod],
+    ) -> Result<Self> {
         let vector = |name, help, labels: &[&str]| -> Result<IntCounterVec> {
             super::register(registry, IntCounterVec::new(Opts::new(name, help), labels)?)
         };
         let labels = ["grpc_type", "grpc_service", "grpc_method"];
-        let started = vector("grpc_server_started_total", "Started RPCs.", &labels)?;
-        let received = vector(
-            "grpc_server_msg_received_total",
-            "Received RPC messages.",
-            &labels,
-        )?;
-        let sent = vector("grpc_server_msg_sent_total", "Sent RPC messages.", &labels)?;
-        let handled = vector(
-            "grpc_server_handled_total",
-            "Finished RPCs by status.",
-            &["grpc_type", "grpc_service", "grpc_method", "grpc_code"],
-        )?;
-        let requests = vector(
-            "etcd_server_client_requests_total",
-            "Requests by client API version.",
-            &["type", "client_api_version"],
-        )?;
-        let duration = match level {
-            super::MetricsLevel::Basic => None,
-            super::MetricsLevel::Extensive => Some(super::register(
+        let meters = Meters {
+            started: vector("grpc_server_started_total", "Started RPCs.", &labels)?,
+            received: vector(
+                "grpc_server_msg_received_total",
+                "Received RPC messages.",
+                &labels,
+            )?,
+            sent: vector("grpc_server_msg_sent_total", "Sent RPC messages.", &labels)?,
+            handled: vector(
+                "grpc_server_handled_total",
+                "Finished RPCs by status.",
+                &["grpc_type", "grpc_service", "grpc_method", "grpc_code"],
+            )?,
+            requests: vector(
+                "etcd_server_client_requests_total",
+                "Requests by client API version.",
+                &["type", "client_api_version"],
+            )?,
+            duration: match level {
+                super::MetricsLevel::Basic => None,
+                super::MetricsLevel::Extensive => Some(super::register(
+                    registry,
+                    prometheus::HistogramVec::new(
+                        prometheus::HistogramOpts::new(
+                            "grpc_server_handling_seconds",
+                            "Duration of complete gRPC requests in seconds.",
+                        ),
+                        &labels,
+                    )?,
+                )?),
+            },
+            received_bytes: super::counter(
                 registry,
-                prometheus::HistogramVec::new(
-                    prometheus::HistogramOpts::new(
-                        "grpc_server_handling_seconds",
-                        "Duration of complete gRPC requests in seconds.",
-                    ),
-                    &labels,
-                )?,
-            )?),
-        };
-        let received_bytes = super::counter(
-            registry,
-            "etcd_network_client_grpc_received_bytes_total",
-            "Received protobuf payload bytes.",
-        )?;
-        let sent_bytes = super::counter(
-            registry,
-            "etcd_network_client_grpc_sent_bytes_total",
-            "Sent protobuf payload bytes.",
-        )?;
-        let mut methods = HashMap::new();
-        let mut add = |service: &str, method: &str, shape| {
-            let labels = [shape, service, method];
-            methods.insert(
-                format!("/{service}/{method}"),
-                Arc::new(Method {
-                    current_client: requests.with_label_values(&[
-                        if shape == "unary" { "unary" } else { "stream" },
-                        "3.6",
-                    ]),
-                    unknown_client: requests.with_label_values(&[
-                        if shape == "unary" { "unary" } else { "stream" },
-                        "unknown",
-                    ]),
-                    started: started.with_label_values(&labels),
-                    duration: duration.as_ref().map(|vec| vec.with_label_values(&labels)),
-                    received: Traffic {
-                        messages: received.with_label_values(&labels),
-                        bytes: received_bytes.clone(),
-                    },
-                    sent: Traffic {
-                        messages: sent.with_label_values(&labels),
-                        bytes: sent_bytes.clone(),
-                    },
-                    handled: CODES
-                        .iter()
-                        .map(|code| handled.with_label_values(&[shape, service, method, code]))
-                        .collect(),
-                    shape,
-                }),
-            );
+                "etcd_network_client_grpc_received_bytes_total",
+                "Received protobuf payload bytes.",
+            )?,
+            sent_bytes: super::counter(
+                registry,
+                "etcd_network_client_grpc_sent_bytes_total",
+                "Sent protobuf payload bytes.",
+            )?,
         };
         let descriptors = prost_types::FileDescriptorSet::decode(
             include_bytes!(concat!(env!("OUT_DIR"), "/services.pb")).as_slice(),
         )?;
-        for file in descriptors.file {
-            if file.package() == "etcdserverpb" {
-                for service in file.service {
-                    let name = format!("etcdserverpb.{}", service.name());
-                    for method in service.method {
-                        let shape = match (method.client_streaming(), method.server_streaming()) {
-                            (false, false) => "unary",
-                            (false, true) => "server_stream",
-                            (true, false) => "client_stream",
-                            (true, true) => "bidi_stream",
-                        };
-                        add(&name, method.name(), shape);
-                    }
-                }
-            }
+        let mut etcd =
+            GrpcMethod::described(&descriptors, |name| name.starts_with("etcdserverpb."));
+        for (method, shape) in [("Check", "unary"), ("Watch", "server_stream")] {
+            etcd.push(GrpcMethod {
+                service: "grpc.health.v1.Health".into(),
+                method: method.into(),
+                shape,
+            });
         }
-        add("grpc.health.v1.Health", "Check", "unary");
-        add("grpc.health.v1.Health", "Watch", "server_stream");
-        Ok(Self { methods, requests })
+        let mut methods = HashMap::new();
+        for (labels, eager) in etcd
+            .into_iter()
+            .map(|method| (method, true))
+            .chain(host.iter().map(|method| (method.clone(), false)))
+        {
+            let entry = Entry {
+                meters: OnceLock::new(),
+                labels,
+            };
+            if eager {
+                let method = Arc::new(meters.method(&entry.labels));
+                for code in 0..CODES.len() {
+                    method.handled.get(code);
+                }
+                let _ = entry.meters.set(method);
+            }
+            let path = format!("/{}/{}", entry.labels.service, entry.labels.method);
+            methods.entry(path).or_insert(entry);
+        }
+        Ok(Self { methods, meters })
     }
 }
 
@@ -204,7 +305,11 @@ impl Observer {
         match version {
             "3.6" => method.current_client.inc(),
             "unknown" => method.unknown_client.inc(),
-            _ => self.requests.with_label_values(&[kind, version]).inc(),
+            _ => self
+                .meters
+                .requests
+                .with_label_values(&[kind, version])
+                .inc(),
         }
         let incoming = Observation::Request(method.clone());
         let outgoing = Observation::Response {
@@ -231,7 +336,11 @@ impl Observer {
         if !grpc {
             return None;
         }
-        self.methods.get(req.uri().path()).cloned()
+        let entry = self.methods.get(req.uri().path())?;
+        let method = entry
+            .meters
+            .get_or_init(|| Arc::new(self.meters.method(&entry.labels)));
+        Some(method.clone())
     }
 
     /// Record a trailers-only status now; the body records the trailers of a full response.
@@ -329,7 +438,7 @@ impl Observation {
         } = self
         {
             if !std::mem::replace(finished, true) {
-                method.handled[code].inc();
+                method.handled.get(code).inc();
                 if let (Some(duration), Some(start)) = (&method.duration, start) {
                     duration.observe(start.elapsed().as_secs_f64());
                 }

@@ -163,6 +163,7 @@ use slatedb_etcd::server::HostServices;
 
 config.host_services = HostServices::default()
     .add_grpc_service(my_pb::my_server::MyServer::new(service))
+    .add_grpc_descriptors(include_bytes!(concat!(env!("OUT_DIR"), "/my_descriptor.bin")))
     .merge_http(axum::Router::new().route("/my/api", axum::routing::get(handler)));
 ```
 
@@ -170,12 +171,47 @@ The services must use the Tonic 0.14 and axum 0.8 versions of this crate.
 The built-in etcd services and HTTP paths keep precedence.
 `start` rejects a gRPC service with a built-in name, such as `etcdserverpb.KV`.
 It also rejects a service name that is added twice.
+It also rejects a gRPC service that no descriptor set of `add_grpc_descriptors` describes.
+`tonic_prost_build::Builder::file_descriptor_set_path` writes such a set.
+Two sets can describe a method in the same way. `start` rejects two different descriptions.
 A host HTTP route on a built-in path, such as `/metrics`, is never reached.
 A request that matches no route gets the usual 404 or gRPC reply.
 A separate peer listener serves no host route.
 
 Host services use the client TLS settings of the listener.
-They do not use etcd authentication, and they record no etcd RPC metrics.
+They do not use etcd authentication.
+The `grpc_server_*` meters count host gRPC calls like etcd calls, by service and method.
+Set `ServerConfig::metrics` to `MetricsLevel::Extensive` for `grpc_server_handling_seconds`.
+This level adds only that histogram. See [host gRPC services](metrics.md#host-grpc-services).
+
+## Export host metrics
+
+A host can export its own Prometheus metrics in the scrape of the member.
+Give the member the registry of the host with `HostServices::metrics_registry`:
+
+```rust
+use slatedb_etcd::prometheus::{IntCounter, Registry};
+
+let registry = Registry::new();
+let requests = IntCounter::new("my_requests_total", "Host requests.")?;
+registry.register(Box::new(requests.clone()))?;
+config.host_services = HostServices::default().metrics_registry(registry);
+```
+
+The member registers its meters in this registry when it starts.
+`/metrics` on the client listener and on each `listen_metrics_urls` listener serves the registry.
+One scrape then returns the host metrics and the member metrics.
+The prefix and the common labels of a registry from `Registry::new_custom` apply to all of them.
+Use the `prometheus` crate that `slatedb_etcd::prometheus` re-exports.
+The member does not read the default registry of the `prometheus` crate.
+
+The member uses the names `etcd_*`, `slatedb_etcd_*`, `grpc_server_*`, and `promhttp_*`.
+On Linux it also uses `process_*`.
+`start` fails when the registry already has one of the member names, and the error names it.
+A host registration of a member name after the start also fails.
+The meters stay in the registry after shutdown or a failed start.
+Give each start a new registry.
+Without a registry, the member uses a registry of its own and serves only that one.
 
 Go programs use the official `go.etcd.io/etcd/client/v3` client.
 Configure it with the advertised client endpoints.

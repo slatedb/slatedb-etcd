@@ -3,6 +3,7 @@
 Scrape `GET /metrics` on the client listener. It returns Prometheus text format 0.0.4.
 TLS and client certificate settings also apply to scrapes on this listener.
 Each member has its own registry. Embedded members share process resource measurements.
+An embedding host can give the member its registry instead. See [embedding](embedding.md).
 
 ```sh
 curl --fail http://127.0.0.1:2379/metrics
@@ -65,6 +66,19 @@ The service publishes MVCC write counters when local state publication succeeds.
 The gRPC collector reads the method definitions from the compiled API descriptors.
 It counts complete protobuf frames and reads final status from headers or trailers.
 It predefines all standard gRPC status codes. An abandoned response body counts as canceled.
+
+## Host gRPC services
+
+The `grpc_server_*` families also count the gRPC services of an embedding host on the client
+listener, as etcd's interceptors count the services that Go PD adds to etcd's server.
+`grpc_service` and `grpc_method` come from the path of the call, such as `pdpb.PD` and
+`GetMembers`. `grpc_type` comes from the method descriptors that the host gives.
+Host calls also count in `etcd_server_client_requests_total` and in the client byte counters.
+`grpc_server_handling_seconds` covers host methods in extensive mode, as it covers etcd methods.
+
+A host method gets its series at its first call, and a status code gets its series when a call
+ends with it. Go PD shows the same: etcd predefines the series of its own services only.
+A call to a method that the descriptors do not name is not counted.
 Client version labels accept one or two digits after `3.`. Other values use `other`.
 An absent version uses `unknown`.
 The version gauges match the version reported by Maintenance Status.

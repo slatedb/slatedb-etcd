@@ -1047,6 +1047,32 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Echo {
     }
 }
 
+/// The encoded descriptors of `test.Echo`.
+fn echo_descriptors() -> Vec<u8> {
+    use prost::Message as _;
+    use prost_types::{
+        FileDescriptorProto, FileDescriptorSet, MethodDescriptorProto, ServiceDescriptorProto,
+    };
+    let method = MethodDescriptorProto {
+        name: Some("Echo".into()),
+        input_type: Some(".etcdserverpb.RangeRequest".into()),
+        output_type: Some(".etcdserverpb.RangeResponse".into()),
+        ..Default::default()
+    };
+    let service = ServiceDescriptorProto {
+        name: Some("Echo".into()),
+        method: vec![method],
+        ..Default::default()
+    };
+    let file = FileDescriptorProto {
+        name: Some("test/echo.proto".into()),
+        package: Some("test".into()),
+        service: vec![service],
+        ..Default::default()
+    };
+    FileDescriptorSet { file: vec![file] }.encode_to_vec()
+}
+
 async fn echo(server: &Server, key: &[u8]) -> Result<RangeResponse, tonic::Status> {
     let channel = tonic::transport::Endpoint::from_shared(server.client_url())
         .unwrap()
@@ -1258,6 +1284,7 @@ async fn separate_plaintext_listeners_advertise_client_urls() {
 
 /// The host serves its own gRPC service and HTTP route on the client port, on a single listener
 /// and with a separate peer listener. The etcd services and built-in HTTP paths do not change.
+/// `/metrics` serves the host registry, and counts the host gRPC calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_services_share_the_client_listener() {
     let dir = tempfile::tempdir().unwrap();
@@ -1269,8 +1296,15 @@ async fn host_services_share_the_client_listener() {
         let routes = axum::Router::new()
             .route("/host/hello", axum::routing::get(|| async { "hello" }))
             .route("/version", axum::routing::get(|| async { "shadowed" }));
+        let registry = slatedb_etcd::prometheus::Registry::new();
+        let host = slatedb_etcd::prometheus::IntCounter::new("host_test_total", "Host test.");
+        let host = host.unwrap();
+        registry.register(Box::new(host.clone())).unwrap();
+        host.inc();
         config.host_services = HostServices::default()
             .add_grpc_service(Echo)
+            .add_grpc_descriptors(&echo_descriptors())
+            .metrics_registry(registry)
             .merge_http(routes);
         let server = Server::start(config).await.unwrap();
         ready(&server).await;
@@ -1288,6 +1322,16 @@ async fn host_services_share_the_client_listener() {
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
         let status = http.get(url("/metrics")).send().await.unwrap();
         assert!(status.status().is_success());
+        let text = status.text().await.unwrap();
+        let started = "grpc_server_started_total{grpc_method=\"Echo\",\
+                       grpc_service=\"test.Echo\",grpc_type=\"unary\"} 1\n";
+        for line in [
+            "\nhost_test_total 1\n",
+            started,
+            "\netcd_server_has_leader 1\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
         if separate_peer_listener {
             // The peer listener serves no host route.
             let peer = format!("http://{}/host/hello", server.peer_addr());

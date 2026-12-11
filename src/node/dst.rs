@@ -286,6 +286,7 @@ impl Simulation {
                 restore: None,
                 state_disk_cache_dir: None,
                 raft_timing: self.timing,
+                registry: None,
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,
                 max_learners: (self.learners as u32).max(crate::cluster::DEFAULT_MAX_LEARNERS),

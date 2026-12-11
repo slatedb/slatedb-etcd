@@ -402,6 +402,7 @@ impl StateMachine {
         location: Arc<transfer::Location>,
         reads: StateView,
         shared: shared::Shared,
+        registry: prometheus::Registry,
     ) -> Result<Self> {
         let applied = decode_applied(reads.get(APPLIED).await?)?;
         let applied_term = read_applied_term(&reads, applied).await?;
@@ -427,7 +428,7 @@ impl StateMachine {
         Ok(Self {
             members: Arc::new(members),
             admin,
-            metrics: Arc::new(crate::metrics::StateMeters::new()?),
+            metrics: Arc::new(crate::metrics::StateMeters::new(registry)?),
             quota: 0,
             quota_flag: 0,
             current: current::CurrentRows::default(),
@@ -505,7 +506,7 @@ impl StateMachine {
             options.pin_max,
             Arc::new(overlay::Holders::new(options.overlay_max_bytes)),
         );
-        Self::load(admin, location, reads, shared).await
+        Self::load(admin, location, reads, shared, Default::default()).await
     }
 
     /// Open a state for a test on the in-memory store of `dir`. A later open of the same `dir`

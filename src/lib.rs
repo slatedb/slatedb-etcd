@@ -4,6 +4,8 @@ mod command;
 mod crc;
 mod error;
 pub use batch::WriteBatch;
+/// The Prometheus crate of [`server::HostServices::metrics_registry`].
+pub use prometheus;
 
 pub mod api;
 pub mod auth;

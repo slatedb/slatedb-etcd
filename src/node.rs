@@ -255,6 +255,8 @@ pub struct NodeOptions {
     pub restore: Option<crate::state::shared::Restore>,
     /// etcd's `--heartbeat-interval` and `--election-timeout`.
     pub raft_timing: RaftTiming,
+    /// The registry of the member's meters. `None` selects a new registry of this member.
+    pub registry: Option<prometheus::Registry>,
 }
 
 impl NodeOptions {
@@ -472,6 +474,7 @@ impl Node {
             options.id,
             options.state_cache,
             &shared,
+            options.registry.clone().unwrap_or_default(),
         )
         .await?;
         let manual_apply = transport_override.is_some();
@@ -583,16 +586,13 @@ impl Node {
             "slatedb_etcd_shared_clock_skew_milliseconds",
             "Milliseconds that the local clock is behind the shared writer clock.",
         )?;
-        state.metrics.registry.register(Box::new(gauge.clone()))?;
+        crate::metrics::register(&state.metrics.registry, gauge.clone())?;
         let clock = shared::Clock::system(Some(gauge));
         let retained = prometheus::IntGauge::new(
             "slatedb_etcd_shared_view_checkpoints",
             "View checkpoints of the shared state. Each one pins its SSTs.",
         )?;
-        state
-            .metrics
-            .registry
-            .register(Box::new(retained.clone()))?;
+        crate::metrics::register(&state.metrics.registry, retained.clone())?;
         let prober = shared::Prober::new(options.id, handles.source.clone());
         let writer = shared::Writer::new(
             &handles,
