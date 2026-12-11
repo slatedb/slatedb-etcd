@@ -128,6 +128,49 @@ All processes share one host and disk, so this example does not prove independen
 Stop nodes with Ctrl-C. Restart each with its original arguments and directory.
 See [shared state](configuration.md#shared-state).
 
+## Add a fourth member
+
+Keep the three nodes running. In the client terminal, add the fourth member as a learner.
+If a new cluster reports `unhealthy cluster`, wait five seconds and retry the command.
+
+```sh
+tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member add node-4 --learner \
+  --peer-urls=http://127.0.0.1:7104
+```
+
+The `Member ... added` line shows the new member ID in hexadecimal. Open a separate terminal for
+the learner. Set `MEMBER_HEX` to that ID; `9abc012345678def` is an example. The server reads the
+ID with the `0x` prefix.
+
+```sh
+. tmp/rustfs.env
+MEMBER_HEX=9abc012345678def
+target/release/slatedb-etcd \
+  --id "0x$MEMBER_HEX" --name node-4 --join --listen 127.0.0.1:7104 \
+  --peer 1=127.0.0.1:7101 --peer 2=127.0.0.1:7102 \
+  --peer 3=127.0.0.1:7103 --peer "0x$MEMBER_HEX=127.0.0.1:7104" \
+  --dir tmp/cluster-demo/node-4 --cluster-id cluster-demo --snapshot-every 1000 \
+  --s3-bucket "$SLATEDB_S3_TEST_BUCKET" \
+  --s3-endpoint "$SLATEDB_S3_TEST_ENDPOINT" --s3-allow-http
+```
+
+Return to the client terminal and promote the learner with the same ID. The first call can fail
+while the learner catches up or proves write access to the shared state. Wait some seconds and
+retry.
+
+```sh
+MEMBER_HEX=9abc012345678def
+tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member promote "$MEMBER_HEX"
+```
+
+Check that the fourth member shows `false` in the `IS LEARNER` column:
+
+```sh
+tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member list -w table
+```
+
+Restart the member with the same ID and data directory.
+
 ## Next steps
 
 Read [configuration](configuration.md) for memory and quota flags.
