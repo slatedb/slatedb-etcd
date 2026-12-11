@@ -809,6 +809,122 @@ async fn restore_precedes_autotls_and_preserves_the_nonempty_directory_guard() {
     assert_eq!(std::fs::read(path).unwrap(), cert);
 }
 
+/// Write a CA named `name` to `dir`, and a certificate and key that it signs for each CN.
+fn write_pki(
+    dir: &std::path::Path,
+    name: &str,
+    cns: &[&str],
+) -> (
+    std::path::PathBuf,
+    Vec<(std::path::PathBuf, std::path::PathBuf)>,
+) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa};
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, format!("{name} CA"));
+    let ca = dir.join(format!("{name}-ca.pem"));
+    std::fs::write(&ca, params.self_signed(&ca_key).unwrap().pem()).unwrap();
+    let issuer = rcgen::Issuer::new(params, ca_key);
+    let leaves = cns
+        .iter()
+        .map(|cn| {
+            let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+            params.distinguished_name.push(DnType::CommonName, *cn);
+            params.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            let key = rcgen::KeyPair::generate().unwrap();
+            let pem = params.signed_by(&key, &issuer).unwrap().pem();
+            let paths = (
+                dir.join(format!("{name}-{cn}.pem")),
+                dir.join(format!("{name}-{cn}-key.pem")),
+            );
+            std::fs::write(&paths.0, pem).unwrap();
+            std::fs::write(&paths.1, key.serialize_pem()).unwrap();
+            paths
+        })
+        .collect();
+    (ca, leaves)
+}
+
+/// An HTTPS client that trusts `ca` and presents the identity `(cert, key)`.
+fn https_client(
+    ca: &std::path::Path,
+    (cert, key): &(std::path::PathBuf, std::path::PathBuf),
+) -> reqwest::Client {
+    use tokio_rustls::rustls::{
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        ClientConfig, RootCertStore,
+    };
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(ca).unwrap())
+        .unwrap();
+    let chain = vec![CertificateDer::from_pem_file(cert).unwrap()];
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, PrivateKeyDer::from_pem_file(key).unwrap())
+        .unwrap();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(config)
+        .build()
+        .unwrap()
+}
+
+/// The client listener checks `client_tls.allowed_cns`, and the peer listener checks
+/// `peer_tls.allowed_cns`, like etcd's `ClientTLSInfo.AllowedCNs` and `PeerTLSInfo.AllowedCNs`.
+/// Each listener refuses another CN from its own CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_listener_checks_its_allowed_cns() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (client_ca, client) = write_pki(dir.path(), "client", &["server", "root", "other"]);
+    let (peer_ca, peer) = write_pki(dir.path(), "peer", &["peer", "other"]);
+    let mut config = common::single_node(dir.path().join("member"));
+    config.peer_listen = Some(config.listen);
+    config.peers.insert(1, "https://127.0.0.1:0".into());
+    config.client_peers = config.peers.clone();
+    config.client_tls = slatedb_etcd::tls::Options {
+        cert: Some(client[0].0.clone()),
+        key: Some(client[0].1.clone()),
+        ca: Some(client_ca.clone()),
+        client_auth: true,
+        allowed_cns: vec!["root".into()],
+        ..Default::default()
+    };
+    config.peer_tls = slatedb_etcd::tls::Options {
+        cert: Some(peer[0].0.clone()),
+        key: Some(peer[0].1.clone()),
+        ca: Some(peer_ca.clone()),
+        client_auth: true,
+        allowed_cns: vec!["peer".into()],
+        ..Default::default()
+    };
+    let server = Server::start(config).await.unwrap();
+    ready(&server).await;
+    let client_url = format!("https://{}/version", server.client_addr());
+    let peer_url = format!("https://{}/status", server.peer_addr());
+    for (ca, identity, url, accepted) in [
+        (&client_ca, &client[1], &client_url, true),
+        (&client_ca, &client[2], &client_url, false),
+        (&client_ca, &client[0], &client_url, false),
+        (&peer_ca, &peer[0], &peer_url, true),
+        (&peer_ca, &peer[1], &peer_url, false),
+    ] {
+        let response = https_client(ca, identity).get(url).send().await;
+        assert_eq!(
+            response.is_ok(),
+            accepted,
+            "{identity:?} {url}: {response:?}"
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
 /// A host that sets the retention directly gets the flag rules: zero disables automatic
 /// compaction in both modes, and a negative revision count fails before storage is created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -28,6 +28,8 @@ import (
 type testTLS struct {
 	ca, cert, key string
 	config        *tls.Config
+	caCert        *x509.Certificate
+	caKey         *ecdsa.PrivateKey
 }
 
 func makeTLS(t *testing.T, root, name, user string, hosts ...string) testTLS {
@@ -44,15 +46,36 @@ func makeTLS(t *testing.T, root, name, user string, hosts ...string) testTLS {
 	if err != nil {
 		t.Fatal(err)
 	}
+	result := testTLS{ca: filepath.Join(root, name+"-ca.pem"), caKey: caKey}
+	writePEM(t, result.ca, "CERTIFICATE", caDER)
+	// Parse the signed CA to retain its public key for verification.
+	result.caCert, err = x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return issueTLS(t, root, result, name, user, hosts...)
+}
+
+func writePEM(t *testing.T, path, kind string, der []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// issueTLS signs an identity for user with the CA of base. It writes the files of name.
+func issueTLS(t *testing.T, root string, base testTLS, name, user string, hosts ...string) testTLS {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now()
 	cert := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: user},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: append([]string{"localhost"}, hosts...),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, cert, ca, &key.PublicKey, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, cert, base.caCert, &key.PublicKey, base.caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,22 +83,12 @@ func makeTLS(t *testing.T, root, name, user string, hosts ...string) testTLS {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := testTLS{ca: filepath.Join(root, name+"-ca.pem"), cert: filepath.Join(root, name+"-cert.pem"), key: filepath.Join(root, name+"-key.pem")}
-	write := func(path, kind string, der []byte) {
-		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(result.ca, "CERTIFICATE", caDER)
-	write(result.cert, "CERTIFICATE", der)
-	write(result.key, "PRIVATE KEY", keyDER)
-	// Parse the signed CA to retain its public key for verification.
-	signedCA, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		t.Fatal(err)
-	}
+	result := base
+	result.cert, result.key = filepath.Join(root, name+"-cert.pem"), filepath.Join(root, name+"-key.pem")
+	writePEM(t, result.cert, "CERTIFICATE", der)
+	writePEM(t, result.key, "PRIVATE KEY", keyDER)
 	pool := x509.NewCertPool()
-	pool.AddCert(signedCA)
+	pool.AddCert(base.caCert)
 	identity, err := tls.LoadX509KeyPair(result.cert, result.key)
 	if err != nil {
 		t.Fatal(err)
@@ -84,13 +97,15 @@ func makeTLS(t *testing.T, root, name, user string, hosts ...string) testTLS {
 	return result
 }
 
-func configureTLS(c *cluster, peerTLS, clientTLS, mutual bool) {
+// configureTLS returns the peer identity when peerTLS is set.
+func configureTLS(c *cluster, peerTLS, clientTLS, mutual bool) (peer testTLS) {
 	c.t.Helper()
 	for range c.addresses {
 		c.peerAddresses = append(c.peerAddresses, c.reserveAddress())
 	}
 	if peerTLS {
 		config := makeTLS(c.t, c.root, "peer", "peer")
+		peer = config
 		c.args = append(c.args, "--peer-cert-file", config.cert, "--peer-key-file", config.key, "--peer-trusted-ca-file", config.ca)
 		for i := range c.peerAddresses {
 			c.peerAddresses[i] = "https://" + c.peerAddresses[i]
@@ -108,6 +123,7 @@ func configureTLS(c *cluster, peerTLS, clientTLS, mutual bool) {
 		}
 		c.tlsClient = config.config
 	}
+	return peer
 }
 
 func tlsClient(t *testing.T, endpoints []string, config *tls.Config) *clientv3.Client {
@@ -171,6 +187,41 @@ func TestTLSClientAndPeer(t *testing.T) {
 				require.Error(t, err)
 			}
 		})
+	}
+}
+
+// TestTLSPeerAllowedCN checks etcd's --peer-cert-allowed-cn. The members connect with the
+// allowed CN, and the peer listener refuses another CN from the same CA.
+func TestTLSPeerAllowedCN(t *testing.T) {
+	var peer testTLS
+	c := newClusterConfigured(t, 3, func(c *cluster) {
+		peer = configureTLS(c, true, false, false)
+		c.args = append(c.args, "--peer-cert-allowed-cn", "other,peer")
+	})
+	api := tlsClient(t, c.addresses, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := api.Put(ctx, "allowed-cn", "replicated")
+	require.NoError(t, err)
+	for _, endpoint := range c.addresses {
+		result, err := tlsClient(t, []string{endpoint}, nil).Get(ctx, "allowed-cn")
+		require.NoError(t, err)
+		require.Len(t, result.Kvs, 1)
+	}
+	intruder := issueTLS(t, c.root, peer, "intruder", "intruder")
+	for _, identity := range []struct {
+		config  *tls.Config
+		allowed bool
+	}{{peer.config, true}, {intruder.config, false}} {
+		transport := &http.Transport{TLSClientConfig: identity.config}
+		response, err := (&http.Client{Timeout: time.Second, Transport: transport}).Get(c.peerAddresses[0] + "/status")
+		transport.CloseIdleConnections()
+		if identity.allowed {
+			require.NoError(t, err)
+			response.Body.Close()
+		} else {
+			require.Error(t, err)
+		}
 	}
 }
 

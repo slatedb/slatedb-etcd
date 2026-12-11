@@ -45,10 +45,18 @@ The recovered member store controls the current voters and transport addresses.
 | `--peer-cert-file` | Peer certificate chain, also used for outgoing peer identity. |
 | `--peer-key-file` | Peer private key. |
 | `--peer-trusted-ca-file` | Peer CA roots for mutual TLS with explicit certificates. |
+| `--peer-cert-allowed-cn` | Comma-separated CNs allowed for peer certificates in both directions. |
 | `--auto-tls` | Generate a self-signed certificate for the client listener. |
 | `--peer-auto-tls` | Generate a self-signed certificate for the peer listener. |
 | `--self-signed-cert-validity` | Set certificate validity in years. The default is one year. |
 | `--auth-token` | `simple` by default; also accepts the RS256 configuration below. |
+
+`--peer-cert-allowed-cn` follows etcd. The peer listener refuses a client certificate with another
+CN. Outgoing peer connections refuse such a server certificate, after the host name check. The CN
+is the last CN attribute of the subject, as in Go. etcd has no client listener flag; an embedding
+host sets `client_tls.allowed_cns`. Unlike etcd, an allowed CN list without client certificate
+authentication is an error, not ignored. Client and peer certificates whose issuer or subject
+names Go 1.25 cannot decode fail verification, as in Go PD, with or without a list.
 
 AutoTLS stores each identity in `fixtures/client` or `fixtures/peer` under the data directory.
 Restarts reuse the certificate and key. Explicit certificate and key files take precedence.

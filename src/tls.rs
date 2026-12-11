@@ -1,6 +1,7 @@
 mod auto;
 mod coalesce;
 mod local;
+mod names;
 mod reload;
 mod self_signed;
 
@@ -26,6 +27,13 @@ pub struct Options {
     pub client_auth: bool,
     /// Generate a self-signed identity valid for this many years.
     pub auto_tls: Option<std::num::NonZeroU32>,
+    /// Allowed certificate common names, as etcd's `TLSInfo.AllowedCNs`. The listener accepts
+    /// only client certificates whose CN is in the list. Peer connections also accept only
+    /// servers whose CN is in the list, after the host name check. The CN is the last CN
+    /// attribute, as in Go. An empty list allows any name. A list requires client certificate
+    /// authentication. With or without a list, a certificate whose issuer or subject names Go
+    /// 1.25 cannot decode fails.
+    pub allowed_cns: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -88,16 +96,22 @@ pub struct PeerClients {
     http: reqwest::Client,
 }
 
-fn server_config(cert: &Path, key: &Path, ca: Option<&Path>) -> Result<rustls::ServerConfig> {
+fn server_config(
+    cert: &Path,
+    key: &Path,
+    ca: Option<&Path>,
+    allowed_cns: &[String],
+) -> Result<rustls::ServerConfig> {
     let certificates = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
         .collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
     let config = rustls::ServerConfig::builder();
     let config = match ca {
-        Some(ca) => config.with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(ca)?)).build()?,
-        ),
+        Some(ca) => config.with_client_cert_verifier(Arc::new(names::Allowed {
+            inner: rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(ca)?)).build()?,
+            names: allowed_cns.to_vec(),
+        })),
         None => config.with_no_client_auth(),
     };
     let mut config = config.with_single_cert(certificates, key)?;
@@ -116,13 +130,18 @@ fn roots(ca: &Path) -> Result<RootCertStore> {
     Ok(roots)
 }
 
-fn peer_clients(ca: &Path, cert: &Path, key: &Path) -> Result<PeerClients> {
+fn peer_clients(ca: &Path, cert: &Path, key: &Path, allowed_cns: &[String]) -> Result<PeerClients> {
     let certificates = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("cannot read TLS certificate {}", cert.display()))?
         .collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key).context("cannot read TLS private key")?;
+    let verifier = names::Allowed {
+        inner: rustls::client::WebPkiServerVerifier::builder(Arc::new(roots(ca)?)).build()?,
+        names: allowed_cns.to_vec(),
+    };
     let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots(ca)?)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(certificates, key)?;
     let mut http = config.clone();
     http.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -141,6 +160,10 @@ fn peer_clients(ca: &Path, cert: &Path, key: &Path) -> Result<PeerClients> {
 impl Options {
     /// The listener TLS configuration. It reloads when the certificate, key, or CA files change.
     pub fn server(&self) -> Result<Option<Arc<ServerTls>>> {
+        ensure!(
+            self.allowed_cns.is_empty() || self.client_auth,
+            "allowed CNs require client certificate authentication"
+        );
         ensure!(
             self.cert.is_some() == self.key.is_some(),
             "TLS requires both certificate and key"
@@ -164,7 +187,8 @@ impl Options {
         };
         let mut paths = vec![cert.clone(), key.clone()];
         paths.extend(ca.clone());
-        let load = move || server_config(&cert, &key, ca.as_deref());
+        let allowed_cns = self.allowed_cns.clone();
+        let load = move || server_config(&cert, &key, ca.as_deref(), &allowed_cns);
         Ok(Some(Arc::new(Watched::open(paths, load)?)))
     }
 
@@ -191,7 +215,8 @@ impl Options {
         let cert = self.cert.clone().unwrap();
         let key = self.key.clone().context("peer TLS requires a key")?;
         let paths = vec![ca.clone(), cert.clone(), key.clone()];
-        let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key))?;
+        let allowed_cns = self.allowed_cns.clone();
+        let clients = Watched::open(paths, move || peer_clients(&ca, &cert, &key, &allowed_cns))?;
         // `http()` takes the current client. A default client would need system CA roots.
         let http = clients.last().http.clone();
         Ok(Transport {
@@ -387,14 +412,7 @@ pub(crate) async fn serve_until<S: ConnectionService>(
                 .1
                 .peer_certificates()
                 .and_then(|chain| chain.first())
-                .and_then(|cert| x509_parser::parse_x509_certificate(cert.as_ref()).ok())
-                .and_then(|(_, cert)| {
-                    cert.subject()
-                        .iter_common_name()
-                        .next()
-                        .and_then(|cn| cn.as_str().ok())
-                        .map(str::to_owned)
-                });
+                .and_then(|cert| names::common_name(cert).ok().flatten());
             let app = if let Some(user) = user {
                 app.with_user(VerifiedUser(user))
             } else {
@@ -518,7 +536,7 @@ mod reload_tests {
             key: Some(key.clone()),
             ca: Some(ca.clone()),
             client_auth: true,
-            auto_tls: None,
+            ..Options::default()
         };
         let server = options.server().unwrap().unwrap();
         let transport = options.transport().unwrap();
@@ -567,7 +585,7 @@ mod reload_tests {
         let dir = tempfile::tempdir().unwrap();
         let [ca, cert, key] = ["ca.pem", "cert.pem", "key.pem"].map(|name| dir.path().join(name));
         write_pki(&ca, &cert, &key, "alpn");
-        let mut config = server_config(&cert, &key, Some(&ca)).unwrap();
+        let mut config = server_config(&cert, &key, Some(&ca), &[]).unwrap();
         config.alpn_protocols.clear();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -577,7 +595,7 @@ mod reload_tests {
             let _stream = acceptor.accept(stream).await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
-        let clients = peer_clients(&ca, &cert, &key).unwrap();
+        let clients = peer_clients(&ca, &cert, &key, &[]).unwrap();
         let uri: Uri = format!("http://{address}").parse().unwrap();
         let error = connect_tls(clients.grpc, uri, "127.0.0.1".into())
             .await

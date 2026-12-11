@@ -82,7 +82,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `listen`, `peer_listen` | Set the local client and peer socket addresses. |
 | `peers` | Map every initial member ID to its peer URL. Include the local member. |
 | `client_peers` | Map member IDs to their client URLs. Separate listeners need every member. |
-| `client_tls`, `peer_tls` | Set certificate, key, and trusted CA paths. |
+| `client_tls`, `peer_tls` | Set certificate, key, and trusted CA paths, and allowed CNs. |
 | `allow_remote` | Require separate listeners and mutual client and peer TLS for remote hosts. |
 | `allow_insecure_remote` | Permit remote hosts without TLS. It excludes `allow_remote`. |
 | `object_store` | Set `object::Config::S3`. Every member needs an object store. |
