@@ -2626,6 +2626,53 @@ async fn a_renewal_with_a_stale_proof_is_cancelled() {
     assert_eq!(keep_alive(&mut node, 7).await.unwrap(), 60);
 }
 
+/// A Revoke and a Grant of the same ID that apply in one batch start a new lease. Its deadline
+/// is its own TTL from now, not the extended deadline of the inherited lease that it replaces.
+#[tokio::test]
+async fn a_lease_revoked_and_granted_again_in_one_batch_gets_only_its_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    grant_lease(&mut node, 7, 60).await;
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term + 1, 2);
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.sync_lease_deadlines();
+    let extend = node.promote_extend();
+    assert!(node.lease_clock.deadline(7) > Instant::now() + Duration::from_secs(60));
+
+    let mut replies = vec![];
+    for (name, lease) in [
+        ("revoke", LeaseCommand::Revoke { id: 7 }),
+        ("grant", LeaseCommand::Grant { id: 7, ttl: 5 }),
+    ] {
+        let (tx, reply) = oneshot::channel();
+        node.propose(
+            RaftCommand::Lease {
+                origin: 1,
+                id: name.into(),
+                lease,
+            },
+            tx,
+        )
+        .unwrap();
+        replies.push(reply);
+    }
+    let applied = node.state.applied;
+    commit_with_peer(&mut node).await;
+    for reply in replies {
+        reply.await.unwrap().unwrap();
+    }
+    let generation = node.state.leases[&7].generation;
+    assert!(generation > applied);
+    assert_eq!(node.state.leases[&7].ttl, 5);
+    let deadline = node.lease_clock.deadline(7);
+    assert!(
+        deadline <= Instant::now() + Duration::from_secs(5),
+        "{extend:?}"
+    );
+}
+
 /// The next leader takes office after the proof request at the earliest, as after a transfer,
 /// and gives each lease its TTL plus the extension from then. A renewal within the extension of
 /// its proof request ends no later than that deadline; a later one is cancelled.

@@ -45,6 +45,12 @@ impl Renewals {
 
 impl Node {
     pub(super) fn sync_lease_deadlines(&mut self) {
+        self.sync_lease_deadlines_after(&[]);
+    }
+
+    /// Like `sync_lease_deadlines`, after apply accepted the lease entries `refreshed` of the
+    /// batch that produced the current lease set.
+    pub(super) fn sync_lease_deadlines_after(&mut self, refreshed: &[clock::Refresh]) {
         let leader = self.raw.raft.state == StateRole::Leader;
         if self
             .lease_clock
@@ -53,28 +59,47 @@ impl Node {
             let extend = self.promote_extend();
             let min_ttl = self.options.raft_timing.min_lease_ttl();
             self.lease_clock
-                .rebuild(&self.state.leases, extend, min_ttl);
+                .rebuild(&self.state.leases, refreshed, extend, min_ttl);
         }
     }
 
-    /// The extension `E` that a new leader adds to each inherited lease, and the longest time
-    /// from the request of a renewal's ReadIndex proof to the renewal: one election timeout, as
-    /// etcd's `Promote(ElectionTimeout())`.
+    /// The extension `E` that a new leader gives the leases of earlier terms, and the longest
+    /// time from the request of a renewal's ReadIndex proof to the renewal: one election timeout,
+    /// as etcd's `Promote(ElectionTimeout())`.
     ///
     /// A leader renews in memory, so the next leader does not see the renewal. One value bounds
     /// both sides. Let leader A ask for a proof at `t0` and renew a lease at `t1`, with
-    /// `t1 - t0 <= E` (see `finish_renewals`). A's deadline is then `t1 + TTL`, where `TTL` is
-    /// the stored TTL raised to the minimum. The quorum that elects any later leader B shares a
-    /// member with the quorum that acknowledged the proof heartbeat, which A sent after `t0`.
-    /// That member acknowledged before it voted: after its vote it is in a higher term and
-    /// rejects A. So B takes office at some `T > t0`. It builds its deadlines at `T` or later and
-    /// gives each lease of its applied state `TTL + E` from then. So its deadline is later than
-    /// `t0 + E + TTL >= t1 + TTL`.
+    /// `t1 - t0 <= E` (see `finish_renewals`). A's deadline is then `t1 + TTL <= t0 + E + TTL`,
+    /// where `TTL` is the stored TTL raised to the minimum. The quorum that elects any later
+    /// leader B shares a member with the quorum that acknowledged the proof heartbeat, which A
+    /// sent after `t0`. That member acknowledged before it voted: after its vote it is in a
+    /// higher term and rejects A. So B takes office after `t0`, and builds its deadlines at a
+    /// later time `P`. Every deadline that B sets for a lease of an earlier term is at least
+    /// `P + E + TTL`, which is later than A's deadline (see `LeaseClock`):
+    ///
+    /// - the first build gives `P + E + TTL`;
+    /// - a Grant or KeepAlive entry of an earlier term that B applies later gives
+    ///   `max(now, P + E) + TTL`, since A may have applied it and renewed the lease;
+    /// - a renewal, in memory or through the log, never moves a deadline earlier.
+    ///
+    /// A lease that an entry of B's term grants gets `now + TTL` and renews to `now + TTL`, as in
+    /// etcd: no earlier leader can hold a renewal of it. The clock takes the Grant and KeepAlive
+    /// entries of each applied batch in log order, so a Revoke and a Grant of one ID in one batch
+    /// start a new lease. A lease set that changes without such entries, as when a member adopts
+    /// a state, gets the extension, which only makes the lease longer.
     ///
     /// The bound uses only this causal order. It does not depend on the leader lease of
     /// check_quorum, which a transfer (`MsgTimeoutNow`) skips, on tick timing, or on the
     /// randomized election timeout. It assumes that the monotonic clocks of the members run at
     /// the same rate, and that all members have the same timing flags.
+    ///
+    /// The bound covers the deadline that A sets for an in-memory renewal, not a full TTL from
+    /// when the client receives the reply, which the network can delay. A Grant, or a KeepAlive
+    /// through the log when Auth is on, is acknowledged when A applies it, with no limit, so a
+    /// cut-off A that applies late can acknowledge past B's deadline. etcd 3.5.15 is no stronger
+    /// there, and its Renew even moves a promoted deadline earlier (`lease/lessor.go:432` and
+    /// `889-893`). The cost of the extension is that a lease of an earlier term can live up to
+    /// `E` longer than its TTL.
     pub(super) fn promote_extend(&self) -> Duration {
         self.options.raft_timing.tick() * self.raw.raft.election_timeout() as u32
     }
@@ -261,6 +286,11 @@ impl Node {
             let stale = now.saturating_duration_since(batch.issued) > self.promote_extend();
             if stale || batch.term != self.raw.raft.term || self.raw.raft.state != StateRole::Leader
             {
+                if stale {
+                    self.metrics
+                        .late_renewals
+                        .inc_by(batch.renewals.len() as u64);
+                }
                 for renewal in batch.renewals {
                     renewal.response.error(self.error(RENEWAL_CANCELLED));
                 }

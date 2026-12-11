@@ -63,6 +63,8 @@ struct Simulation {
     /// A member that starts as a joiner, as after MemberAdd. With no log it has an empty base.
     joining: Option<u64>,
     paused_apply: Option<u64>,
+    /// A second member whose apply waits, as `paused_apply`.
+    paused_apply_also: Option<u64>,
     paused_flush: Option<u64>,
     paused_reads: Option<u64>,
     paused_log: Option<u64>,
@@ -209,6 +211,7 @@ impl Simulation {
             delayed: Vec::new(),
             joining: None,
             paused_apply: None,
+            paused_apply_also: None,
             paused_flush: None,
             paused_reads: None,
             paused_log: None,
@@ -359,7 +362,7 @@ impl Simulation {
                     continue;
                 }
             }
-            if self.paused_apply != Some(id) {
+            if self.paused_apply != Some(id) && self.paused_apply_also != Some(id) {
                 if self.paused_reads == Some(id) {
                     node.drain_state().await.unwrap();
                 } else {
@@ -2061,13 +2064,72 @@ impl Simulation {
         }
         panic!("messages kept coming");
     }
+
+    /// The leader `old` gets a quorum proof for a KeepAlive of `lease`, but its apply waits
+    /// below the proof index, so the renewal waits. Then `old` transfers leadership to `next` and
+    /// is cut off before it learns of the new term. The transfer vote skips the leader lease of
+    /// check_quorum, so `next` takes office right after the proof request. Return when `old`
+    /// asked for the proof, and the reply of the renewal.
+    async fn transfer_during_renewal(
+        &mut self,
+        old: u64,
+        next: u64,
+        lease: i64,
+    ) -> (Instant, oneshot::Receiver<Result<Value, ApiError>>) {
+        self.paused_apply = Some(old);
+        self.propose().await;
+        self.deliver_all().await;
+        let node = &self.nodes[&old];
+        assert!(node.state.applied < node.raw.raft.raft_log.committed);
+
+        let (tx, mut reply) = oneshot::channel();
+        let node = self.nodes.get_mut(&old).unwrap();
+        node.keep_alive(lease, None, tx).unwrap();
+        self.drive().await;
+        self.deliver_all().await;
+        let batch = self.nodes[&old].renewals.batches.front().unwrap();
+        assert!(batch.index.is_some(), "a quorum confirmed the proof");
+        let issued = batch.issued;
+        assert!(reply.try_recv().is_err(), "the renewal waits for apply");
+
+        let term = self.nodes[&old].raw.raft.term;
+        self.nodes.get_mut(&old).unwrap().raw.transfer_leader(next);
+        self.drive().await;
+        let index = self
+            .messages
+            .iter()
+            .position(|m| m.get_msg_type() == MessageType::MsgTimeoutNow && m.to == next)
+            .expect("the caught-up transferee gets MsgTimeoutNow");
+        let timeout_now = self.messages.remove(index);
+        self.isolated = Some(old);
+        let node = self.nodes.get_mut(&next).unwrap();
+        node.step_peer(timeout_now).unwrap();
+        self.drive().await;
+        self.deliver_all().await;
+        assert_eq!(self.leader(), Some(next));
+        assert!(self.nodes[&next].raw.raft.term > term);
+        (issued, reply)
+    }
+
+    /// Let the cut-off old leader apply, and return the renewal reply. It still leads its term.
+    async fn finish_old_renewal(
+        &mut self,
+        old: u64,
+        mut reply: oneshot::Receiver<Result<Value, ApiError>>,
+    ) -> Result<Value, ApiError> {
+        let term = self.nodes[&old].raw.raft.term;
+        self.paused_apply = None;
+        self.drive().await;
+        let node = &self.nodes[&old];
+        assert_eq!(node.raw.raft.state, StateRole::Leader);
+        assert_eq!(node.raw.raft.term, term);
+        assert!(node.state.applied >= node.raw.raft.raft_log.committed);
+        reply.try_recv().expect("the renewal finished")
+    }
 }
 
-/// A leader asks for a renewal proof and then transfers leadership. The vote of a transfer skips
-/// the leader lease of check_quorum, so the new leader can take office right after the proof
-/// request and extends the lease by only one election timeout from then. The old leader is cut
-/// off, so it still believes it leads, and its apply waits 1.5 election timeouts. A renewal then
-/// would outlive the deadline of the new leader, so the old leader must cancel it.
+/// A renewal that the old leader finishes 1.5 election timeouts after its proof request would
+/// outlive the deadline of a new leader that took office right after it, so it is cancelled.
 #[tokio::test]
 async fn a_renewal_after_a_transfer_and_a_late_apply_is_cancelled() {
     let mut sim = Simulation::new(41).await;
@@ -2079,49 +2141,10 @@ async fn a_renewal_after_a_transfer_and_a_late_apply_is_cancelled() {
     let ttl = Duration::from_secs(60);
     let extend = sim.nodes[&old].promote_extend();
     assert_eq!(extend, Duration::from_secs(1));
+    let old_deadline = sim.nodes[&old].lease_clock.deadline(77);
 
-    // The old leader commits a Put that it does not apply, so its proof index is ahead of apply.
-    sim.paused_apply = Some(old);
-    sim.propose().await;
-    sim.deliver_all().await;
-    let node = &sim.nodes[&old];
-    assert!(node.state.applied < node.raw.raft.raft_log.committed);
-    let old_deadline = node.lease_clock.deadline(77);
-
-    let (tx, mut reply) = oneshot::channel();
-    sim.nodes
-        .get_mut(&old)
-        .unwrap()
-        .keep_alive(77, None, tx)
-        .unwrap();
-    sim.drive().await;
-    sim.deliver_all().await;
-    let batch = sim.nodes[&old].renewals.batches.front().unwrap();
-    assert!(batch.index.is_some(), "a quorum confirmed the proof");
-    let issued = batch.issued;
-    assert!(reply.try_recv().is_err(), "the renewal waits for apply");
-
-    // Transfer, then cut the old leader off before it learns of the new term.
-    let term = sim.nodes[&old].raw.raft.term;
-    sim.nodes.get_mut(&old).unwrap().raw.transfer_leader(next);
-    sim.drive().await;
-    let index = sim
-        .messages
-        .iter()
-        .position(|m| m.get_msg_type() == MessageType::MsgTimeoutNow && m.to == next)
-        .expect("the caught-up transferee gets MsgTimeoutNow");
-    let timeout_now = sim.messages.remove(index);
-    sim.isolated = Some(old);
-    sim.nodes
-        .get_mut(&next)
-        .unwrap()
-        .step_peer(timeout_now)
-        .unwrap();
-    sim.drive().await;
-    sim.deliver_all().await;
-    assert_eq!(sim.leader(), Some(next));
+    let (issued, reply) = sim.transfer_during_renewal(old, next, 77).await;
     let node = sim.nodes.get_mut(&next).unwrap();
-    assert!(node.raw.raft.term > term);
     node.sync_lease_deadlines();
     let next_deadline = node.lease_clock.deadline(77);
     let promoted = next_deadline - ttl - extend;
@@ -2135,16 +2158,79 @@ async fn a_renewal_after_a_transfer_and_a_late_apply_is_cancelled() {
     let resume = (issued + extend * 3 / 2).max(promoted + extend + Duration::from_millis(1));
     tokio::time::sleep(resume.saturating_duration_since(Instant::now())).await;
     assert!(Instant::now() + ttl > next_deadline);
-    sim.paused_apply = None;
-    sim.drive().await;
-    let node = &sim.nodes[&old];
-    assert_eq!(node.raw.raft.state, StateRole::Leader);
-    assert_eq!(
-        node.raw.raft.term, term,
-        "the old leader did not learn of the new term"
-    );
-    assert!(node.state.applied >= node.raw.raft.raft_log.committed);
-    let error = reply.try_recv().expect("the renewal finished").unwrap_err();
+    let error = sim.finish_old_renewal(old, reply).await.unwrap_err();
     assert!(error.error.contains("renewal cancelled"), "{}", error.error);
-    assert_eq!(node.lease_clock.deadline(77), old_deadline);
+    assert_eq!(sim.nodes[&old].lease_clock.deadline(77), old_deadline);
+    assert_eq!(sim.nodes[&old].metrics.late_renewals.get(), 1);
+}
+
+/// The new leader renews an inherited lease within the extension. Its deadline must not move
+/// earlier than the extension, which covers the renewal that the old leader finishes within the
+/// limit (Codex's reproduction on #328).
+#[tokio::test]
+async fn a_successor_renewal_keeps_the_extension_of_an_inherited_lease() {
+    let mut sim = Simulation::new(41).await;
+    sim.settle(5).await;
+    let old = sim.leader().unwrap();
+    let next = sim.follower(old);
+    sim.lease(LeaseCommand::Grant { id: 77, ttl: 60 }).await;
+    sim.settle(2).await;
+    let extend = sim.nodes[&old].promote_extend();
+
+    let (issued, old_reply) = sim.transfer_during_renewal(old, next, 77).await;
+    let node = sim.nodes.get_mut(&next).unwrap();
+    node.sync_lease_deadlines();
+    let inherited = node.lease_clock.deadline(77);
+    let (tx, mut reply) = oneshot::channel();
+    node.keep_alive(77, None, tx).unwrap();
+    sim.drive().await;
+    sim.deliver_all().await;
+    sim.drive().await;
+    reply.try_recv().expect("the new leader renewed").unwrap();
+    let renewed = sim.nodes[&next].lease_clock.deadline(77);
+    assert!(
+        renewed >= inherited,
+        "the renewal moved the deadline earlier"
+    );
+
+    tokio::time::sleep((issued + extend * 3 / 4).saturating_duration_since(Instant::now())).await;
+    sim.finish_old_renewal(old, old_reply).await.unwrap();
+    let promise = sim.nodes[&old].lease_clock.deadline(77);
+    assert!(
+        renewed >= promise,
+        "the new leader would expire an acknowledged lease early"
+    );
+}
+
+/// The new leader applies the Grant of the old term only after it took office. The old leader
+/// applied it and renews the lease within the limit, so the late Grant must get the extension
+/// (Codex's reproduction on #328).
+#[tokio::test]
+async fn a_grant_of_the_old_term_applied_after_election_gets_the_extension() {
+    let mut sim = Simulation::new(41).await;
+    sim.settle(5).await;
+    let old = sim.leader().unwrap();
+    let next = sim.follower(old);
+    sim.paused_apply_also = Some(next);
+    sim.lease(LeaseCommand::Grant { id: 77, ttl: 60 }).await;
+    sim.settle(2).await;
+    let ttl = Duration::from_secs(60);
+    let extend = sim.nodes[&old].promote_extend();
+
+    let (issued, old_reply) = sim.transfer_during_renewal(old, next, 77).await;
+    let node = sim.nodes.get_mut(&next).unwrap();
+    node.sync_lease_deadlines();
+    assert!(!node.state.leases.contains_key(&77));
+    let promoted = Instant::now();
+    sim.paused_apply_also = None;
+    sim.drive().await;
+    let node = &sim.nodes[&next];
+    assert!(node.state.leases.contains_key(&77));
+    let deadline = node.lease_clock.deadline(77);
+    assert!(deadline + Duration::from_millis(100) >= promoted + ttl + extend);
+
+    tokio::time::sleep((issued + extend * 3 / 4).saturating_duration_since(Instant::now())).await;
+    sim.finish_old_renewal(old, old_reply).await.unwrap();
+    let promise = sim.nodes[&old].lease_clock.deadline(77);
+    assert!(deadline >= promise, "the late Grant lost the extension");
 }

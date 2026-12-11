@@ -226,8 +226,20 @@ pub(super) enum Reply {
 }
 
 pub(super) enum AppliedLease {
-    Expire { id: i64, generation: u64 },
-    RenewedHere { term: u64 },
+    Expire {
+        id: i64,
+        generation: u64,
+    },
+    /// A Grant, or a KeepAlive through the log, that set the lease generation to `index`.
+    Refreshed {
+        id: i64,
+        index: u64,
+        term: u64,
+        ttl: i64,
+        grant: bool,
+        /// A KeepAlive that this member proposed, which counts as its renewal.
+        renewed_here: bool,
+    },
 }
 
 pub(super) struct AppliedCommand {
@@ -914,10 +926,25 @@ async fn apply_into(
                         id: *id,
                         generation: *generation,
                     }),
-                    (_, Ok(LeaseReply::KeepAlive(reply)))
-                        if *origin == header.member && reply.ttl > 0 =>
-                    {
-                        Some(AppliedLease::RenewedHere { term: entry.term })
+                    (LeaseCommand::Grant { .. }, Ok(LeaseReply::Grant(reply))) => {
+                        Some(AppliedLease::Refreshed {
+                            id: reply.id,
+                            index: entry.index,
+                            term: entry.term,
+                            ttl: reply.ttl,
+                            grant: true,
+                            renewed_here: false,
+                        })
+                    }
+                    (_, Ok(LeaseReply::KeepAlive(reply))) if reply.ttl > 0 => {
+                        Some(AppliedLease::Refreshed {
+                            id: reply.id,
+                            index: entry.index,
+                            term: entry.term,
+                            ttl: reply.ttl,
+                            grant: false,
+                            renewed_here: *origin == header.member,
+                        })
                     }
                     _ => None,
                 };

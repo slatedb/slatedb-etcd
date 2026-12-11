@@ -92,6 +92,9 @@ pub(crate) struct Member {
     pub failed_proposals: IntCounter,
     pub failed_read_indexes: IntCounter,
     pub renewed_leases: IntCounter,
+    /// Leader-local lease renewals cancelled because they would finish more than one election
+    /// timeout after their proof request.
+    pub late_renewals: IntCounter,
     pub refused_peer_stores: IntCounter,
     /// 1 while apply holds on corrupt stored data.
     pub apply_held: IntGauge,
@@ -168,6 +171,12 @@ impl Member {
                 &registry,
                 "etcd_debugging_lease_renewed_total",
                 "Successful lease renewals.",
+            )?,
+            late_renewals: counter(
+                &registry,
+                "slatedb_etcd_lease_renewals_cancelled_total",
+                "Lease renewals cancelled because they would finish more than one election \
+                 timeout after their leadership proof request.",
             )?,
             refused_peer_stores: counter(
                 &registry,

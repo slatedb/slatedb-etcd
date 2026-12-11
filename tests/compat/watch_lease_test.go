@@ -556,3 +556,100 @@ func TestWatchCatchupProgressAndFragmentation(t *testing.T) {
 	require.Equal(t, 120, count)
 	require.GreaterOrEqual(t, fragments, 2)
 }
+
+// leaseAfterTransfer is what a client sees right after a leadership transfer: a lease granted
+// before it, and a lease granted and renewed on the new leader.
+type leaseAfterTransfer struct {
+	freshGrant, freshKeepAlive, freshGranted, freshRemaining int64
+	inheritedGranted, inheritedRemaining                     int64
+}
+
+// observeLeaseTransfer grants a lease, moves the leadership to the next member, and then at once
+// grants a fresh lease, renews it once, and reads both leases' TimeToLive on the new leader.
+func observeLeaseTransfer(t *testing.T, addresses []string, auth bool) leaseAfterTransfer {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	config := clientv3.Config{DialTimeout: 3 * time.Second}
+	if auth {
+		admin := client(t, addresses)
+		_, err := admin.UserAdd(ctx, "root", "root")
+		require.NoError(t, err)
+		_, err = admin.UserGrantRole(ctx, "root", "root")
+		require.NoError(t, err)
+		_, err = admin.AuthEnable(ctx)
+		require.NoError(t, err)
+		config.Username, config.Password = "root", "root"
+	}
+	var members []*clientv3.Client
+	var ids []uint64
+	leader := -1
+	for i, addr := range addresses {
+		config.Endpoints = []string{addr}
+		api, err := clientv3.New(config)
+		require.NoError(t, err)
+		t.Cleanup(func() { api.Close() })
+		members = append(members, api)
+		status, err := api.Status(ctx, addr)
+		require.NoError(t, err)
+		ids = append(ids, status.Header.MemberId)
+		if status.Leader == status.Header.MemberId {
+			leader = i
+		}
+	}
+	require.GreaterOrEqual(t, leader, 0, "no leader")
+	next := (leader + 1) % len(members)
+	inherited, err := members[leader].Grant(ctx, 10)
+	require.NoError(t, err)
+	_, err = members[leader].MoveLeader(ctx, ids[next])
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		status, err := members[next].Status(ctx, addresses[next])
+		return err == nil && status.Leader == ids[next]
+	}, 10*time.Second, 10*time.Millisecond)
+
+	api := members[next]
+	fresh, err := api.Grant(ctx, 10)
+	require.NoError(t, err)
+	renewed, err := api.KeepAliveOnce(ctx, fresh.ID)
+	require.NoError(t, err)
+	freshTTL, err := api.TimeToLive(ctx, fresh.ID)
+	require.NoError(t, err)
+	inheritedTTL, err := api.TimeToLive(ctx, inherited.ID)
+	require.NoError(t, err)
+	return leaseAfterTransfer{
+		freshGrant: fresh.TTL, freshKeepAlive: renewed.TTL,
+		freshGranted: freshTTL.GrantedTTL, freshRemaining: freshTTL.TTL,
+		inheritedGranted: inheritedTTL.GrantedTTL, inheritedRemaining: inheritedTTL.TTL,
+	}
+}
+
+// TestLeaseTransferDifferential compares leases right after a leadership transfer with etcd. A new
+// leader extends a lease of the earlier term by its election timeout, but a lease that it grants
+// and renews itself gets its TTL, with Auth off (renewal in memory) and on (renewal in the log).
+func TestLeaseTransferDifferential(t *testing.T) {
+	// A 3 s election timeout makes the extension visible in the whole seconds of TimeToLive.
+	timing := []string{"--heartbeat-interval", "100", "--election-timeout", "3000"}
+	for _, mode := range []string{"noAuth", "auth"} {
+		t.Run(mode, func(t *testing.T) {
+			auth := mode == "auth"
+			cluster := newCluster(t, timing...)
+			cluster.leader()
+			actual := observeLeaseTransfer(t, cluster.addresses, auth)
+			refs, _ := referenceProcesses(t, 3, timing...)
+			expected := observeLeaseTransfer(t, refs, auth)
+			t.Logf("service %+v; etcd %+v", actual, expected)
+			for _, observed := range []leaseAfterTransfer{actual, expected} {
+				require.Equal(t, int64(10), observed.freshGrant)
+				require.Equal(t, int64(10), observed.freshKeepAlive)
+				require.Equal(t, int64(10), observed.freshGranted)
+				require.Equal(t, int64(10), observed.inheritedGranted)
+				// Both read the leases within the extension of the new leader.
+				require.LessOrEqual(t, observed.freshRemaining, int64(10))
+				require.Greater(t, observed.inheritedRemaining, int64(10))
+			}
+			require.InDelta(t, expected.freshRemaining, actual.freshRemaining, 1)
+			require.InDelta(t, expected.inheritedRemaining, actual.inheritedRemaining, 1)
+		})
+	}
+}

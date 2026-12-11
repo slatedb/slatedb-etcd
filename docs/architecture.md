@@ -733,15 +733,20 @@ Followers do not expire leases from their local clocks. SlateDB TTL does not con
 The minimum TTL is etcd's `minTTL`, 1.5 election timeouts in whole ticks rounded up to seconds,
 but never below two seconds. The proposer raises a shorter grant, so apply does not depend on a
 member's flags; a leader renews a shorter stored lease for the minimum. A new leader gives each
-surviving lease its full granted TTL plus one election timeout, as etcd's Promote does: one second
-by default.
+surviving lease its full granted TTL plus one election timeout from its first deadline build, as
+etcd's Promote does: one second by default. A Grant or KeepAlive entry of an earlier term that it
+applies later gets the same deadline, and a renewal never moves a deadline earlier. A lease granted
+in the leader's own term gets its TTL, as in etcd.
 Local renewals are lost on leader change. The service does not checkpoint remaining TTL.
 A renewal is cancelled if it would finish more than that extension after the leader asked for its
-proof.
-The old leader therefore cannot promise a deadline later than the one the next leader sets: the
-next leader wins a vote from a member that acknowledged the proof, so it takes office after the
-proof request.
+proof; `slatedb_etcd_lease_renewals_cancelled_total` counts them.
+The old leader therefore cannot promise an in-memory renewal later than the deadline the next
+leader sets: the next leader wins a vote from a member that acknowledged the proof, so it takes
+office after the proof request.
 This order holds for a leadership transfer too, whose vote skips the leader lease of check_quorum.
+A Grant, or a KeepAlive through the log when Auth is on, is acknowledged when the old leader
+applies it. A cut-off old leader that applies late can acknowledge past the new deadline; etcd has
+the same limit.
 Repeated leader changes can extend a lease's lifetime.
 Loss of quorum delays deletion until a majority can commit it. Clients must not treat TTL as a
 maximum lifetime or use lease expiry alone to fence external writes.
