@@ -1,10 +1,13 @@
 """Check the test selection of check-compat.py."""
 
+from contextlib import nullcontext
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "check_compat", Path(__file__).with_name("check-compat.py"))
@@ -50,6 +53,47 @@ class TaggedOnly(unittest.TestCase):
             module(root, {"a_test.go": UNTAGGED.format("fixture", "TestShared"),
                           "cmd/tool/b_test.go": UNTAGGED.format("tool", "TestShared")})
             self.assertEqual(compat.untagged_skip(root, "upstream"), "^(TestShared)$")
+
+
+class FocusedRun(unittest.TestCase):
+    def run_cases(self, pattern):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            suite = root / "tests/compat"
+            suite.mkdir(parents=True)
+            module(suite, {
+                "a_test.go": UNTAGGED.format("fixture", "TestParent").replace(
+                    "{}", '{ t.Run("child", func(t *testing.T) {}) }'),
+                "other/b_test.go": UNTAGGED.format("other", "TestOther"),
+            })
+            output = root / "report.json"
+            args = ["check-compat.py", "--run", pattern, "--binary", str(suite / "go.mod"),
+                    "--output", str(output)]
+            with patch.object(compat, "__file__", str(root / "scripts/check-compat.py")), \
+                    patch.object(compat, "shared_store", return_value=nullcontext()), \
+                    patch.object(sys, "argv", args), self.assertRaises(SystemExit) as exit_code:
+                compat.main()
+            return exit_code.exception.code, json.loads(output.read_text())
+
+    def test_missing_child_does_not_pass_with_its_parent(self):
+        code, report = self.run_cases("^TestParent$/^missing$")
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["complete"])
+        self.assertIn("--run", report["error"])
+        self.assertEqual(report["tests"], [])
+        self.assertEqual(report["leaf_counts"], {})
+
+    def test_other_package_without_a_match_is_ok(self):
+        code, report = self.run_cases("^TestParent$/^child$")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["leaf_counts"], {"pass": 1})
+
+    def test_no_matching_parent_fails(self):
+        code, report = self.run_cases("^TestMissing$")
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
 
 
 if __name__ == "__main__":
