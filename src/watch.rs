@@ -529,3 +529,6 @@ pub(crate) async fn read(
     }
     Ok(page)
 }
+
+#[cfg(test)]
+mod feed_tests;
