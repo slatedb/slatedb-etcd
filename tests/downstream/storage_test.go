@@ -311,7 +311,7 @@ func storageCases() []storageCase {
 			storagetesting.RunTestWatchFromZero(e.ctx, t, s, compactStorage(s, e.api))
 		}},
 		etcd3Case("WatchFromNoneZero", storagetesting.RunTestWatchFromNonZero),
-		etcd3Case("DelayedWatchDelivery", storagetesting.RunTestDelayedWatchDelivery),
+		etcd3Case("DelayedWatchDelivery", delayedWatchDelivery),
 		{name: "etcd3/WatchError", run: func(t *testing.T, e *env) {
 			storagetesting.RunTestWatchError(e.ctx, t, e.etcd3(t))
 		}},
@@ -432,7 +432,7 @@ func storageCases() []storageCase {
 		cacherCase("Watch", storagetesting.RunTestWatch),
 		cacherCase("DeleteTriggerWatch", storagetesting.RunTestDeleteTriggerWatch),
 		cacherCase("WatchFromNonZero", storagetesting.RunTestWatchFromNonZero),
-		cacherCase("DelayedWatchDelivery", storagetesting.RunTestDelayedWatchDelivery),
+		cacherCase("DelayedWatchDelivery", delayedWatchDelivery),
 		cacherCase("WatcherTimeout", storagetesting.RunTestWatcherTimeout),
 		cacherCase("WatchDeleteEventObjectHaveLatestRV", storagetesting.RunTestWatchDeleteEventObjectHaveLatestRV),
 		cacherCase("WatchInitializationSignal", storagetesting.RunTestWatchInitializationSignal),
