@@ -134,7 +134,7 @@ async fn sources(cluster: &Cluster) -> usize {
 
 /// Put `count` keys with `prefix` on the leader. Return the keys and the last revision.
 ///
-/// Each value is 4 KiB, so the keys span many SST blocks and a full read fetches SSTs.
+/// The 16 KiB values span many SST blocks.
 async fn put_keys(cluster: &Cluster, prefix: &str, count: usize) -> (Vec<String>, i64) {
     let leader = cluster.leader().await;
     let mut kv = KvClient::new(channel(cluster.member(leader)).await);
@@ -203,8 +203,6 @@ fn no_data_fault(status: &Value) {
 /// correct clock leads again.
 async fn skewed_takeover(ahead_ms: i64) {
     let cluster = Cluster::start(|config| {
-        // Every SST read goes to the object store, so the slow follower read really waits.
-        config.state_cache.block_bytes = 1;
         config.state_cache.disk_bytes = 0;
         // The writers run only the compaction that the test submits. A compaction of their own
         // could merge the setup SSTs before the test reads the manifest.
@@ -232,8 +230,18 @@ async fn skewed_takeover(ahead_ms: i64) {
     }
     let setup: Vec<String> = expected.clone();
 
-    // The follower's base holds every setup key, so its read must fetch SSTs.
-    written_and_covered(&cluster, first, revision, healthy).await;
+    // A follower warms current rows before it adopts a base. Read the setup revision
+    // from history instead. Overwrite one key so the old value must come from the SST.
+    let mut kv = KvClient::new(channel(cluster.member(first)).await);
+    let changed = kv
+        .put(put(&setup[0], "changed"))
+        .await
+        .unwrap()
+        .into_inner();
+    let latest = changed.header.unwrap().revision;
+    assert!(latest > revision);
+    written_and_covered(&cluster, first, latest, healthy).await;
+    revision_reaches(&cluster, healthy, latest).await;
 
     // A compaction runs on the first writer and holds at its first SST read until after the
     // takeover and the first GC.
@@ -256,7 +264,7 @@ async fn skewed_takeover(ahead_ms: i64) {
     .await;
 
     // A follower read holds at its first SST read until both transfers and GCs end.
-    let read = held_read(&cluster, healthy, &setup).await;
+    let read = held_read(&cluster, healthy, revision).await;
 
     // The fast member leads and writes while the compaction runs.
     assert_eq!(
@@ -268,8 +276,8 @@ async fn skewed_takeover(ahead_ms: i64) {
     move_leader(&cluster, first, fast).await;
     // The new writer's compactor takes over the jobs of the old writer.
     let taken = job_status(&cluster, &job).await;
-    let (keys, _) = put_keys(&cluster, "c", 20).await;
-    expected.extend(keys);
+    let (later, _) = put_keys(&cluster, "c", 20).await;
+    expected.extend(later);
     publishes(&cluster, fast).await;
     let ahead = writer_clock(&cluster).await.0;
 
@@ -347,6 +355,14 @@ async fn skewed_takeover(ahead_ms: i64) {
     .await;
     expected.sort();
     all_keys_everywhere(&cluster, healthy, &expected).await;
+    // The held read saw the old value. The latest read must see the overwrite.
+    for id in 1..=3 {
+        let rows = keys(cluster.member(id), true).await;
+        assert!(
+            rows.iter().any(|(k, v)| k == &setup[0] && v == "changed"),
+            "member {id}"
+        );
+    }
     for id in 1..=3 {
         no_data_fault(&status(cluster.member(id)).await);
     }
@@ -379,44 +395,41 @@ fn drain(faults: &crate::object::faults::FaultStore) {
     }) {}
 }
 
-/// A serializable read of every key on `member` that holds at its first SST read. A read that a
-/// warmed base serves with no SST read must return `setup`, and the test reads again.
+/// Hold the historical range at its first SST read until both garbage collections finish.
 async fn held_read(
     cluster: &Cluster,
     member: u64,
-    setup: &[String],
+    revision: i64,
 ) -> tokio::task::JoinHandle<Result<Vec<crate::proto::mvccpb::KeyValue>, tonic::Status>> {
     let faults = cluster.fault(member);
+    drain(faults);
     faults.set(HOLD_SST_GET);
-    for _ in 0..5 {
-        drain(faults);
-        let mut kv = KvClient::new(channel(cluster.member(member)).await);
-        let mut read = tokio::spawn(async move {
-            let request = crate::proto::etcdserverpb::RangeRequest {
-                key: b"k".to_vec(),
-                range_end: b"l".to_vec(),
-                serializable: true,
-                ..Default::default()
-            };
-            kv.range(request).await.map(|reply| reply.into_inner().kvs)
-        });
-        tokio::select! {
-            permit = faults.entered.acquire() => {
-                permit.unwrap().forget();
-                return read;
-            }
-            served = &mut read => {
-                let kvs = served.unwrap().expect("the follower read failed");
-                assert_eq!(rows(kvs), want(setup), "a follower read returned other rows");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(120)) => {
-                faults.set(0);
-                panic!("the follower read neither ended nor reached an SST");
-            }
+    let mut kv = KvClient::new(channel(cluster.member(member)).await);
+    let mut read = tokio::spawn(async move {
+        let request = crate::proto::etcdserverpb::RangeRequest {
+            key: b"k".to_vec(),
+            range_end: b"l".to_vec(),
+            revision,
+            serializable: true,
+            ..Default::default()
+        };
+        kv.range(request).await.map(|reply| reply.into_inner().kvs)
+    });
+    tokio::select! {
+        permit = faults.entered.acquire() => {
+            permit.unwrap().forget();
+            read
+        }
+        served = &mut read => {
+            faults.set(0);
+            served.unwrap().expect("the follower read failed");
+            panic!("the historical read did not reach an SST");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(120)) => {
+            faults.set(0);
+            panic!("the follower read neither ended nor reached an SST");
         }
     }
-    faults.set(0);
-    panic!("no follower read reached an SST in five tries");
 }
 
 /// The keys and values of `kvs`.
