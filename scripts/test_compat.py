@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -64,15 +65,19 @@ class FocusedRun(unittest.TestCase):
             module(suite, {
                 "a_test.go": UNTAGGED.format("fixture", "TestParent").replace(
                     "{}", '{ t.Run("child", func(t *testing.T) {}) }'),
-                "other/b_test.go": UNTAGGED.format("other", "TestOther"),
+                "other/b_test.go": UNTAGGED.format("other", "TestOther").replace(
+                    "{}", '{ t.Fatal("fixture failure") }'),
             })
             output = root / "report.json"
             args = ["check-compat.py", "--run", pattern, "--binary", str(suite / "go.mod"),
                     "--output", str(output)]
             with patch.object(compat, "__file__", str(root / "scripts/check-compat.py")), \
                     patch.object(compat, "shared_store", return_value=nullcontext()), \
-                    patch.object(sys, "argv", args), self.assertRaises(SystemExit) as exit_code:
+                    patch.object(sys, "argv", args), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    self.assertRaises(SystemExit) as exit_code:
                 compat.main()
+            self.console = out.getvalue()
             return exit_code.exception.code, json.loads(output.read_text())
 
     def test_missing_child_does_not_pass_with_its_parent(self):
@@ -81,6 +86,9 @@ class FocusedRun(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertFalse(report["complete"])
         self.assertIn("--run", report["error"])
+        self.assertIn(report["error"], self.console)
+        self.assertNotIn("pass TestParent", self.console)
+        self.assertNotIn("=== RUN", self.console)
         self.assertEqual(report["tests"], [])
         self.assertEqual(report["leaf_counts"], {})
 
@@ -88,7 +96,15 @@ class FocusedRun(unittest.TestCase):
         code, report = self.run_cases("^TestParent$/^child$")
         self.assertEqual(code, 0)
         self.assertTrue(report["complete"])
+        self.assertIn("pass TestParent", self.console)
         self.assertEqual(report["leaf_counts"], {"pass": 1})
+
+    def test_failure_keeps_its_diagnostics(self):
+        code, report = self.run_cases("^TestOther$")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["leaf_counts"], {"fail": 1})
+        self.assertIn("fixture failure", self.console)
+        self.assertIn("fixture failure", str(report["tests"][0]["details"]))
 
     def test_no_matching_parent_fails(self):
         code, report = self.run_cases("^TestMissing$")

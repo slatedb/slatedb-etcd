@@ -120,7 +120,7 @@ def main():
                 if event["Action"] != "pass":
                     result["details"] = messages.get(name, [])
                 results.append((package, result))
-                if "/" not in name or event["Action"] != "pass":
+                if event["Action"] != "pass" or (not args.run and "/" not in name):
                     print(event["Action"], name, flush=True)
         process.stdout.close()
         code = process.wait()
@@ -128,6 +128,11 @@ def main():
         result for package, result in results
         if package not in empty_packages or result["result"] != "pass"
     ]
+    # For a focused run, show a parent pass only after checking the package warning.
+    if args.run:
+        for test in report["tests"]:
+            if test["result"] == "pass" and "/" not in test["name"]:
+                print("pass", test["name"])
     log.write_text("".join(output))
     counts = Counter(test["result"] for test in report["tests"])
     report["counts"] = dict(counts)
@@ -140,10 +145,11 @@ def main():
     if code == 0 and not report["passed"]:
         report["error"] = "No matching test passed. Check --run and --tags."
         print(report["error"])
+        print("Go log:", log)
     report["complete"] = report["passed"] and counts["skip"] == 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_report(args.output, report)
-    if not report["passed"]:
+    if code != 0:
         print("".join(output))
     print("Report:", args.output)
     raise SystemExit(0 if report["passed"] else 1)
