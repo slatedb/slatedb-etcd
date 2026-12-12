@@ -7,11 +7,22 @@ Ask questions in [Discussions](https://github.com/slatedb/slatedb-etcd/discussio
 
 ## Your first pull request
 
-1. Pick an issue labelled `good first issue` or `help wanted`. Comment on it to take it.
-   The [roadmap](ROADMAP.md) lists larger work.
-2. Install the [prerequisites](docs/getting-started.md#prerequisites), fork the repository, and
-   create a topic branch.
-3. Make the change and add a test for it. Run these three checks:
+1. Pick a [good first issue][first] or a [help wanted issue][help].
+   Check the comments and open pull requests. Comment on the issue to take it.
+   The [roadmap](ROADMAP.md) lists larger projects.
+2. Fork the repository and clone your fork. Create a topic branch from the latest main.
+   Install the [build tools](docs/getting-started.md#prerequisites).
+3. Run one test before you edit the code. This example needs no Go toolchain or object store.
+
+   ```sh
+   scripts/cargo.sh test --locked --lib grpc::watch::tests::lagged_feed_falls_back_to_storage
+   ```
+
+   Check for `1 passed`. Cargo can return success when a filter matches zero tests.
+   To find another test, run `scripts/cargo.sh test --locked --lib -- --list`.
+4. Add a regression test. For a bug, verify that it fails before the fix and passes after it.
+   Run the [checks for your change](#find-the-test-for-a-change).
+5. For Rust changes, run the checks below. The library suite includes long outage tests.
 
    ```sh
    scripts/cargo.sh fmt --check
@@ -19,33 +30,63 @@ Ask questions in [Discussions](https://github.com/slatedb/slatedb-etcd/discussio
    scripts/cargo.sh test --locked --lib
    ```
 
-   The integration tests need an object store. The fixture starts RustFS for one command:
+6. Review `git status --short` and `git diff --check`. Commit with `git commit --signoff`.
+   Push your branch. In the [pull request](.github/pull_request_template.md), link the issue.
+   State what changed, which checks passed and what you could not test.
 
-   ```sh
-   python3 scripts/rustfs_fixture.py -- \
-     scripts/cargo.sh test --locked --test shared_state one_voter_serves_the_workload
-   ```
-
-4. Commit with `git commit --signoff`, push, and open a pull request with the template.
+[first]: https://github.com/slatedb/slatedb-etcd/labels/good%20first%20issue
+[help]: https://github.com/slatedb/slatedb-etcd/labels/help%20wanted
 
 ## Find the test for a change
 
-- **MVCC, Lease, Watch, Auth, or codec logic in `src/`:** `#[cfg(test)]` modules in the same
-  file. Run `scripts/cargo.sh test --locked --lib <name>`.
-- **Raft, log, apply, or read scheduling in `src/node/`:** unit tests and the simulation in
-  `src/node/dst.rs`. Run `python3 scripts/check-dst.py --seeds 1,2,42`.
-- **Shared state, checkpoints, or S3 in `src/state/` and `src/object/`:** `tests/shared_state.rs`
-  and `tests/recovery.rs`. Run them with the RustFS fixture command above.
-- **etcd behavior that a client sees:** Go tests in `tests/compat/`.
-  Run `python3 scripts/check-compat.py --run '^TestName$'`.
-- **Kubernetes or CoreDNS behavior:** `tests/downstream/`.
-  Run `python3 scripts/check-compat.py --suite downstream`.
+Run commands from the repository root. The examples keep local reports under `tmp/`.
+[Module ownership](docs/modules.md) lists the code for each part of the service.
 
-Go process tests need a release build: `scripts/cargo.sh build --locked --release`.
-[docs/modules.md](docs/modules.md) maps each module to its responsibility.
+| Change | Start here |
+| --- | --- |
+| Documentation and local links | `python3 scripts/check-public.py` |
+| Compatibility runner | `python3 scripts/test_compat.py` |
+| MVCC, leases, Watch, Auth, codecs | Run the library test for the module, as in step 3. |
+| Raft, log, apply or read scheduling | Run the library tests and replay a simulation seed. |
+| Shared state, checkpoints or S3 | Run `shared_state` or `recovery` with RustFS. |
+| etcd client behavior | Compare with the reference server in `tests/compat/`. |
+| Kubernetes or CoreDNS | Run the affected case in `tests/downstream/`. |
 
-CI runs the full set of checks below on each pull request. You do not need to run all of them
-before your first pull request. A maintainer helps when a check fails.
+### Replay a simulation seed
+
+```sh
+python3 scripts/check-dst.py --seeds 1,2,42 --output tmp/dst.json
+```
+
+To repeat seed 42, use `--seeds 42`. The runner compares two runs.
+Check the trace in `target/dst/shared-seed-42.json` and the report in `tmp/dst.json`.
+
+### Run one integration test
+
+The fixture downloads and verifies RustFS on first use. It runs a temporary server for the
+command. Use an empty test environment. The fixture can reuse a configured store.
+
+```sh
+python3 scripts/rustfs_fixture.py -- \
+  scripts/cargo.sh test --locked --test shared_state one_voter_serves_the_workload
+```
+
+### Compare client behavior
+
+Use Go 1.25 or later for both suites. Build the release binary once per code change.
+The runner starts RustFS. Use a separate output name for each run.
+
+```sh
+scripts/cargo.sh build --locked --release
+python3 scripts/check-compat.py --run '^TestDifferentialWatch$' --output tmp/watch.json
+python3 scripts/check-compat.py --suite downstream --output tmp/delivery.json \
+  --run '^TestKubernetesStorage$/^(service|etcd)$/^cacher$/^DelayedWatchDelivery$'
+```
+
+Check the names and `leaf_counts` in the report. The downstream command must run the cacher case
+on both backends. A parent test can pass without the requested subtest.
+For the raw events, see `tmp/test-results/delivery.jsonl`. Remove private data before sharing.
+See the [test guide](tests/README.md) for the CI checks and longer runs.
 
 ## Repository layout
 
@@ -74,7 +115,7 @@ Put local test outputs under `tmp/`; promote only reviewed summaries into `resul
 ```sh
 scripts/cargo.sh fmt --check
 scripts/cargo.sh clippy --locked --all-targets -- -D warnings
-scripts/cargo.sh test --locked
+python3 scripts/rustfs_fixture.py -- scripts/cargo.sh test --locked
 python3 scripts/check-public.py
 python3 scripts/test_history.py
 python3 scripts/check-history.py --range origin/main..HEAD

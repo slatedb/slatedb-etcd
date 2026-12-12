@@ -1,17 +1,19 @@
 # Test commands
 
-Build the release binary first. Tests use the actual service and official etcd v3.6.5 client.
+For a focused check, start with the [contributor guide](../CONTRIBUTING.md).
+Build the release binary for the process tests.
+Tests use the actual service and official etcd v3.6.5 client.
 Go 1.25, Rust 1.91.1, and a protobuf compiler are required.
 Jepsen also needs Java 17 or later and Leiningen.
 
 ```sh
 scripts/cargo.sh build --locked --release
-scripts/cargo.sh test --locked
-python3 scripts/check-compat.py
-python3 scripts/check-compat.py --tags upstream --output results/etcd-upstream.json
-python3 scripts/harness.py test --output results/etcd-core-fault-tests.json
+python3 scripts/rustfs_fixture.py -- scripts/cargo.sh test --locked
+python3 scripts/check-compat.py --output tmp/compat.json
+python3 scripts/check-compat.py --tags upstream --output tmp/upstream.json
+python3 scripts/harness.py test --output tmp/core-fault-tests.json
 python3 scripts/check-jepsen.py --self-test
-python3 scripts/check-robustness.py --jepsen
+python3 scripts/check-robustness.py --jepsen --output tmp/robustness.json
 ```
 
 The last command runs seeds 1 to 4.
@@ -86,7 +88,7 @@ The CI workflow pins Leiningen 2.11.2 and verifies its SHA-256.
 ## Deterministic event schedules
 
 ```sh
-python3 scripts/check-dst.py --seeds 1,2,3
+python3 scripts/check-dst.py --seeds 1,2,3 --output tmp/dst.json
 ```
 
 See the [Raft Engine fixes](../docs/dependencies.md#raft-engine-fixes) for dependency regressions.

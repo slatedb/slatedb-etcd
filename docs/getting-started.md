@@ -11,11 +11,12 @@ Use empty data directories for a new cluster. Keep data directories when restart
 - Rust 1.91.1, selected by `rust-toolchain.toml`.
 - A protobuf compiler compatible with the build. CI uses Ubuntu's protobuf-compiler package.
 - Python 3.9 or later for the test drivers; no extra Python packages are needed.
-- Go 1.24 or later for client tests. CI uses Go 1.25.
+- Go 1.24 or later for `tests/compat`. Use Go 1.25 or later for `tests/downstream`.
 - Java 17 or later and Leiningen for Jepsen. These are not needed to run the service.
 
 On Ubuntu, install `build-essential`, `pkg-config`, and `protobuf-compiler`.
 On macOS, install the Xcode command line tools and Protobuf with `brew install protobuf`.
+For the first Rust library test, you can omit Go, Java and Leiningen.
 Set `PROTOC` to use a compiler at a different path.
 
 ## Dependency versions
