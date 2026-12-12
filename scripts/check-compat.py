@@ -100,6 +100,7 @@ def main():
         )
         output = []
         messages = {}
+        results, empty_packages = [], set()
         for line in process.stdout:
             output.append(line)
             try:
@@ -108,16 +109,30 @@ def main():
                 print(line, end="")
                 continue
             name = event.get("Test")
+            # Go can pass the parents of a missing subtest. It then warns for that package.
+            package = event.get("Package")
+            if not name and event.get("Output", "").strip() == "testing: warning: no tests to run":
+                empty_packages.add(package)
             if name and event.get("Output"):
                 messages.setdefault(name, []).append(event["Output"].strip())
             if event.get("Action") in ("pass", "fail", "skip") and event.get("Test"):
                 result = {"name": name, "result": event["Action"], "seconds": event.get("Elapsed")}
                 if event["Action"] != "pass":
                     result["details"] = messages.get(name, [])
-                report["tests"].append(result)
-                if "/" not in event["Test"] or event["Action"] != "pass":
-                    print(event["Action"], event["Test"], flush=True)
+                results.append((package, result))
+                if event["Action"] != "pass" or (not args.run and "/" not in name):
+                    print(event["Action"], name, flush=True)
+        process.stdout.close()
         code = process.wait()
+    report["tests"] = [
+        result for package, result in results
+        if package not in empty_packages or result["result"] != "pass"
+    ]
+    # For a focused run, show a parent pass only after checking the package warning.
+    if args.run:
+        for test in report["tests"]:
+            if test["result"] == "pass" and "/" not in test["name"]:
+                print("pass", test["name"])
     log.write_text("".join(output))
     counts = Counter(test["result"] for test in report["tests"])
     report["counts"] = dict(counts)
@@ -127,10 +142,14 @@ def main():
         if not any(name.startswith(test["name"] + "/") for name in names)
     ))
     report["passed"] = code == 0 and counts["pass"] > 0
+    if code == 0 and not report["passed"]:
+        report["error"] = "No matching test passed. Check --run and --tags."
+        print(report["error"])
+        print("Go log:", log)
     report["complete"] = report["passed"] and counts["skip"] == 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_report(args.output, report)
-    if not report["passed"]:
+    if code != 0:
         print("".join(output))
     print("Report:", args.output)
     raise SystemExit(0 if report["passed"] else 1)
