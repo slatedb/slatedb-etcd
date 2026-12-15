@@ -3140,6 +3140,7 @@ dependencies = [
  "prost-types",
  "raft",
  "raft-engine",
+ "rand 0.9.5",
  "rcgen",
  "reqwest",
  "serde",

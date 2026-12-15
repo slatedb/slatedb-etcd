@@ -108,6 +108,12 @@ intervals and at most 50 s, and the election timeout counts whole ticks, rounded
 heartbeat near the round-trip time between members and the election timeout to about ten
 heartbeats.
 
+Each member ticks Raft on a fixed schedule that starts at a random point within one tick. A late
+tick does not move later ticks, and a member that stalls drops the ticks it missed, as with etcd's
+Go ticker. Raft counts the election timeout in whole ticks. Two followers that tick at the same
+instant and draw the same timeout campaign together and split the vote. The random start keeps
+members that start together from ticking together.
+
 Give every member the same values. The lease extension of a new leader must cover a renewal that
 the old leader finished late, and each member derives both from its own flags. While members
 differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer

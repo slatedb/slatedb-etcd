@@ -27,6 +27,8 @@ humantime = "2"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 clap = { version = "4", features = ["derive"] }
 raft = { git = "https://github.com/tikv/raft-rs", rev = "b7a2521ac2", default-features = false, features = ["prost-codec"] }
+# Already in the tree through raft, which draws the randomized election timeout with it.
+rand = "0.9"
 raft-engine = { git = "https://github.com/tikv/raft-engine", rev = "32b68d36ca", default-features = false, features = ["prost-codec"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
