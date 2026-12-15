@@ -847,8 +847,7 @@ impl Node {
         self.drive_ready().await?;
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut raft_ticks = tokio::time::interval(self.options.raft_timing.tick());
-        raft_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut raft_ticks = self.options.raft_timing.ticker();
         let mut old_role = (
             self.raw.raft.state,
             self.raw.raft.term,

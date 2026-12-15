@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use anyhow::{ensure, Result};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 /// etcd's default `--heartbeat-interval`, in milliseconds.
 pub const DEFAULT_HEARTBEAT_MS: u64 = 100;
@@ -64,6 +65,20 @@ impl RaftTiming {
         Duration::from_millis(self.heartbeat_ms)
     }
 
+    /// The timer that ticks Raft, as the `time.Ticker` of etcd's `raftNode`
+    /// (server/etcdserver/raft.go). The first tick comes after a random part of one tick.
+    ///
+    /// Raft draws each randomized election timeout as a whole number of ticks, from
+    /// `[election, 2 * election)`. Two followers whose ticks come at the same instant thus time
+    /// out at the same instant when they draw the same value. Both campaign in one term and split
+    /// the vote, and the next try comes one more timeout later. Members whose run loops start
+    /// together would tick together for their whole life. The random start prevents this.
+    pub(super) fn ticker(&self) -> Interval {
+        let tick = self.tick();
+        let offset = Duration::from_nanos(rand::random_range(0..tick.as_nanos() as u64));
+        ticker(Instant::now() + offset, tick)
+    }
+
     /// The election timeout in ticks, rounded down as etcd's `ElectionTicks`. At least five.
     pub fn election_ticks(&self) -> usize {
         (self.election_ms / self.heartbeat_ms) as usize
@@ -78,6 +93,18 @@ impl RaftTiming {
         let ms = (3 * self.election_ticks() as u64 / 2) * self.heartbeat_ms;
         (ms.div_ceil(1000) as i64).max(2)
     }
+}
+
+/// A timer with ticks at `start + k * period`. A tick that the run loop takes late does not move
+/// the later ticks, and the ticks that it misses meanwhile are dropped, as with Go's
+/// `time.Ticker`. So the phase of the random start stays. `MissedTickBehavior::Delay` would
+/// restart the period at each late tick, and members that stall together would then tick
+/// together. `Burst` would give the missed ticks at once, and these could end an election timer
+/// or the check-quorum of a leader early.
+fn ticker(start: Instant, period: Duration) -> Interval {
+    let mut ticks = tokio::time::interval_at(start, period);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticks
 }
 
 #[cfg(test)]
@@ -138,5 +165,54 @@ mod tests {
         }
         RaftTiming::new(100, 500).unwrap();
         RaftTiming::new(100, 50_000).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticks_keep_their_phase_after_a_late_tick() {
+        let period = Duration::from_millis(500);
+        let start = Instant::now() + Duration::from_millis(170);
+        let mut ticks = ticker(start, period);
+        assert_eq!(ticks.tick().await, start);
+        assert_eq!(Instant::now(), start);
+        assert_eq!(ticks.tick().await, start + period);
+
+        // The loop is busy for 200 ms over the third tick, as when it handles a heartbeat.
+        tokio::time::advance(period + Duration::from_millis(200)).await;
+        assert_eq!(ticks.tick().await, start + 2 * period);
+        assert_eq!(
+            Instant::now(),
+            start + 2 * period + Duration::from_millis(200)
+        );
+        // The next tick comes on the grid, 300 ms after the late one, not 500 ms.
+        assert_eq!(ticks.tick().await, start + 3 * period);
+        assert_eq!(Instant::now(), start + 3 * period);
+
+        // A stall of 2.2 periods misses two ticks. The loop gets one late tick, and the next one
+        // comes on the grid again, so Raft sees no burst of ticks.
+        tokio::time::advance(Duration::from_millis(2 * 500 + 200)).await;
+        let late = Instant::now();
+        assert_eq!(late, start + 5 * period + Duration::from_millis(200));
+        assert_eq!(ticks.tick().await, start + 4 * period);
+        assert_eq!(Instant::now(), late);
+        assert_eq!(ticks.tick().await, start + 6 * period);
+        assert_eq!(Instant::now(), start + 6 * period);
+        assert_eq!(ticks.tick().await, start + 7 * period);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_tick_comes_within_one_tick() {
+        let timing = RaftTiming::new(500, 3000).unwrap();
+        let mut starts = std::collections::BTreeSet::new();
+        for _ in 0..32 {
+            let created = Instant::now();
+            let mut ticks = timing.ticker();
+            assert_eq!(ticks.missed_tick_behavior(), MissedTickBehavior::Skip);
+            let first = ticks.tick().await;
+            assert!(first - created < timing.tick(), "{:?}", first - created);
+            assert_eq!(ticks.tick().await, first + timing.tick());
+            starts.insert(first - created);
+        }
+        // 32 draws from 500 ms of nanoseconds are all different, unless the start is fixed.
+        assert!(starts.len() > 1);
     }
 }
