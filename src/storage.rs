@@ -88,40 +88,47 @@ pub struct LogReader {
 
 impl LogReader {
     /// Return the entries in `[low, high)`. A missing entry is an error.
-    pub fn entries(&self, low: u64, high: u64) -> Result<Vec<Entry>> {
-        let mut entries = vec![];
-        self.engine
-            .fetch_entries_to_with::<EntryCodec, ProstCodec>(
+    ///
+    /// The read is sync file I/O, and it shares the engine's locks with the log thread. It runs
+    /// on the blocking pool, so the async worker of the caller stays free.
+    pub async fn entries(&self, low: u64, high: u64) -> Result<Vec<Entry>> {
+        let engine = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || {
+            let mut entries = vec![];
+            engine.fetch_entries_to_with::<EntryCodec, ProstCodec>(
                 GROUP,
                 low,
                 high,
                 None,
                 &mut entries,
             )?;
-        ensure!(
-            entries.len() as u64 == high - low,
-            "the log has no entries in [{low}, {high})"
-        );
-        Ok(entries)
+            ensure!(
+                entries.len() as u64 == high - low,
+                "the log has no entries in [{low}, {high})"
+            );
+            Ok(entries)
+        })
+        .await?
     }
 
-    /// Return the term at `index`: the term of its entry, or of the snapshot record there.
-    pub fn term(&self, index: u64) -> Result<u64> {
-        if let Some(entry) = self
-            .engine
-            .get_entry_with::<EntryCodec, ProstCodec>(GROUP, index)?
-        {
-            return Ok(entry.term);
-        }
-        let record = self
-            .engine
-            .get_value::<Snapshot, ProstCodec>(GROUP, SNAPSHOT)?
-            .unwrap_or_default();
-        ensure!(
-            record.get_metadata().index == index,
-            "the log has no term at {index}"
-        );
-        Ok(record.get_metadata().term)
+    /// Return the term at `index`: the term of its entry, or of the snapshot record there. It
+    /// reads on the blocking pool, like `entries`.
+    pub async fn term(&self, index: u64) -> Result<u64> {
+        let engine = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || {
+            if let Some(entry) = engine.get_entry_with::<EntryCodec, ProstCodec>(GROUP, index)? {
+                return Ok(entry.term);
+            }
+            let record = engine
+                .get_value::<Snapshot, ProstCodec>(GROUP, SNAPSHOT)?
+                .unwrap_or_default();
+            ensure!(
+                record.get_metadata().index == index,
+                "the log has no term at {index}"
+            );
+            Ok(record.get_metadata().term)
+        })
+        .await?
     }
 }
 
@@ -577,6 +584,36 @@ impl Storage for RaftStorage {
             return Err(StorageError::SnapshotTemporarilyUnavailable.into());
         }
         Ok(self.snapshot.clone())
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    /// Log reads of rebase run on the blocking pool: the first poll of a long read returns
+    /// before the read ends, so the worker can run other tasks meanwhile.
+    #[tokio::test]
+    async fn a_log_read_leaves_the_worker_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RaftStorage::open(dir.path(), 1, "test", vec![1]).unwrap();
+        let entries: Vec<Entry> = (1..=256)
+            .map(|index| Entry {
+                index,
+                term: 2,
+                data: vec![7; 64 << 10],
+                ..Default::default()
+            })
+            .collect();
+        store.persist(&entries, None, None).unwrap();
+        let reader = store.reader();
+        let mut read = std::pin::pin!(reader.entries(1, 257));
+        assert!(futures::poll!(&mut read).is_pending());
+        let read = read.await.unwrap();
+        assert_eq!((read.len(), read[255].index), (256, 256));
+        assert_eq!(reader.term(256).await.unwrap(), 2);
+        assert!(reader.entries(256, 258).await.is_err());
+        assert!(reader.term(257).await.is_err());
     }
 }
 
