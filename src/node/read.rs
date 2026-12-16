@@ -86,7 +86,11 @@ impl Node {
     }
 
     pub(super) fn schedule_reads(&mut self) {
-        if !self.early_puts.unblock_reads(self.state.applied) {
+        let feed = &self.watch_feed;
+        if !self
+            .early_puts
+            .unblock_reads(self.state.applied, |response| feed.release(response))
+        {
             return;
         }
         self.reads.queue_confirmed(self.state.applied);

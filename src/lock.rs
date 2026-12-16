@@ -81,6 +81,8 @@ pub(crate) struct Meters {
     pub(crate) owner_queue: Histogram,
     /// The time from queueing an apply job to the start of its execution.
     pub(crate) apply_queue: Histogram,
+    /// The time from queueing a Watch feed job to its start on the fan-out task.
+    pub(crate) watch_queue: Histogram,
     /// The time of the last slow-hold warning of each lock, in microseconds after `START`.
     warned: [AtomicU64; Name::ALL.len()],
 }
@@ -138,6 +140,11 @@ impl Meters {
                 "slatedb_etcd_apply_queue_wait_duration_seconds",
                 "Time from queueing an apply job of a member in this process to its start.",
             )?,
+            watch_queue: queue(
+                "slatedb_etcd_watch_queue_wait_duration_seconds",
+                "Time from queueing a Watch view, event batch, or subscription of a member in \
+                 this process to its start on the fan-out task.",
+            )?,
             warned: [const { AtomicU64::new(0) }; Name::ALL.len()],
         })
     }
@@ -148,6 +155,7 @@ impl Meters {
         registry.register(Box::new(self.hold.clone()))?;
         registry.register(Box::new(self.owner_queue.clone()))?;
         registry.register(Box::new(self.apply_queue.clone()))?;
+        registry.register(Box::new(self.watch_queue.clone()))?;
         Ok(())
     }
 

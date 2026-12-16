@@ -1240,13 +1240,14 @@ impl Node {
                     }
                 }
             }
-            Event::SubscribeWatch(response) => {
-                let _ = response.send(self.watch_feed.subscribe());
-            }
+            Event::SubscribeWatch(response) => self.watch_feed.subscribe(response),
             Event::WatchBarrier(response) => {
                 // etcd creates a Watch at the local revision. Wait like a read so that the
                 // create covers a Put this member already answered.
-                self.early_puts.watch_barrier(self.state.applied, response);
+                if let Some(response) = self.early_puts.watch_barrier(self.state.applied, response)
+                {
+                    self.watch_feed.release(response);
+                }
             }
             Event::Health(response) => {
                 // Answer from the published applied state, so that a slow apply cannot fail it.
@@ -1567,7 +1568,7 @@ impl Node {
     }
 
     /// Publish the current view, header, and leader, then the optional event batch.
-    fn publish_watch(&mut self, batch: Option<std::sync::Arc<crate::watch::Batch>>) {
+    fn publish_watch(&self, batch: Option<std::sync::Arc<crate::watch::Batch>>) {
         let mut header = ResponseHeader::default();
         self.fill_header(Some(&mut header));
         self.watch_feed.publish(

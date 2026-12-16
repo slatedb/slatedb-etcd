@@ -1759,6 +1759,31 @@ mod tests {
         f.close().await;
     }
 
+    /// While the fan-out task waits, the owner queues the batches past the byte limit without
+    /// rows. A stream that reads them in order still delivers every revision: storage catch-up
+    /// serves the batches without rows.
+    #[tokio::test]
+    async fn batches_past_the_queue_limit_use_storage_catch_up() {
+        let mut f = Fixture::new().await;
+        f.watch(request(1, "k", 0)).await;
+        let value = "x".repeat(1000);
+        let first = f.put("k", &value).await;
+        let budget = crate::watch::FeedBudget::new(2 * first.bytes() + first.bytes() / 2);
+        let mut queued = vec![budget.admit(first)];
+        for _ in 0..4 {
+            queued.push(budget.admit(f.put("k", &value).await));
+        }
+        let complete: Vec<_> = queued.iter().map(|b| b.journals().is_some()).collect();
+        assert_eq!(complete, [true, true, false, false, false]);
+        for batch in &queued {
+            f.stream.batch(batch).await.unwrap();
+        }
+        f.stream.settle().await.unwrap();
+        let revisions: Vec<_> = queued.iter().map(|b| (1, b.revision, 0)).collect();
+        assert_eq!(f.events(), revisions);
+        f.close().await;
+    }
+
     #[tokio::test]
     async fn incomplete_batch_uses_storage_catch_up() {
         let mut f = Fixture::new().await;

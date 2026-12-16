@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::proto::etcdserverpb::{
-    kv_client::KvClient, lease_client::LeaseClient, LeaseGrantRequest, LeaseKeepAliveRequest,
-    PutRequest, RangeRequest,
+    kv_client::KvClient, lease_client::LeaseClient, watch_client::WatchClient,
+    watch_request::RequestUnion, LeaseGrantRequest, LeaseKeepAliveRequest, PutRequest,
+    RangeRequest, WatchCreateRequest, WatchRequest,
 };
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Instant;
@@ -66,8 +67,9 @@ fn put(key: &str) -> PutRequest {
 }
 
 /// The host blocks all its workers for seconds, as a host that waits on a sync lock or a sync
-/// call in async code does. The member on its own runtime still serves Puts, lease keepalives,
-/// and Ranges at once. A member on the host runtime serves nothing until the workers return.
+/// call in async code does. The member on its own runtime still serves Puts, Watch events, lease
+/// keepalives, and Ranges at once. A member on the host runtime serves nothing until the workers
+/// return.
 #[test]
 fn a_member_on_its_own_runtime_serves_while_the_host_workers_block() {
     let host = Builder::new_multi_thread()
@@ -90,7 +92,7 @@ fn a_member_on_its_own_runtime_serves_while_the_host_workers_block() {
         }
         (own, on_host)
     });
-    let (mut kv, mut host_kv, mut lease, id) = clients.block_on(async {
+    let (mut kv, mut host_kv, mut lease, id, (_watches, mut events)) = clients.block_on(async {
         let kv = KvClient::connect(own.client_url()).await.unwrap();
         let host_kv = KvClient::connect(on_host.client_url()).await.unwrap();
         let mut lease = LeaseClient::connect(own.client_url()).await.unwrap();
@@ -100,7 +102,28 @@ fn a_member_on_its_own_runtime_serves_while_the_host_workers_block() {
             .unwrap()
             .into_inner()
             .id;
-        (kv, host_kv, lease, id)
+        // The Watch feed runs on a task of the member runtime too.
+        let (watches, requests) = tokio::sync::mpsc::channel(1);
+        let create = WatchCreateRequest {
+            key: b"key-".to_vec(),
+            range_end: b"key.".to_vec(),
+            ..Default::default()
+        };
+        watches
+            .send(WatchRequest {
+                request_union: Some(RequestUnion::CreateRequest(create)),
+            })
+            .await
+            .unwrap();
+        let mut events = WatchClient::connect(own.client_url())
+            .await
+            .unwrap()
+            .watch(tokio_stream::wrappers::ReceiverStream::new(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(events.message().await.unwrap().unwrap().created);
+        (kv, host_kv, lease, id, (watches, events))
     });
 
     let gate = Arc::new(Gate::default());
@@ -120,6 +143,8 @@ fn a_member_on_its_own_runtime_serves_while_the_host_workers_block() {
             let key = format!("key-{i}");
             let at = Instant::now();
             kv.put(put(&key)).await.unwrap();
+            let event = events.message().await.unwrap().unwrap();
+            assert_eq!(event.events[0].kv.as_ref().unwrap().key, key.as_bytes());
             if i > 0 {
                 renew.send(LeaseKeepAliveRequest { id }).await.unwrap();
             }

@@ -131,26 +131,32 @@ impl EarlyPuts {
         self.prepared = None;
     }
 
-    /// Answer a Watch barrier now, or after apply passes the replied entries.
-    pub(super) fn watch_barrier(&mut self, applied: u64, response: oneshot::Sender<()>) {
-        if self.reads_blocked(applied) {
-            // A stream that closed while it waited drops its receiver.
-            self.watch_waiters.retain(|waiter| !waiter.is_closed());
-            self.watch_waiters.push(response);
-        } else {
-            let _ = response.send(());
+    /// Return a Watch barrier to answer now, or keep it until apply passes the replied entries.
+    pub(super) fn watch_barrier(
+        &mut self,
+        applied: u64,
+        response: oneshot::Sender<()>,
+    ) -> Option<oneshot::Sender<()>> {
+        if !self.reads_blocked(applied) {
+            return Some(response);
         }
+        // A stream that closed while it waited drops its receiver.
+        self.watch_waiters.retain(|waiter| !waiter.is_closed());
+        self.watch_waiters.push(response);
+        None
     }
 
-    /// Return false while reads are blocked at `applied`. Otherwise answer the waiting Watch
-    /// barriers and return true.
-    pub(super) fn unblock_reads(&mut self, applied: u64) -> bool {
+    /// Return false while reads are blocked at `applied`. Otherwise pass the waiting Watch
+    /// barriers to `release` and return true.
+    pub(super) fn unblock_reads(
+        &mut self,
+        applied: u64,
+        release: impl FnMut(oneshot::Sender<()>),
+    ) -> bool {
         if self.reads_blocked(applied) {
             return false;
         }
-        for response in self.watch_waiters.drain(..) {
-            let _ = response.send(());
-        }
+        self.watch_waiters.drain(..).for_each(release);
         true
     }
 
@@ -643,7 +649,8 @@ mod tests {
         assert!(barrier.try_recv().is_err());
         node.drain_log().await.unwrap();
         node.drain_apply().await.unwrap();
-        barrier.try_recv().unwrap();
+        // The fan-out task answers the barrier after it sends the batches queued before.
+        barrier.await.unwrap();
         // The replied Put is on the feed before the barrier clears.
         assert_eq!(subscription.events.try_recv().unwrap().revision, revision);
         assert_eq!(subscription.state.borrow().view.revision, revision);
