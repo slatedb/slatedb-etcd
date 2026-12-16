@@ -440,7 +440,11 @@ impl Server {
             peer_options.auto_tls = None;
         }
         let mut transport = peer_options.transport()?;
-        let tokens = crate::auth::TokenIssuer::parse(&config.auth_token)?;
+        // A JWT token option reads its key files.
+        let tokens = {
+            let option = config.auth_token.clone();
+            tokio::task::spawn_blocking(move || crate::auth::TokenIssuer::parse(&option)).await??
+        };
         ensure!(
             config.peer_listen.is_some() || (!client_secure && !peer_secure),
             "TLS requires a separate peer listener"
@@ -549,14 +553,22 @@ impl Server {
             );
         }
         // Snapshot restore must see the original data directory before AutoTLS creates fixtures.
+        // AutoTLS writes and syncs its fixture files, so it runs on the blocking pool.
         if client_auto {
-            client_options.prepare(&config.dir, "client", config.listen.ip())?;
-            client_tls = client_options.server()?;
+            let (dir, ip) = (config.dir.clone(), config.listen.ip());
+            client_tls = tokio::task::spawn_blocking(move || {
+                client_options.prepare(&dir, "client", ip)?;
+                client_options.server()
+            })
+            .await??;
         }
         if peer_auto {
-            peer_options.prepare(&config.dir, "peer", peer_address.ip())?;
-            peer_tls = peer_options.server()?;
-            transport = peer_options.transport()?;
+            let (dir, ip) = (config.dir.clone(), peer_address.ip());
+            (peer_tls, transport) = tokio::task::spawn_blocking(move || {
+                peer_options.prepare(&dir, "peer", ip)?;
+                anyhow::Ok((peer_options.server()?, peer_options.transport()?))
+            })
+            .await??;
         }
         let (events, receiver) = mpsc::channel(2048);
         let (peer_events, peer_receiver) = mpsc::channel(2048);
