@@ -1,9 +1,10 @@
 //! Resolve current peer routes and fence local reads after forwarded writes.
 
 use super::*;
-use crate::lock::{Mutex, Name};
+use crate::lock::{Name, RwLock};
 use crate::node::ForwardView;
-use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tonic::transport::Channel;
 
@@ -25,13 +26,32 @@ impl LocalHeader {
     }
 }
 
+/// The cached client channel of one peer.
+struct Peer {
+    /// The route that the channel dials.
+    address: String,
+    channel: Channel,
+    /// The channel failed. The next request dials the current route.
+    failed: AtomicBool,
+}
+
+impl Peer {
+    fn new(address: String, channel: Channel) -> Arc<Self> {
+        Arc::new(Self {
+            address,
+            channel,
+            failed: AtomicBool::new(false),
+        })
+    }
+}
+
 pub(super) struct Forwarding {
     view: OnceCell<ForwardView>,
     /// Like etcd, a changed peer URL applies when the connection fails. A cached channel can
     /// therefore use an older address than the current route.
-    channels: Mutex<BTreeMap<u64, (String, Channel)>>,
-    /// Peers whose cached channel failed. The next request dials the current route.
-    failed: Mutex<BTreeSet<u64>>,
+    ///
+    /// Each forwarded request reads this map. Only a new or changed channel writes it.
+    channels: RwLock<BTreeMap<u64, Arc<Peer>>>,
     transport: crate::tls::Transport,
 }
 
@@ -42,14 +62,63 @@ impl Forwarding {
     ) -> anyhow::Result<Self> {
         let channels = peers
             .iter()
-            .map(|(&id, url)| Ok((id, (crate::cluster::url(url), transport.channel(url)?))))
+            .map(|(&id, url)| {
+                Ok((
+                    id,
+                    Peer::new(crate::cluster::url(url), transport.channel(url)?),
+                ))
+            })
             .collect::<anyhow::Result<_>>()?;
         Ok(Self {
             view: OnceCell::new(),
-            channels: Mutex::new(Name::ForwardChannels, channels),
-            failed: Mutex::new(Name::ForwardFailed, BTreeSet::new()),
+            channels: RwLock::new(Name::ForwardChannels, channels),
             transport,
         })
+    }
+
+    /// The channel to peer `id` at its route in `routes`. A cached channel stays in use until
+    /// it fails. Then the next request dials the current route.
+    fn channel(&self, id: u64, routes: &BTreeMap<u64, String>) -> Result<Channel, Status> {
+        let cached = self.channels.read_sampled().get(&id).cloned();
+        let Some(address) = routes.get(&id) else {
+            if cached.is_some() {
+                self.channels.write().remove(&id);
+            }
+            return Err(Status::unavailable("etcdserver: no leader"));
+        };
+        if let Some(peer) = &cached {
+            if !peer.failed.load(Ordering::Relaxed) {
+                return Ok(peer.channel.clone());
+            }
+            if peer.address == *address {
+                peer.failed.store(false, Ordering::Relaxed);
+                return Ok(peer.channel.clone());
+            }
+        }
+        // Build the channel outside the lock. This is endpoint setup, and with TLS a client
+        // configuration. Requests to other peers do not wait for it.
+        let channel = self
+            .transport
+            .channel(address)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let mut channels = self.channels.write();
+        if let Some(current) = channels.get(&id) {
+            // Another request replaced the same channel in the meantime. Keep its new channel.
+            let replaced = cached.as_ref().is_none_or(|old| !Arc::ptr_eq(old, current));
+            if replaced && current.address == *address {
+                return Ok(current.channel.clone());
+            }
+        }
+        channels.retain(|peer, _| routes.contains_key(peer));
+        channels.insert(id, Peer::new(address.clone(), channel.clone()));
+        Ok(channel)
+    }
+
+    /// Mark the cached channel of peer `id` as failed.
+    fn fail(&self, id: u64) {
+        if let Some(peer) = self.channels.read().get(&id) {
+            peer.failed.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -176,25 +245,7 @@ impl Service {
     pub(crate) async fn peer_channel(&self, id: u64) -> Result<Channel, Status> {
         let view = self.forward_view().await?;
         let routes = view.peers.borrow().clone();
-        let failed = self.forwarding.failed.lock().remove(&id);
-        let Some(address) = routes.get(&id) else {
-            self.forwarding.channels.lock().remove(&id);
-            return Err(Status::unavailable("etcdserver: no leader"));
-        };
-        let mut channels = self.forwarding.channels.lock();
-        if let Some((old, channel)) = channels.get(&id) {
-            if old == address || !failed {
-                return Ok(channel.clone());
-            }
-        }
-        let channel = self
-            .forwarding
-            .transport
-            .channel(address)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        channels.retain(|peer, _| routes.contains_key(peer));
-        channels.insert(id, (address.clone(), channel.clone()));
-        Ok(channel)
+        self.forwarding.channel(id, &routes)
     }
 
     /// Record the result of a forwarded call. A connection failure makes the next call dial the
@@ -204,7 +255,7 @@ impl Service {
             .as_ref()
             .is_err_and(|status| status.code() == tonic::Code::Unavailable)
         {
-            self.forwarding.failed.lock().insert(id);
+            self.forwarding.fail(id);
         }
         result
     }
@@ -271,5 +322,43 @@ mod tests {
             term: 1,
         }
         .fill(None);
+    }
+
+    /// A cached channel stays in use after a route change until it fails. A failure then dials
+    /// the new route once, and a failure on an unchanged route keeps the channel.
+    #[tokio::test]
+    async fn a_failed_channel_dials_only_a_changed_route() {
+        let old = BTreeMap::from([(2, "http://127.0.0.1:2380".to_owned())]);
+        let new = BTreeMap::from([(2, "http://127.0.0.1:2381".to_owned())]);
+        let forwarding = Forwarding::new(&old, crate::tls::Transport::default()).unwrap();
+        let cached = || forwarding.channels.read().get(&2).cloned().unwrap();
+        let first = cached();
+        forwarding.channel(2, &old).unwrap();
+        forwarding.channel(2, &new).unwrap();
+        assert!(Arc::ptr_eq(&cached(), &first), "a working channel stays");
+
+        forwarding.fail(2);
+        forwarding.channel(2, &new).unwrap();
+        let second = cached();
+        assert!(!Arc::ptr_eq(&second, &first));
+        assert_eq!(second.address, "http://127.0.0.1:2381");
+        assert!(!second.failed.load(Ordering::Relaxed));
+
+        forwarding.fail(2);
+        forwarding.channel(2, &new).unwrap();
+        assert!(
+            Arc::ptr_eq(&cached(), &second),
+            "the same route keeps its channel"
+        );
+        assert!(!second.failed.load(Ordering::Relaxed));
+
+        let code = |result: Result<Channel, Status>| result.unwrap_err().code();
+        assert_eq!(
+            code(forwarding.channel(2, &BTreeMap::new())),
+            tonic::Code::Unavailable
+        );
+        assert!(forwarding.channels.read().is_empty());
+        forwarding.channel(2, &new).unwrap();
+        assert_eq!(cached().address, "http://127.0.0.1:2381");
     }
 }

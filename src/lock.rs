@@ -9,12 +9,11 @@
 //! The meters are process-wide, like the read path counters. Embedded members of one process
 //! share them. Each meter is a handle resolved once, so an acquisition does not look up labels.
 //!
-//! A poisoned mutex stays usable: the guarded values change only in short steps that cannot
-//! leave them broken. The read-write lock comes from `parking_lot`, which has no poisoning.
+//! The lock is a `parking_lot` read-write lock, which has no poisoning.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, PoisonError};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -38,17 +37,14 @@ pub(crate) enum Name {
     LocalRead,
     /// The cached client channel of each peer for forwarded requests.
     ForwardChannels,
-    /// The peers whose cached forwarding channel failed.
-    ForwardFailed,
 }
 
 impl Name {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 4] = [
         Self::OverlayRows,
         Self::KeyOrder,
         Self::LocalRead,
         Self::ForwardChannels,
-        Self::ForwardFailed,
     ];
 
     fn label(self) -> &'static str {
@@ -57,15 +53,6 @@ impl Name {
             Self::KeyOrder => "key_order",
             Self::LocalRead => "local_read",
             Self::ForwardChannels => "forward_channels",
-            Self::ForwardFailed => "forward_failed",
-        }
-    }
-
-    /// The modes of the lock: a mutex has one, a read-write lock has two.
-    fn modes(self) -> &'static [Mode] {
-        match self {
-            Self::OverlayRows | Self::KeyOrder | Self::LocalRead => &[Mode::Read, Mode::Write],
-            Self::ForwardChannels | Self::ForwardFailed => &[Mode::Exclusive],
         }
     }
 }
@@ -74,7 +61,6 @@ impl Name {
 pub(crate) enum Mode {
     Read,
     Write,
-    Exclusive,
 }
 
 impl Mode {
@@ -82,7 +68,6 @@ impl Mode {
         match self {
             Self::Read => "read",
             Self::Write => "write",
-            Self::Exclusive => "exclusive",
         }
     }
 }
@@ -98,8 +83,8 @@ pub(crate) struct Meter {
 pub(crate) struct Meters {
     wait: HistogramVec,
     hold: HistogramVec,
-    /// `[name][mode]`. Only the modes of each lock have a meter.
-    locks: Vec<[Option<Meter>; 3]>,
+    /// `[name][mode]`.
+    locks: Vec<[Meter; 2]>,
     /// The time from queueing a client request to the Raft owner to its handling.
     pub(crate) owner_queue: Histogram,
     /// The time from queueing an apply job to the start of its execution.
@@ -137,17 +122,15 @@ impl Meters {
         let locks = Name::ALL
             .iter()
             .map(|&name| {
-                let mut meters = [None, None, None];
-                for &mode in name.modes() {
+                [Mode::Read, Mode::Write].map(|mode| {
                     let labels = [name.label(), mode.label()];
-                    meters[mode as usize] = Some(Meter {
+                    Meter {
                         name,
                         mode,
                         wait: wait.with_label_values(&labels),
                         hold: hold.with_label_values(&labels),
-                    });
-                }
-                meters
+                    }
+                })
             })
             .collect();
         Ok(Self {
@@ -177,9 +160,7 @@ impl Meters {
     }
 
     fn meter(&self, name: Name, mode: Mode) -> &Meter {
-        self.locks[name as usize][mode as usize]
-            .as_ref()
-            .expect("each lock has a meter for its modes")
+        &self.locks[name as usize][mode as usize]
     }
 
     /// Log a slow hold, at most once per `WARN_EVERY` for each lock.
@@ -299,28 +280,6 @@ impl<G> Drop for Guard<G> {
     }
 }
 
-/// A std mutex with wait and hold meters.
-pub(crate) struct Mutex<T> {
-    inner: std::sync::Mutex<T>,
-    name: Name,
-}
-
-impl<T> Mutex<T> {
-    pub(crate) fn new(name: Name, value: T) -> Self {
-        debug_assert_eq!(name.modes(), [Mode::Exclusive]);
-        Self {
-            inner: std::sync::Mutex::new(value),
-            name,
-        }
-    }
-
-    pub(crate) fn lock(&self) -> Guard<std::sync::MutexGuard<'_, T>> {
-        Guard::acquire(self.name, Mode::Exclusive, false, || {
-            self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-        })
-    }
-}
-
 /// A read-write lock with wait and hold meters for each mode.
 ///
 /// It is a `parking_lot` lock. Its read guard can hand the lock to a waiting writer between
@@ -332,7 +291,6 @@ pub(crate) struct RwLock<T> {
 
 impl<T> RwLock<T> {
     pub(crate) fn new(name: Name, value: T) -> Self {
-        debug_assert_eq!(name.modes(), [Mode::Read, Mode::Write]);
         Self {
             inner: parking_lot::RwLock::new(value),
             name,
@@ -344,7 +302,7 @@ impl<T> RwLock<T> {
     }
 
     /// Like `read`, but measure only one in `SAMPLE_EVERY` acquisitions of this thread. Use it
-    /// where a caller takes the lock once per row.
+    /// where a caller takes the lock once per row, or once per request on a hot path.
     pub(crate) fn read_sampled(&self) -> Guard<parking_lot::RwLockReadGuard<'_, T>> {
         Guard::acquire(self.name, Mode::Read, true, || self.inner.read())
     }
@@ -370,16 +328,17 @@ mod tests {
 
     #[test]
     fn each_acquisition_records_its_wait_and_hold() {
-        let meter = METERS.meter(Name::ForwardFailed, Mode::Exclusive);
-        let lock = Mutex::new(Name::ForwardFailed, 0);
+        let meter = METERS.meter(Name::ForwardChannels, Mode::Write);
+        let lock = RwLock::new(Name::ForwardChannels, 0);
         let before = counts(meter);
         let hold_before = meter.hold.get_sample_sum();
         {
-            let mut value = lock.lock();
+            let mut value = lock.write();
             *value += 1;
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(*lock.lock(), 1);
+        *lock.write() += 1;
+        assert_eq!(*lock.read(), 2);
         // Other tests can take locks of this name at the same time, never fewer.
         let after = counts(meter);
         assert!(after.0 - before.0 >= 2 && after.1 - before.1 >= 2);
@@ -441,18 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn a_poisoned_lock_stays_usable() {
-        let lock = std::sync::Arc::new(Mutex::new(Name::ForwardChannels, 1));
-        let poisoner = lock.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = poisoner.lock();
-            panic!("poison the lock");
-        })
-        .join();
-        assert_eq!(*lock.lock(), 1);
-    }
-
-    #[test]
     fn each_lock_and_mode_has_one_series() {
         let registry = Registry::new();
         METERS.register(&registry).unwrap();
@@ -471,8 +418,8 @@ mod tests {
             labels
         };
         let expected = [
-            "forward_channels/exclusive",
-            "forward_failed/exclusive",
+            "forward_channels/read",
+            "forward_channels/write",
             "key_order/read",
             "key_order/write",
             "local_read/read",
