@@ -42,6 +42,10 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 `start` validates configuration, binds both listeners, and opens the Raft log and object storage.
+The log open recovers the log from all its files, which can take seconds for a large log. This step
+and the other sync file work of the start (the data directory, the disk cache lock, the object store
+binding, the AutoTLS files, and the JWT key files) run on the Tokio blocking pool. So a start does
+not block an async worker of the host, but it uses one blocking thread for that time.
 Startup does not wait for leader election.
 This lets the host start all initial members without deadlock.
 If the caller cancels startup, an owned task completes initialization.

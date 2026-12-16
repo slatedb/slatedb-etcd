@@ -434,19 +434,29 @@ impl Node {
             options.overlay_max_bytes > 0,
             "the overlay limit must be positive"
         );
-        std::fs::create_dir_all(&options.dir)?;
         // Open Raft first. Its exclusive file lock also protects this node's SlateDB directory.
-        let mut storage = RaftStorage::open_with_file_bytes(
-            &options.dir.join("raft"),
-            options.id,
-            &options.cluster_id,
-            if options.join {
+        // The open recovers the log from all its files, which can take seconds. It runs on the
+        // blocking pool, like the other file work of the start, so it blocks no async worker.
+        let mut storage = {
+            let (dir, id, cluster) = (options.dir.clone(), options.id, options.cluster_id.clone());
+            let voters = if options.join {
                 vec![]
             } else {
                 options.peers.keys().copied().collect()
-            },
-            options.log_file_bytes,
-        )?;
+            };
+            let file_bytes = options.log_file_bytes;
+            tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&dir)?;
+                RaftStorage::open_with_file_bytes(
+                    &dir.join("raft"),
+                    id,
+                    &cluster,
+                    voters,
+                    file_bytes,
+                )
+            })
+            .await??
+        };
         let empty_log = storage.last_index()? == 0;
         let empty_raft = empty_log && storage.snapshot_index() == 0;
         // A shared restore keeps its progress in the shared state. A member can start it again
@@ -467,14 +477,19 @@ impl Node {
             store_id: None,
         };
         // Two members must not share a disk cache: each evicts by its own count of the files.
-        let disk_cache_lock = (options.state_cache.disk_bytes > 0)
-            .then(|| {
-                crate::state::shared::lock_disk_cache(
-                    options.state_disk_cache_dir.as_deref(),
-                    &options.dir,
+        let disk_cache_lock = match options.state_cache.disk_bytes > 0 {
+            true => {
+                let cache = options.state_disk_cache_dir.clone();
+                let dir = options.dir.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::state::shared::lock_disk_cache(cache.as_deref(), &dir)
+                    })
+                    .await??,
                 )
-            })
-            .transpose()?;
+            }
+            false => None,
+        };
         let mut state = StateMachine::open_bound(
             &options.object_store,
             &options.dir,

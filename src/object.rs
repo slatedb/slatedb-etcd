@@ -241,13 +241,20 @@ impl Config {
             #[cfg(test)]
             Self::TestS3(_, s3) => s3.clone(),
         };
-        let binding = bind(dir, cluster, member, Some(s3.clone()))?;
+        // The binding file work and its `fsync` run on the blocking pool.
+        let binding = {
+            let (dir, cluster, s3) = (dir.to_owned(), cluster.to_owned(), s3.clone());
+            tokio::task::spawn_blocking(move || bind(&dir, &cluster, member, Some(s3))).await??
+        };
         let store = self.s3_store(&s3)?;
         let prefix = s3.member_prefix(cluster, member);
         let root = s3.cluster_prefix(cluster);
         let claimed =
             claim_shared(store.as_ref(), &root, &prefix, cluster, &binding, request).await?;
-        let claimed = bind_store(dir, binding, claimed)?;
+        let claimed = {
+            let dir = dir.to_owned();
+            tokio::task::spawn_blocking(move || bind_store(&dir, binding, claimed)).await??
+        };
         Ok(Bound {
             store,
             root,
