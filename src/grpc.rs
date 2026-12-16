@@ -208,7 +208,7 @@ impl Service {
     /// Queue `event` for the node. A full queue fails at once.
     fn submit(&self, event: Event) -> Result<(), Status> {
         self.events
-            .try_send(event)
+            .try_send(event.queued())
             .map_err(|_| Status::unavailable("etcdserver: too many requests"))
     }
 
@@ -542,7 +542,10 @@ mod tests {
                 .execute(range, false, crate::auth::Credentials::default())
                 .await
         });
-        let Some(Event::Authenticated(_, event)) = receiver.recv().await else {
+        let Some(Event::Queued(_, event)) = receiver.recv().await else {
+            panic!("expected a queued event");
+        };
+        let Event::Authenticated(_, event) = *event else {
             panic!("expected an authenticated event");
         };
         let Event::Kv(_, reply) = *event else {

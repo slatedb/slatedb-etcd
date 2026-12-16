@@ -81,6 +81,8 @@ pub enum Event {
     WatchBarrier(oneshot::Sender<()>),
     WaitRevision(i64, Response),
     Authenticated(crate::auth::Credentials, Box<Event>),
+    /// A client request and the time that it entered the queue. The owner records the wait.
+    Queued(std::time::Instant, Box<Event>),
     Auth(crate::auth::Command, Response),
     AuthLookup(String, Response),
     Maintenance(crate::maintenance::Command, Response),
@@ -154,6 +156,13 @@ pub enum Event {
         nonce: u64,
         reply: std::result::Result<WriteProbeReply, String>,
     },
+}
+
+impl Event {
+    /// Stamp a client request with the current time. The owner records its queue wait.
+    pub(crate) fn queued(self) -> Self {
+        Self::Queued(std::time::Instant::now(), Box::new(self))
+    }
 }
 
 /// What the HTTP health endpoints read from the event loop, like etcd's `ServerHealth`.
@@ -580,6 +589,7 @@ impl Node {
             state.metrics.registry.clone(),
         )?);
         crate::metrics::reads::READS.register(&state.metrics.registry)?;
+        crate::lock::METERS.register(&state.metrics.registry)?;
         crate::storage_fault::register(&state.metrics.registry)?;
         let handles = state.shared_handles();
         let gauge = prometheus::IntGauge::new(
@@ -997,11 +1007,16 @@ impl Node {
     }
 
     async fn handle(&mut self, event: Event, step_responses: &mut Vec<Response>) -> Result<()> {
-        let event = if let Event::PeerFrame(message, bytes, tx) = event {
-            self.links.received(message.from, bytes);
-            Event::Step(message, tx)
-        } else {
-            event
+        let event = match event {
+            Event::PeerFrame(message, bytes, tx) => {
+                self.links.received(message.from, bytes);
+                Event::Step(message, tx)
+            }
+            Event::Queued(at, event) => {
+                crate::lock::queued(&crate::lock::METERS.owner_queue, at);
+                *event
+            }
+            event => event,
         };
         let (credentials, event) = match event {
             Event::Authenticated(credentials, event) => (Some(credentials), *event),
@@ -1020,7 +1035,7 @@ impl Node {
         };
         self.flush_puts();
         match event {
-            Event::PeerFrame(..) | Event::Authenticated(..) => {
+            Event::PeerFrame(..) | Event::Authenticated(..) | Event::Queued(..) => {
                 anyhow::bail!("nested authentication context")
             }
             Event::Auth(auth, response) => self.propose(

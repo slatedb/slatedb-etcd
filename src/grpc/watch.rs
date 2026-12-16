@@ -1091,7 +1091,7 @@ impl Service {
     async fn apply_barrier(&self) -> Result<(), Status> {
         let (response, applied) = oneshot::channel();
         self.events
-            .send(Event::WatchBarrier(response))
+            .send(Event::WatchBarrier(response).queued())
             .await
             .map_err(|_| unavailable())?;
         applied.await.map_err(|_| unavailable())
@@ -1110,7 +1110,7 @@ impl Service {
             .map(|m| crate::metrics::Active::new(&m.streams));
         let (subscribe, receiver) = oneshot::channel();
         self.events
-            .send(Event::SubscribeWatch(subscribe))
+            .send(Event::SubscribeWatch(subscribe).queued())
             .await
             .map_err(|_| unavailable())?;
         let crate::watch::Subscription {
@@ -1983,6 +1983,10 @@ mod tests {
             let (feed, published) = (f.feed.clone(), batches.clone());
             tokio::spawn(async move {
                 while let Some(event) = node.recv().await {
+                    let event = match event {
+                        Event::Queued(_, event) => *event,
+                        event => event,
+                    };
                     match event {
                         Event::SubscribeWatch(response) => {
                             let _ = response.send(crate::watch::Subscription {
