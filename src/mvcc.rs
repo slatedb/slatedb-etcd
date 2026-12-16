@@ -656,7 +656,7 @@ impl<R: StateRead> View<'_, R> {
         if bounds.is_empty() {
             return Ok(Some((vec![], 0)));
         }
-        let mut count = keys.count(key, end);
+        let mut count = keys.count(key, end).await;
         // Each later event costs one key decode. Reading the history rows costs about one seek
         // per key in the interval.
         let budget = usize::try_from(count).unwrap_or(0).max(1024);
@@ -689,7 +689,7 @@ impl<R: StateRead> View<'_, R> {
             }
         }
         for (named, &then) in &named {
-            let live_now = keys.count(named, &[named.as_slice(), &[0]].concat()) == 1;
+            let live_now = keys.count(named, &[named.as_slice(), &[0]].concat()).await == 1;
             count += i64::from(then) - i64::from(live_now);
         }
         let mut rows = Vec::new();

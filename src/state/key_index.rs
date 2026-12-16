@@ -377,6 +377,10 @@ impl Ordered {
     }
 }
 
+/// The most keys that one step of `KeyPin::count` visits under the read lock. A step holds the
+/// lock for tens of microseconds. Apply can take the lock between two steps.
+const COUNT_STEP: usize = 4096;
+
 /// A read view's pin on the key order at one SlateDB sequence number.
 pub(crate) struct KeyPin {
     order: Arc<KeyOrder>,
@@ -386,7 +390,12 @@ pub(crate) struct KeyPin {
 impl KeyPin {
     /// Count the current keys in `[begin, end)` at the pinned sequence. `end == [0]` means no
     /// upper bound. The interval follows `mvcc::current_bounds`.
-    pub(crate) fn count(&self, begin: &[u8], end: &[u8]) -> i64 {
+    ///
+    /// The count visits at most `COUNT_STEP` keys under one read lock. Then it hands the lock
+    /// to a waiting apply and yields. Apply can change the key order between two steps. The pin
+    /// keeps every change after its sequence as history, so the visible keys at the pinned
+    /// sequence stay the same.
+    pub(crate) async fn count(&self, begin: &[u8], end: &[u8]) -> i64 {
         let upper = if end == [0] {
             Bound::Unbounded
         } else if begin >= end {
@@ -394,12 +403,34 @@ impl KeyPin {
         } else {
             Bound::Excluded(end)
         };
-        let ordered = self.order.keys.read();
-        ordered
-            .keys
-            .range::<[u8], _>((Bound::Included(begin), upper))
-            .filter(|(_, presence)| presence.visible(self.seq))
-            .count() as i64
+        let mut total = 0;
+        let mut after: Option<Arc<[u8]>> = None;
+        loop {
+            {
+                let lower = match &after {
+                    Some(key) => Bound::Excluded(key.as_ref()),
+                    None => Bound::Included(begin),
+                };
+                let ordered = self.order.keys.read();
+                let mut visited = 0;
+                let mut last = None;
+                for (key, presence) in ordered
+                    .keys
+                    .range::<[u8], _>((lower, upper))
+                    .take(COUNT_STEP)
+                {
+                    visited += 1;
+                    total += i64::from(presence.visible(self.seq));
+                    last = Some(key);
+                }
+                if visited < COUNT_STEP {
+                    return total;
+                }
+                after = last.cloned();
+                ordered.unlock_fair();
+            }
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -476,15 +507,15 @@ mod tests {
             .count()
     }
 
-    #[test]
-    fn pinned_counts_keep_their_sequence_until_the_pin_drops() {
+    #[tokio::test]
+    async fn pinned_counts_keep_their_sequence_until_the_pin_drops() {
         let mut index = KeyIndex::default();
         for key in [b"a", b"b", b"c"] {
             put(&mut index, key);
         }
         index.commit(1);
         let first = index.pin(1);
-        assert_eq!(first.count(b"a", &[0]), 3);
+        assert_eq!(first.count(b"a", &[0]).await, 3);
         // Overwrites, a deletion, and a creation in one batch.
         put(&mut index, b"a");
         delete(&mut index, b"b");
@@ -505,30 +536,77 @@ mod tests {
             (&second, 3, 2, 1, 0),
             (&third, 3, 2, 1, 0),
         ] {
-            assert_eq!(pin.count(b"a", &[0]), all);
-            assert_eq!(pin.count(b"b", &[0]), from_b);
-            assert_eq!(pin.count(b"a", b"c"), to_c);
-            assert_eq!(pin.count(b"c", b"a"), empty);
-            assert_eq!(pin.count(b"c", b"c"), empty);
+            assert_eq!(pin.count(b"a", &[0]).await, all);
+            assert_eq!(pin.count(b"b", &[0]).await, from_b);
+            assert_eq!(pin.count(b"a", b"c").await, to_c);
+            assert_eq!(pin.count(b"c", b"a").await, empty);
+            assert_eq!(pin.count(b"c", b"c").await, empty);
         }
-        assert_eq!(second.count(b"a", b"b"), 1);
-        assert_eq!(third.count(b"d", b"f"), 1);
-        assert_eq!(index.pin(3).count(b"a", &[0]), 2);
-        assert_eq!(index.pin(4).count(b"e", &[0]), 1);
+        assert_eq!(second.count(b"a", b"b").await, 1);
+        assert_eq!(third.count(b"d", b"f").await, 1);
+        assert_eq!(index.pin(3).count(b"a", &[0]).await, 2);
+        assert_eq!(index.pin(4).count(b"e", &[0]).await, 1);
         assert!(history_len(&index) > 0);
         drop((first, second));
         // The next batch folds history at or below the oldest pin into the base state.
         put(&mut index, b"f");
         index.commit(6);
         assert_eq!(history_len(&index), 1);
-        assert_eq!(third.count(b"a", &[0]), 3);
-        assert_eq!(index.pin(6).count(b"a", &[0]), 4);
+        assert_eq!(third.count(b"a", &[0]).await, 3);
+        assert_eq!(index.pin(6).count(b"a", &[0]).await, 4);
         drop(third);
         delete(&mut index, b"f");
         index.commit(7);
         assert_eq!(history_len(&index), 0);
         assert_eq!(index.order.keys.read().keys.len(), 3);
         assert!(index.order.pins.lock().unwrap().is_empty());
+    }
+
+    /// A count of many keys releases the lock between steps. Apply then changes the key order
+    /// before, at, and after the position of the count, and the count keeps its sequence.
+    #[tokio::test]
+    async fn a_long_count_lets_apply_run_and_keeps_its_sequence() {
+        let key = |i: usize| format!("key/{i:07}").into_bytes();
+        let total = COUNT_STEP * 5 + 17;
+        let mut index = KeyIndex::default();
+        for i in (0..total).map(|i| i * 2) {
+            put(&mut index, &key(i));
+        }
+        index.commit(1);
+        let pin = index.pin(1);
+        let mut seq = 1;
+        let mut changed = 0;
+        let counted = {
+            let mut count = std::pin::pin!(pin.count(b"key/", b"key0"));
+            loop {
+                if let std::task::Poll::Ready(counted) = futures::poll!(count.as_mut()) {
+                    break counted;
+                }
+                // The count holds no lock between two steps.
+                assert!(!index.order.keys.is_locked());
+                // Delete a key and create another in each eighth of the interval. Odd keys are
+                // new.
+                seq += 1;
+                for eighth in 0..8 {
+                    let at = eighth * total / 8 * 2 + seq as usize * 4;
+                    delete(&mut index, &key(at));
+                    put(&mut index, &key(at + 1));
+                }
+                index.commit(seq);
+                changed += 1;
+            }
+        };
+        let steps = (total / COUNT_STEP) as u64;
+        assert!(changed >= steps, "{changed} changes in {steps} steps");
+        assert_eq!(counted, total as i64);
+        // Each batch deleted 8 keys and created 8 keys, so a new view sees the same number.
+        assert_eq!(index.pin(seq).count(b"key/", b"key0").await, total as i64);
+        // History older than the pin was never folded.
+        assert!(history_len(&index) > 0);
+        drop(pin);
+        put(&mut index, &key(1));
+        index.commit(seq + 1);
+        assert_eq!(history_len(&index), 0);
     }
 
     /// The startup load reads rows from several SSTs and the memtable with read-ahead. It must
@@ -589,7 +667,10 @@ mod tests {
         assert!(expected.matches(&db).await.unwrap());
         let loaded = KeyIndex::load(&db).await.unwrap();
         assert_eq!(loaded.len(), expected.len());
-        assert_eq!(loaded.pin(u64::MAX).count(b"", &[0]), loaded.len() as i64);
+        assert_eq!(
+            loaded.pin(u64::MAX).count(b"", &[0]).await,
+            loaded.len() as i64
+        );
         // The ordered user keys, not only their number, match the visible keys.
         let visible = |index: &KeyIndex| -> Vec<Arc<[u8]>> {
             let ordered = index.order.keys.read();
