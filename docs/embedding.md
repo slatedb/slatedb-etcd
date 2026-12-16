@@ -71,6 +71,37 @@ The [complete example](../examples/embedded.rs) writes and reads through the gen
 scripts/cargo.sh run --locked --example embedded -- tmp/embedded-demo
 ```
 
+## Run the member on its own runtime
+
+By default the member runs all its tasks on the runtime that calls `Server::start`: the Raft loop,
+apply, the peer links, the gRPC handlers, and SlateDB. A host thread that blocks a worker of that
+runtime, as in a sync lock wait or a sync call in async code, then delays elections, lease
+keepalives, and every request. The member also takes blocking locks on the workers. A long hold
+of one of them blocks the worker that waits for it, and the host shares that worker.
+
+Give the member a runtime of its own with `MemberRuntime` and `ServerConfig::runtime`:
+
+```rust
+use slatedb_etcd::server::{MemberRuntime, Server};
+
+let runtime = MemberRuntime::new(4)?;
+config.runtime = Some(runtime.handle());
+let server = Server::start(config).await?;
+// ...
+server.shutdown().await?;
+drop(runtime);
+```
+
+`MemberRuntime::new` builds a multi-thread runtime with the given number of worker threads.
+Two to four workers suit one member. Several members can share one runtime.
+The host can also give the handle of any runtime that it owns. The `Server` methods work from any
+runtime, and the host gRPC services and HTTP routes run on the member runtime.
+
+Shut down each member on a runtime before the runtime drops. A drop of `MemberRuntime` stops its
+tasks without a wait, so it is safe in async code. A runtime that the host owns must also stop
+with `Runtime::shutdown_background`, or drop on a thread outside every runtime.
+A start on a stopped runtime fails.
+
 ## Configure a cluster
 
 Create one `ServerConfig` for each member. Set these fields before `Server::start`:
@@ -97,6 +128,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `strict_reconfiguration` | Enable quorum health checks for membership changes. |
 | `max_learners` | Most learners that a member add can leave; 1 by default, as in etcd. |
 | `host_services` | Serve host gRPC services and HTTP routes on the client listener. |
+| `runtime` | Run the member on this Tokio runtime, not on the runtime of the caller. |
 
 `allow_insecure_remote` permits remote listeners, peer URLs, and client URLs without TLS.
 Use it only on a network that the host protects, such as a private network or a service mesh.
@@ -141,6 +173,11 @@ loop {
     }
 }
 ```
+
+Do not hold the guard of `borrow` or `borrow_and_update`, as across a slow call or a wait.
+The Raft owner writes each new value under the lock of this guard. While the host holds it, the
+Raft loop stops on that write, and with it elections, heartbeats, and every request. Copy the
+value out at once, as the example above does.
 
 `Server::move_leader(target)` transfers leadership to the voter `target`, like etcd's
 Maintenance MoveLeader. The local member must be the leader. The call has root permission.

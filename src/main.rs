@@ -343,6 +343,8 @@ async fn run(args: Args) -> Result<()> {
         fault_controls: args.enable_fault_controls,
         raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
         host_services: Default::default(),
+        // The CLI builds a runtime for the member alone.
+        runtime: None,
     };
     let meta_cache_bytes = config.state_cache.meta_bytes;
     let mut server = Server::start(config).await?;
