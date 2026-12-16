@@ -227,6 +227,9 @@ pub struct ServerConfig {
     pub raft_timing: crate::node::RaftTiming,
     /// The gRPC services and HTTP routes of the host on the client listener. None by default.
     pub host_services: HostServices,
+    /// The Tokio runtime of the member's tasks. `None` uses the runtime that calls `start`.
+    /// See `MemberRuntime`.
+    pub runtime: Option<tokio::runtime::Handle>,
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
@@ -306,6 +309,7 @@ impl ServerConfig {
             fault_controls: false,
             raft_timing: crate::node::RaftTiming::default(),
             host_services: HostServices::default(),
+            runtime: None,
             #[cfg(test)]
             now_ms: None,
             #[cfg(test)]
@@ -314,6 +318,44 @@ impl ServerConfig {
             writer_retries: None,
             #[cfg(test)]
             hold_raft_loop: None,
+        }
+    }
+}
+
+/// A multi-thread Tokio runtime that runs only members, apart from the runtime of the host.
+///
+/// Set `ServerConfig::runtime` to its handle. A host thread that blocks then cannot delay the
+/// Raft loop, apply, or the gRPC handlers of the member. Shut down each member on it before it
+/// drops. A drop stops the runtime without a wait for its tasks, so a drop in async code is safe.
+pub struct MemberRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl MemberRuntime {
+    /// Build a runtime with `workers` worker threads, at least one. Two to four suit one member.
+    pub fn new(workers: usize) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers.max(1))
+            .thread_name("slatedb-etcd")
+            .enable_all()
+            .build()
+            .context("build the member runtime")?;
+        Ok(Self {
+            runtime: Some(runtime),
+        })
+    }
+
+    /// The handle for `ServerConfig::runtime`.
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.runtime.as_ref().unwrap().handle().clone()
+    }
+}
+
+impl Drop for MemberRuntime {
+    fn drop(&mut self) {
+        // A plain drop panics in async code, and waits for blocking tasks.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -336,12 +378,22 @@ pub struct Server {
 impl Server {
     /// Bind all listeners and recover storage. This does not wait for a Raft quorum.
     ///
-    /// The host owns logging, process signals, and the Tokio runtime.
+    /// The host owns logging, process signals, and the Tokio runtime. The member's tasks run on
+    /// `ServerConfig::runtime`, or on the runtime of the caller.
     pub async fn start(config: ServerConfig) -> Result<Self> {
-        // A cancelled caller must not interrupt storage initialization or cleanup.
-        tokio::spawn(Self::start_inner(config))
-            .await
-            .context("server startup panicked")?
+        // A cancelled caller must not interrupt storage initialization or cleanup. Every task of
+        // the member comes from this task, so they all run on its runtime.
+        let task = match config.runtime.clone() {
+            Some(runtime) => runtime.spawn(Self::start_inner(config)),
+            None => tokio::spawn(Self::start_inner(config)),
+        };
+        match task.await {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => {
+                anyhow::bail!("the member runtime stopped during startup")
+            }
+            Err(error) => Err(error).context("server startup panicked"),
+        }
     }
 
     async fn start_inner(mut config: ServerConfig) -> Result<Self> {
@@ -834,3 +886,6 @@ mod raft_state_tests;
 
 #[cfg(test)]
 mod host_metrics_tests;
+
+#[cfg(test)]
+mod runtime_tests;
