@@ -204,11 +204,12 @@ process. Their buckets go from 1 µs to about 1 s, by factors of 4.
 | `overlay_rows` | `read`, `write` | The rows of one overlay segment in shared mode |
 | `key_order` | `read`, `write` | The ordered current keys that count a Range with a limit |
 | `local_read` | `read`, `write` | The applied view of serializable point reads |
-| `forward_channels` | `exclusive` | The cached channel to each peer for forwarded requests |
-| `forward_failed` | `exclusive` | The peers whose forwarding channel failed |
+| `forward_channels` | `read`, `write` | The cached channel to each peer for forwarded requests |
 
-The read mode of `overlay_rows` records one in 64 acquisitions of each thread, because a scan
-takes it once per row. Multiply its counts by 64.
+The read modes of `overlay_rows` and `forward_channels` record one in 64 acquisitions of each
+thread: a scan takes the overlay lock once per row, and each forwarded request reads the channel
+map. Multiply their counts by 64. A write of `forward_channels` only adds or removes a
+channel. The request builds a new channel before it takes the lock.
 
 Callers take these blocking locks on Tokio workers. A long hold blocks every worker that waits
 for the lock, and in an embedded member these are the workers of the host. A hold longer than
