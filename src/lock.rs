@@ -275,6 +275,27 @@ impl<'a, T> Guard<parking_lot::RwLockReadGuard<'a, T>> {
     }
 }
 
+impl<'a, T> Guard<parking_lot::RwLockWriteGuard<'a, T>> {
+    /// Hand the lock to the threads that wait for it, if any, and take it again. A plain
+    /// unlock lets this thread take the lock again before the woken readers run. The step
+    /// before the bump counts as one hold, and the time to take the lock again as one wait.
+    pub(crate) fn bump(&mut self) {
+        let meter = self.held.map(|(meter, _)| meter);
+        self.release();
+        let guard = self
+            .guard
+            .as_mut()
+            .expect("a guard is present until it unlocks");
+        let start = Instant::now();
+        parking_lot::RwLockWriteGuard::bump(guard);
+        if let Some(meter) = meter {
+            let since = Instant::now();
+            meter.wait.observe((since - start).as_secs_f64());
+            self.held = Some((meter, since));
+        }
+    }
+}
+
 impl<G: Deref> Deref for Guard<G> {
     type Target = G::Target;
 
@@ -323,8 +344,9 @@ impl<T> Mutex<T> {
 
 /// A read-write lock with wait and hold meters for each mode.
 ///
-/// It is a `parking_lot` lock. Its read guard can hand the lock to a waiting writer between
-/// the steps of a long task: see `Guard::unlock_fair`. The std lock has no such handoff.
+/// It is a `parking_lot` lock. Its guards can hand the lock to the waiting threads between the
+/// steps of a long task: see `Guard::unlock_fair` and `Guard::bump`. The std lock has no such
+/// handoff.
 pub(crate) struct RwLock<T> {
     inner: parking_lot::RwLock<T>,
     name: Name,
@@ -419,6 +441,23 @@ mod tests {
         .unwrap();
         // Other threads can record overlay reads at the same time, never fewer.
         assert!(recorded >= 4, "{recorded}");
+    }
+
+    #[test]
+    fn a_bump_records_each_step_as_one_hold() {
+        let meter = METERS.meter(Name::KeyOrder, Mode::Write);
+        let lock = RwLock::new(Name::KeyOrder, 0);
+        let before = counts(meter);
+        let mut value = lock.write();
+        for _ in 0..2 {
+            *value += 1;
+            value.bump();
+        }
+        drop(value);
+        assert_eq!(*lock.read(), 2);
+        // Other tests can take locks of this name at the same time, never fewer.
+        let after = counts(meter);
+        assert!(after.0 - before.0 >= 3 && after.1 - before.1 >= 3);
     }
 
     /// A fair unlock hands the lock to a waiting writer before the reader can take it again.

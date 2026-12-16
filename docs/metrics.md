@@ -214,8 +214,9 @@ Callers take these blocking locks on Tokio workers. A long hold blocks every wor
 for the lock, and in an embedded member these are the workers of the host. A hold longer than
 1 ms logs a warning that names the lock, at most once per 10 s for each lock.
 
-A Range count takes the `key_order` lock in steps of 4,096 keys. Each step is one hold.
-Between two steps the lock goes to a waiting writer.
+A Range count takes the `key_order` lock in steps of 4,096 keys. Apply adds a large batch to
+the `overlay_rows` lock in steps of 1,024 rows. Each step is one hold. Between two steps the
+lock goes to the threads that wait for it.
 
 The owner queue wait covers KV, Lease, and Auth requests and Watch creates, from the queue send
 to the start of their handling. The apply queue wait goes from the submit of a committed group
