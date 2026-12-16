@@ -203,7 +203,6 @@ process. Their buckets go from 1 µs to about 1 s, by factors of 4.
 | --- | --- | --- |
 | `overlay_rows` | `read`, `write` | The rows of one overlay segment in shared mode |
 | `key_order` | `read`, `write` | The ordered current keys that count a Range with a limit |
-| `local_read` | `read`, `write` | The applied view of serializable point reads |
 | `forward_channels` | `read`, `write` | The cached channel to each peer for forwarded requests |
 
 The read modes of `overlay_rows` and `forward_channels` record one in 64 acquisitions of each

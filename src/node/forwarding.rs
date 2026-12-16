@@ -35,9 +35,15 @@ impl LocalRead {
     pub(super) fn applied_revision(&self) -> i64 {
         self.view.revision
     }
+
+    #[cfg(test)]
+    pub(super) fn term(&self) -> u64 {
+        self.header.term
+    }
 }
 
-type LocalSlot = Arc<crate::lock::RwLock<Option<Arc<LocalRead>>>>;
+/// The latest applied view. Readers load it without a lock, and the owner never waits for them.
+type LocalSlot = Arc<arc_swap::ArcSwapOption<LocalRead>>;
 
 pub(super) struct Publisher {
     local: LocalSlot,
@@ -65,7 +71,7 @@ impl Publisher {
         compact: watch::Receiver<i64>,
     ) -> Self {
         Self {
-            local: Arc::new(crate::lock::RwLock::new(crate::lock::Name::LocalRead, None)),
+            local: Arc::new(arc_swap::ArcSwapOption::empty()),
             revision: Arc::new(AtomicI64::new(revision)),
             leader: Arc::default(),
             term: Arc::default(),
@@ -91,15 +97,13 @@ impl Publisher {
 
     /// Replace the view for serializable reads. `None` sends them through the owner.
     pub(super) fn publish_local(&self, local: Option<LocalRead>) {
-        let local = local.map(Arc::new);
-        let old = std::mem::replace(&mut *self.local.write(), local);
-        // Release the old snapshot outside the lock.
-        drop(old);
+        // The old view drops here, on the owner, unless a reader still holds it.
+        self.local.store(local.map(Arc::new));
     }
 
     #[cfg(test)]
     pub(super) fn local(&self) -> Option<Arc<LocalRead>> {
-        self.local.read().clone()
+        self.local.load_full()
     }
 
     pub(super) fn set_leader(&self, id: u64) {
@@ -118,7 +122,7 @@ impl Publisher {
 impl ForwardView {
     /// The applied view for a serializable read, if the owner publishes one.
     pub(crate) fn local_read(&self) -> Option<Arc<LocalRead>> {
-        self.local.read().clone()
+        self.local.load_full()
     }
 
     pub(crate) fn leader(&self) -> u64 {
