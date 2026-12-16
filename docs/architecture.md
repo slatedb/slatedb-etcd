@@ -694,6 +694,10 @@ A watch that needs compacted history is cancelled. Progress never passes undeliv
 
 Watch runs on the receiving replica and can lag the leader. It does not provide linearizable reads.
 After each apply job, the node publishes the new read view, then that job's journal rows.
+The Raft owner queues them to a fan-out task in order, and does not wake the streams itself.
+The fan-out task publishes the newest queued view once, then the queued batches in order.
+A new stream subscribes through the same queue, so it starts after the batches queued before it.
+A Watch create barrier also answers through this queue, after the batches of the Puts it waits for.
 The feed is an in-memory broadcast channel with 1,024 batches.
 The channel drops a batch when every stream has read it.
 The batches that it still holds have at most 128 MiB of journal rows and history rows together.
@@ -701,6 +705,9 @@ This counts the encoded rows. Decoded events, and batches that a stream task has
 channel, are outside this bound.
 A batch with more than 4 MiB of journal rows, a batch that would pass the 128 MiB, or a snapshot
 installation is incomplete.
+The 128 MiB also counts the batches that wait in the fan-out queue. The owner queues a batch
+that would pass it without rows, so the queue stays bounded while the fan-out task waits for a
+worker.
 Each stream filters feed events in memory for its synced watchers.
 A watcher that starts in history, follows a feed gap, or follows an incomplete batch reads the
 journal from the newest pinned view. That scan runs in the stream task, not on the apply worker.

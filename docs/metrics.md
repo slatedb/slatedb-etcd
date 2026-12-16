@@ -198,6 +198,7 @@ process. Their buckets go from 1 µs to about 1 s, by factors of 4.
 | `slatedb_etcd_lock_hold_duration_seconds` | Time that a caller held a lock, by `lock` and `mode` |
 | `slatedb_etcd_owner_queue_wait_duration_seconds` | Time of a client request in the owner queue |
 | `slatedb_etcd_apply_queue_wait_duration_seconds` | Time of an apply job in the apply queue |
+| `slatedb_etcd_watch_queue_wait_duration_seconds` | Time of a Watch feed job in the fan-out queue |
 
 | `lock` | Modes | Protects |
 | --- | --- | --- |
@@ -218,10 +219,13 @@ A Range count takes the `key_order` lock in steps of 4,096 keys. Apply adds a la
 the `overlay_rows` lock in steps of 1,024 rows. Each step is one hold. Between two steps the
 lock goes to the threads that wait for it.
 
-The owner queue wait covers KV, Lease, and Auth requests and Watch creates, from the queue send
-to the start of their handling. The apply queue wait goes from the submit of a committed group
-to the start of its apply. A queue wait that grows while the hold times stay short means that
-the queue task does not get a worker thread. With an embedding host, check the host's runtime.
+The owner queue wait covers KV, Lease, and Auth requests and Watch creates, from the queue send to
+the start of their handling. The apply queue wait goes from the submit of a committed group to the
+start of its apply. The Watch queue wait goes from the owner's send of a new view, an event batch, a
+new subscription, or a create barrier to the start of its fan-out. A fan-out task, not the owner,
+wakes the Watch streams, so a long Watch queue wait with many streams means that the fan-out falls
+behind. A queue wait that grows while the hold times stay short means that the queue task does not
+get a worker thread. With an embedding host, check the host's runtime.
 
 ## Upstream alerts and dashboard
 

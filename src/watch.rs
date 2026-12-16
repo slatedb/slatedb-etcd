@@ -238,13 +238,12 @@ pub(crate) struct Batch {
 
 impl Batch {
     /// Journal and history bytes. An incomplete batch has none.
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
     /// The same revisions without rows. Watchers read their events from storage.
-    fn incomplete(&self) -> Self {
+    pub(crate) fn incomplete(&self) -> Self {
         Self {
             previous: self.previous,
             revision: self.revision,
@@ -337,6 +336,18 @@ impl FeedBytes {
         }
     }
 
+    /// The bytes of the batches that the channel may still hold. Above half the limit, ask the
+    /// channel which batches it still holds, so that batches that every stream read do not count.
+    pub(crate) fn held(
+        &mut self,
+        events: &tokio::sync::broadcast::Sender<std::sync::Arc<Batch>>,
+    ) -> usize {
+        if self.total > self.limit / 2 {
+            self.retire(events.len());
+        }
+        self.total
+    }
+
     /// Whether a batch of `bytes` keeps the counted batches within the limit.
     fn fits(&self, bytes: usize) -> bool {
         // A new batch replaces the oldest one in a full channel.
@@ -362,6 +373,48 @@ impl FeedBytes {
         }
         self.sizes.push_back(batch.bytes);
         self.total += batch.bytes;
+    }
+}
+
+/// The feed bytes outside the Raft owner: the batches that wait for the fan-out task, and the
+/// batches that the channel may still hold.
+///
+/// The owner checks it before it queues a batch, and never waits. A batch that would pass the
+/// limit goes without rows, so the queue cannot grow past the limit while the fan-out task waits
+/// for a worker. The streams then read those revisions from storage, as after a lagged receive.
+#[derive(Debug)]
+pub(crate) struct FeedBudget {
+    limit: usize,
+    queued: std::sync::atomic::AtomicUsize,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl FeedBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            queued: Default::default(),
+            held: Default::default(),
+        }
+    }
+
+    /// The owner: the batch to queue, or a copy without rows if the batch would pass the limit.
+    pub(crate) fn admit(&self, batch: std::sync::Arc<Batch>) -> std::sync::Arc<Batch> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let used = self.queued.load(Relaxed) + self.held.load(Relaxed);
+        if used + batch.bytes > self.limit {
+            return std::sync::Arc::new(batch.incomplete());
+        }
+        self.queued.fetch_add(batch.bytes, Relaxed);
+        batch
+    }
+
+    /// The fan-out task: a queued batch of `bytes` left the queue, and the channel may now hold
+    /// `held` bytes.
+    pub(crate) fn sent(&self, bytes: usize, held: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.held.store(held, Relaxed);
+        self.queued.fetch_sub(bytes, Relaxed);
     }
 }
 
