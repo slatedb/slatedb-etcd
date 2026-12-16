@@ -57,9 +57,11 @@ python3 scripts/summarize-write-profile.py results/stages.json
 
 ## Lock contention
 
-Build with `write-profile`. Add `--locks` to the summary command to include the two service locks.
-The probe tries each lock once. After a busy result, it times the blocking acquisition.
-These timings include any scheduling delay. Uncontended calls do not read the clock.
+This record used a `write-profile` probe of the two service locks, through `--locks` of the
+summary command. The lock histograms in [metrics](../../docs/metrics.md#lock-and-queue-waits)
+replace this probe in every build. The probe tried each lock once. After a busy result, it
+timed the blocking acquisition. These timings include any scheduling delay. Uncontended calls
+did not read the clock.
 Each line sums the three members over three runs of 12,000 writes each.
 
 | C | Lock | Acquisitions | Busy | Total slow path µs |

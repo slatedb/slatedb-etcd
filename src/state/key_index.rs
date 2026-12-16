@@ -15,11 +15,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use prost::Message;
 
+use crate::lock::{Name, RwLock};
 use crate::mvcc::CURRENT;
 use crate::state::{StateRead, StateScan};
 
@@ -111,13 +112,10 @@ impl KeyIndex {
         }
         // The scan returns each key once in ascending order, so `collect` builds the tree in bulk.
         let keys = sorted.into_iter().collect();
-        index.order = Arc::new(KeyOrder {
-            keys: RwLock::new(Ordered {
-                keys,
-                history: VecDeque::new(),
-            }),
-            pins: Mutex::default(),
-        });
+        index.order = Arc::new(KeyOrder::new(Ordered {
+            keys,
+            history: VecDeque::new(),
+        }));
         tracing::info!(
             keys = index.keys.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -231,7 +229,7 @@ impl KeyIndex {
     pub(crate) async fn matches(&self, db: &impl StateRead) -> Result<bool> {
         let fresh = Self::load(db).await?;
         let latest = self.pin(u64::MAX);
-        let ordered = self.order.keys.read().unwrap();
+        let ordered = self.order.keys.read();
         let visible: Vec<&[u8]> = ordered
             .keys
             .iter()
@@ -254,7 +252,6 @@ impl KeyIndex {
 /// its SlateDB batch, so a view pinned at sequence `s` sees exactly the keys of the
 /// `etcd/current/` rows that its SlateDB snapshot at `s` holds. Overwrites of a current key do not
 /// change the set. History older than every pinned view is folded into the base state.
-#[derive(Default)]
 pub(crate) struct KeyOrder {
     keys: RwLock<Ordered>,
     /// Pinned sequence numbers and their view counts.
@@ -288,7 +285,20 @@ impl Presence {
     }
 }
 
+impl Default for KeyOrder {
+    fn default() -> Self {
+        Self::new(Ordered::default())
+    }
+}
+
 impl KeyOrder {
+    fn new(ordered: Ordered) -> Self {
+        Self {
+            keys: RwLock::new(Name::KeyOrder, ordered),
+            pins: Mutex::default(),
+        }
+    }
+
     fn pin(self: &Arc<Self>, seq: u64) -> KeyPin {
         *self.pins.lock().unwrap().entry(seq).or_default() += 1;
         KeyPin {
@@ -311,7 +321,7 @@ impl KeyOrder {
     fn apply(&self, seq: u64, changes: Vec<(Arc<[u8]>, bool)>) -> bool {
         // A view pinned later than this point sees this batch. Earlier views cannot drop below it.
         let oldest = self.pins.lock().unwrap().keys().next().copied();
-        let mut ordered = self.keys.write().unwrap();
+        let mut ordered = self.keys.write();
         for (key, present) in changes {
             // Without an older pinned view, the change is the base state.
             if oldest.is_none_or(|oldest| oldest >= seq) {
@@ -384,7 +394,7 @@ impl KeyPin {
         } else {
             Bound::Excluded(end)
         };
-        let ordered = self.order.keys.read().unwrap();
+        let ordered = self.order.keys.read();
         ordered
             .keys
             .range::<[u8], _>((Bound::Included(begin), upper))
@@ -458,7 +468,7 @@ mod tests {
     }
 
     fn history_len(index: &KeyIndex) -> usize {
-        let ordered = index.order.keys.read().unwrap();
+        let ordered = index.order.keys.read();
         ordered
             .keys
             .values()
@@ -517,7 +527,7 @@ mod tests {
         delete(&mut index, b"f");
         index.commit(7);
         assert_eq!(history_len(&index), 0);
-        assert_eq!(index.order.keys.read().unwrap().keys.len(), 3);
+        assert_eq!(index.order.keys.read().keys.len(), 3);
         assert!(index.order.pins.lock().unwrap().is_empty());
     }
 
@@ -582,7 +592,7 @@ mod tests {
         assert_eq!(loaded.pin(u64::MAX).count(b"", &[0]), loaded.len() as i64);
         // The ordered user keys, not only their number, match the visible keys.
         let visible = |index: &KeyIndex| -> Vec<Arc<[u8]>> {
-            let ordered = index.order.keys.read().unwrap();
+            let ordered = index.order.keys.read();
             ordered
                 .keys
                 .iter()

@@ -1,9 +1,9 @@
 //! Resolve current peer routes and fence local reads after forwarded writes.
 
 use super::*;
+use crate::lock::{Mutex, Name};
 use crate::node::ForwardView;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use tokio::sync::OnceCell;
 use tonic::transport::Channel;
 
@@ -46,8 +46,8 @@ impl Forwarding {
             .collect::<anyhow::Result<_>>()?;
         Ok(Self {
             view: OnceCell::new(),
-            channels: Mutex::new(channels),
-            failed: Mutex::default(),
+            channels: Mutex::new(Name::ForwardChannels, channels),
+            failed: Mutex::new(Name::ForwardFailed, BTreeSet::new()),
             transport,
         })
     }
@@ -176,24 +176,12 @@ impl Service {
     pub(crate) async fn peer_channel(&self, id: u64) -> Result<Channel, Status> {
         let view = self.forward_view().await?;
         let routes = view.peers.borrow().clone();
-        let failed = self
-            .forwarding
-            .failed
-            .lock()
-            .map_err(|_| Status::internal("peer channel lock failed"))?
-            .remove(&id);
+        let failed = self.forwarding.failed.lock().remove(&id);
         let Some(address) = routes.get(&id) else {
-            if let Ok(mut channels) = self.forwarding.channels.lock() {
-                channels.remove(&id);
-            }
+            self.forwarding.channels.lock().remove(&id);
             return Err(Status::unavailable("etcdserver: no leader"));
         };
-        let cache = &self.forwarding.channels;
-        #[cfg(feature = "write-profile")]
-        let guard = crate::write_profile::Lock::Forwarding.acquire(cache);
-        #[cfg(not(feature = "write-profile"))]
-        let guard = cache.lock();
-        let mut channels = guard.map_err(|_| Status::internal("peer channel lock failed"))?;
+        let mut channels = self.forwarding.channels.lock();
         if let Some((old, channel)) = channels.get(&id) {
             if old == address || !failed {
                 return Ok(channel.clone());
@@ -216,9 +204,7 @@ impl Service {
             .as_ref()
             .is_err_and(|status| status.code() == tonic::Code::Unavailable)
         {
-            if let Ok(mut failed) = self.forwarding.failed.lock() {
-                failed.insert(id);
-            }
+            self.forwarding.failed.lock().insert(id);
         }
         result
     }

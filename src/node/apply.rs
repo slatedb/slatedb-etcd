@@ -623,11 +623,12 @@ impl Executor {
 pub(super) struct Worker {
     /// Ends or preempts a job that waits on a storage error, and reads its pause report.
     pub control: Control,
-    work: mpsc::Sender<Work>,
+    /// Each job with the time that it entered the queue.
+    work: mpsc::Sender<(std::time::Instant, Work)>,
     completed: mpsc::Receiver<Result<Completion>>,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
     #[cfg(test)]
-    manual: Option<(Executor, mpsc::Receiver<Work>)>,
+    manual: Option<(Executor, mpsc::Receiver<(std::time::Instant, Work)>)>,
     /// Tests: holds the jobs that change the state. See `Executor::held`.
     #[cfg(test)]
     hold: tokio::sync::watch::Sender<bool>,
@@ -649,7 +650,7 @@ impl Worker {
         log: Option<crate::storage::LogReader>,
     ) -> Self {
         state.watch_capture = Some(Default::default());
-        let (work, mut jobs) = mpsc::channel::<Work>(PIPELINE_DEPTH);
+        let (work, mut jobs) = mpsc::channel::<(std::time::Instant, Work)>(PIPELINE_DEPTH);
         let (done, completed) = mpsc::channel(PIPELINE_DEPTH);
         let (control, signals) = retry::signals();
         #[cfg(test)]
@@ -683,7 +684,8 @@ impl Worker {
         }
         assert!(!manual, "manual apply is only available in tests");
         let worker = async move {
-            while let Some(work) = jobs.recv().await {
+            while let Some((queued, work)) = jobs.recv().await {
+                crate::lock::queued(&crate::lock::METERS.apply_queue, queued);
                 let result = executor.execute(work).await;
                 let failed = result.is_err();
                 if done.send(result).await.is_err() || failed {
@@ -733,7 +735,7 @@ impl Worker {
 
     pub fn submit(&self, work: Work) -> Result<()> {
         self.work
-            .try_send(work)
+            .try_send((std::time::Instant::now(), work))
             .map_err(|_| anyhow::anyhow!("apply worker queue is unavailable"))
     }
 
@@ -755,7 +757,7 @@ impl Worker {
     pub async fn step(&mut self) -> Result<Option<Completion>> {
         let (executor, jobs) = self.manual.as_mut().context("worker is not manual")?;
         match jobs.try_recv() {
-            Ok(work) => {
+            Ok((_, work)) => {
                 executor.state.settle_opens().await;
                 Ok(Some(executor.execute(work).await?))
             }

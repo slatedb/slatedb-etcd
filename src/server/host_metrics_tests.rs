@@ -634,3 +634,40 @@ async fn host_grpc_services_need_descriptors() {
         assert!(!dir.path().join("member").exists());
     }
 }
+
+/// A client Put waits in the owner and apply queues. The scrape shows both queue histograms and
+/// the lock histograms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_records_its_queue_waits() {
+    use crate::lock::METERS;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(dir.path(), HostServices::default()))
+        .await
+        .unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    let owner = METERS.owner_queue.get_sample_count();
+    let apply = METERS.apply_queue.get_sample_count();
+    crate::proto::etcdserverpb::kv_client::KvClient::connect(server.client_url())
+        .await
+        .unwrap()
+        .put(crate::proto::etcdserverpb::PutRequest {
+            key: b"key".to_vec(),
+            value: b"value".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Other tests of this process can add samples, never remove them.
+    assert!(METERS.owner_queue.get_sample_count() > owner);
+    assert!(METERS.apply_queue.get_sample_count() > apply);
+    let text = scrape(&server).await;
+    for name in [
+        "slatedb_etcd_lock_wait_duration_seconds",
+        "slatedb_etcd_lock_hold_duration_seconds",
+        "slatedb_etcd_owner_queue_wait_duration_seconds",
+        "slatedb_etcd_apply_queue_wait_duration_seconds",
+    ] {
+        assert!(families(&text).contains(name), "{name}");
+    }
+    server.shutdown().await.unwrap();
+}

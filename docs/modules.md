@@ -28,6 +28,7 @@ The table gives the responsibility of each module. A module is not always the ow
 | --- | --- |
 | `metrics/rpc` | Count gRPC messages, status, and optional call duration |
 | `metrics/peer` | Measure send failures, disconnects, and peer round trips |
+| `lock` | Measure the wait and hold times of the hot std locks |
 | `server` | Start listeners, report readiness, and join workers at shutdown |
 | `grpc` | Validate public requests and encode etcd responses |
 | `grpc/forwarding` | Resolve peer channels and wait for local revision progress |

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 /// The latest applied view and response header for serializable reads.
@@ -37,7 +37,7 @@ impl LocalRead {
     }
 }
 
-type LocalSlot = Arc<RwLock<Option<Arc<LocalRead>>>>;
+type LocalSlot = Arc<crate::lock::RwLock<Option<Arc<LocalRead>>>>;
 
 pub(super) struct Publisher {
     local: LocalSlot,
@@ -65,7 +65,7 @@ impl Publisher {
         compact: watch::Receiver<i64>,
     ) -> Self {
         Self {
-            local: Arc::default(),
+            local: Arc::new(crate::lock::RwLock::new(crate::lock::Name::LocalRead, None)),
             revision: Arc::new(AtomicI64::new(revision)),
             leader: Arc::default(),
             term: Arc::default(),
@@ -92,17 +92,14 @@ impl Publisher {
     /// Replace the view for serializable reads. `None` sends them through the owner.
     pub(super) fn publish_local(&self, local: Option<LocalRead>) {
         let local = local.map(Arc::new);
-        let old = std::mem::replace(
-            &mut *self.local.write().unwrap_or_else(|e| e.into_inner()),
-            local,
-        );
+        let old = std::mem::replace(&mut *self.local.write(), local);
         // Release the old snapshot outside the lock.
         drop(old);
     }
 
     #[cfg(test)]
     pub(super) fn local(&self) -> Option<Arc<LocalRead>> {
-        self.local.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.local.read().clone()
     }
 
     pub(super) fn set_leader(&self, id: u64) {
@@ -121,7 +118,7 @@ impl Publisher {
 impl ForwardView {
     /// The applied view for a serializable read, if the owner publishes one.
     pub(crate) fn local_read(&self) -> Option<Arc<LocalRead>> {
-        self.local.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.local.read().clone()
     }
 
     pub(crate) fn leader(&self) -> u64 {

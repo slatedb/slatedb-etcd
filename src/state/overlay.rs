@@ -15,17 +15,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
+use crate::lock::{Name, RwLock};
 use crate::WriteBatch;
 
 /// The versions of one key in a segment, in ascending sequence order. `None` is a delete.
 type Versions = Vec<(u64, Option<Bytes>)>;
 
 /// The rows of consecutive batches. Only the open segment receives new batches.
-#[derive(Default)]
 pub(crate) struct Segment {
     rows: RwLock<BTreeMap<Bytes, Versions>>,
     /// The sequence of the newest batch. Zero means that the segment is empty.
@@ -65,9 +65,22 @@ impl End {
     }
 }
 
+impl Default for Segment {
+    fn default() -> Self {
+        Self {
+            rows: RwLock::new(Name::OverlayRows, BTreeMap::new()),
+            last: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            released: AtomicBool::new(false),
+            #[cfg(test)]
+            visits: AtomicU64::new(0),
+        }
+    }
+}
+
 impl Segment {
     fn insert(&self, seq: u64, batch: &WriteBatch) {
-        let mut rows = self.rows.write().unwrap();
+        let mut rows = self.rows.write();
         let mut added = 0;
         for (key, value) in batch.rows() {
             added += (key.len() + value.map_or(0, Bytes::len)) as u64;
@@ -96,7 +109,7 @@ impl Segment {
 
     /// Return the newest version of `key` at or below `seq`, if the segment has one.
     pub(crate) fn get(&self, key: &[u8], seq: u64) -> Option<Option<Bytes>> {
-        let rows = self.rows.read().unwrap();
+        let rows = self.rows.read_sampled();
         newest(rows.get(key)?, seq)
     }
 
@@ -109,7 +122,7 @@ impl Segment {
         seq: u64,
         limit: Option<&[u8]>,
     ) -> Option<(Bytes, Option<Bytes>)> {
-        let rows = self.rows.read().unwrap();
+        let rows = self.rows.read_sampled();
         for (key, versions) in rows.range::<[u8], _>((lower, Bound::Unbounded)) {
             #[cfg(test)]
             self.visits.fetch_add(1, Ordering::Relaxed);
@@ -133,7 +146,7 @@ impl Segment {
         seq: u64,
         limit: Option<&[u8]>,
     ) -> Option<(Bytes, Option<Bytes>)> {
-        let rows = self.rows.read().unwrap();
+        let rows = self.rows.read_sampled();
         for (key, versions) in rows.range::<[u8], _>((Bound::Included(start), upper)).rev() {
             #[cfg(test)]
             self.visits.fetch_add(1, Ordering::Relaxed);

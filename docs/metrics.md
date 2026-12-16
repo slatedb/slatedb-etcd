@@ -187,6 +187,38 @@ The member sets them on each Raft tick. `/status` reports the held entry in `app
 The `kind` label is `data`, `index`, `filter`, or `stats`. Each data, index, or filter miss is
 one object store read. A low data hit ratio with a slow row read time means cold SST blocks.
 
+## Lock and queue waits
+
+Every member also exports these histograms. Like the read path counters, they describe the whole
+process. Their buckets go from 1 µs to about 1 s, by factors of 4.
+
+| Family | Meaning |
+| --- | --- |
+| `slatedb_etcd_lock_wait_duration_seconds` | Time to acquire a lock, by `lock` and `mode` |
+| `slatedb_etcd_lock_hold_duration_seconds` | Time that a caller held a lock, by `lock` and `mode` |
+| `slatedb_etcd_owner_queue_wait_duration_seconds` | Time of a client request in the owner queue |
+| `slatedb_etcd_apply_queue_wait_duration_seconds` | Time of an apply job in the apply queue |
+
+| `lock` | Modes | Protects |
+| --- | --- | --- |
+| `overlay_rows` | `read`, `write` | The rows of one overlay segment in shared mode |
+| `key_order` | `read`, `write` | The ordered current keys that count a Range with a limit |
+| `local_read` | `read`, `write` | The applied view of serializable point reads |
+| `forward_channels` | `exclusive` | The cached channel to each peer for forwarded requests |
+| `forward_failed` | `exclusive` | The peers whose forwarding channel failed |
+
+The read mode of `overlay_rows` records one in 64 acquisitions of each thread, because a scan
+takes it once per row. Multiply its counts by 64.
+
+These locks are std locks on Tokio workers. A long hold blocks every worker that waits for the
+lock, and in an embedded member these are the workers of the host. A hold longer than 1 ms logs
+a warning that names the lock, at most once per 10 s for each lock.
+
+The owner queue wait covers KV, Lease, and Auth requests and Watch creates, from the queue send
+to the start of their handling. The apply queue wait goes from the submit of a committed group
+to the start of its apply. A queue wait that grows while the hold times stay short means that
+the queue task does not get a worker thread. With an embedding host, check the host's runtime.
+
 ## Upstream alerts and dashboard
 
 The v3.6.5 [alerts] contain 15 rules. The [dashboard] defines 16 query targets.

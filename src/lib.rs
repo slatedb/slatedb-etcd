@@ -14,6 +14,7 @@ pub mod compactor;
 mod failpoint;
 pub mod grpc;
 pub mod lease;
+mod lock;
 pub mod maintenance;
 mod metrics;
 pub mod mvcc;
