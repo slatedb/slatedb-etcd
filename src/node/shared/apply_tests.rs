@@ -362,7 +362,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
             .encode()
             .unwrap();
         storage.checkpoint(20, data).unwrap();
-        assert!(storage.reader().entries(20, 21).is_err());
+        assert!(storage.reader().entries(20, 21).await.is_err());
     }
 
     let (events, _) = mpsc::channel(8);
@@ -507,7 +507,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         // The rebase reports a missing object, not corrupt data.
         let error = executor
             .state
-            .rebase(completion.applied, |_| Ok(1))
+            .rebase(completion.applied, async |_| Ok(1))
             .await
             .unwrap_err();
         assert_eq!(

@@ -96,7 +96,7 @@ impl StateMachine {
     pub(crate) async fn rebase(
         &mut self,
         limit: u64,
-        term: impl FnOnce(u64) -> Result<u64>,
+        term: impl AsyncFnOnce(u64) -> Result<u64>,
     ) -> Result<()> {
         let shared = &self.shared;
         let (current, row, index) = (
@@ -135,9 +135,10 @@ impl StateMachine {
         );
         let extend = index > row && (row..index).contains(&base.applied);
         // Read the term first, so a failed log read leaves the state as it was.
-        let above = extend
-            .then(|| term(index).map(|term| (index, term)))
-            .transpose()?;
+        let above = match extend {
+            true => Some((index, term(index).await?)),
+            false => None,
+        };
         self.adopt_base(base, 0, above).await
     }
 

@@ -398,12 +398,16 @@ async fn a_rebase_without_its_base_checkpoint_uses_one_in_its_range() {
     let mut member = open_at(&store, Some(record_of(x))).await.unwrap();
     assert_eq!((member.base_checkpoint(), member.applied), (Some(x), 5));
     admin.delete_checkpoint(x).await.unwrap();
-    member.rebase(5, |index| Ok(index - 3)).await.unwrap();
+    member.rebase(5, async |index| Ok(index - 3)).await.unwrap();
     assert_eq!(member.base_checkpoint(), Some(w));
     assert_eq!((member.applied, member.applied_term), (5, 2));
     assert_eq!(member.loaded_fields(), leader.loaded_fields());
     lose_manifest(&store, &admin, w).await;
-    let error = member.rebase(5, |index| Ok(index - 3)).await.err().unwrap();
+    let error = member
+        .rebase(5, async |index| Ok(index - 3))
+        .await
+        .err()
+        .unwrap();
     assert!(
         format!("{error:#}").contains("has a row from 3 to 5"),
         "{error:#}"

@@ -345,14 +345,18 @@ impl Executor {
     /// `recovering_job`.
     async fn rebase(&mut self, header: Header, applied: u64) -> Result<()> {
         let log = self.log.clone().context("rebase needs the log")?;
-        self.state.rebase(applied, |index| log.term(index)).await?;
+        self.state
+            .rebase(applied, async |index| log.term(index).await)
+            .await?;
         #[cfg(test)]
         if let Some(hook) = self.before_replay.take() {
             hook()?;
         }
         while self.state.applied < applied {
             let low = self.state.applied + 1;
-            let entries = log.entries(low, (low + BATCH_ENTRIES).min(applied + 1))?;
+            let entries = log
+                .entries(low, (low + BATCH_ENTRIES).min(applied + 1))
+                .await?;
             apply_entries(&mut self.state, entries, header).await?;
         }
         Ok(())
