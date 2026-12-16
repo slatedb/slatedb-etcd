@@ -33,25 +33,17 @@ pub(crate) enum Name {
     OverlayRows,
     /// The ordered set of current keys that counts a Range.
     KeyOrder,
-    /// The applied view for serializable point reads.
-    LocalRead,
     /// The cached client channel of each peer for forwarded requests.
     ForwardChannels,
 }
 
 impl Name {
-    const ALL: [Self; 4] = [
-        Self::OverlayRows,
-        Self::KeyOrder,
-        Self::LocalRead,
-        Self::ForwardChannels,
-    ];
+    const ALL: [Self; 3] = [Self::OverlayRows, Self::KeyOrder, Self::ForwardChannels];
 
     fn label(self) -> &'static str {
         match self {
             Self::OverlayRows => "overlay_rows",
             Self::KeyOrder => "key_order",
-            Self::LocalRead => "local_read",
             Self::ForwardChannels => "forward_channels",
         }
     }
@@ -369,8 +361,8 @@ mod tests {
 
     #[test]
     fn a_waiting_caller_records_the_hold_of_the_other() {
-        let meter = METERS.meter(Name::LocalRead, Mode::Read);
-        let lock = std::sync::Arc::new(RwLock::new(Name::LocalRead, ()));
+        let meter = METERS.meter(Name::ForwardChannels, Mode::Read);
+        let lock = std::sync::Arc::new(RwLock::new(Name::ForwardChannels, ()));
         let before = meter.wait.get_sample_sum();
         let writer = lock.write();
         let reader = std::thread::spawn({
@@ -422,7 +414,7 @@ mod tests {
     /// A fair unlock hands the lock to a waiting writer before the reader can take it again.
     #[test]
     fn a_fair_unlock_lets_a_waiting_writer_in_first() {
-        let lock = std::sync::Arc::new(RwLock::new(Name::LocalRead, false));
+        let lock = std::sync::Arc::new(RwLock::new(Name::ForwardChannels, false));
         let reader = lock.read();
         let writer = std::thread::spawn({
             let lock = lock.clone();
@@ -461,8 +453,6 @@ mod tests {
             "forward_channels/write",
             "key_order/read",
             "key_order/write",
-            "local_read/read",
-            "local_read/write",
             "overlay_rows/read",
             "overlay_rows/write",
         ];

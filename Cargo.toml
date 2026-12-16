@@ -64,6 +64,8 @@ futures = "0.3"
 # Already in the tree through SlateDB. Its read-write lock can hand the lock to waiting threads
 # between the steps of a long hold. See `src/lock.rs`.
 parking_lot = "0.12"
+# Serializable point reads load the latest applied view without a lock. See `node/forwarding.rs`.
+arc-swap = "1.7"
 # The SlateDB clock of the shared writer returns `chrono` times.
 chrono = { version = "0.4", default-features = false }
 

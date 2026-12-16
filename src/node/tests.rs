@@ -2270,6 +2270,57 @@ async fn independent_read_jobs_and_queue_have_separate_bounds() {
     }
 }
 
+/// Serializable reads load the applied view without a lock while the owner replaces it. A
+/// reader never sees an older view after a newer one, and a view that no reader holds drops
+/// when the owner replaces it.
+#[tokio::test]
+async fn local_reads_load_the_latest_view_while_the_owner_publishes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let (events, _receiver) = mpsc::channel(4);
+    let node = Node::open_with_transport(options(dir.path()), events, Some(BTreeMap::new()))
+        .await
+        .unwrap();
+    let publish = |term| {
+        let header = apply::Header {
+            term,
+            ..node.header()
+        };
+        let local = forwarding::LocalRead::new(node.state.read.clone(), header);
+        node.forwarding.publish_local(Some(local));
+    };
+    publish(0);
+    let view = node.forwarding.subscribe();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let (mut last, mut loads) = (0, 0);
+                    while !stop.load(Ordering::Relaxed) {
+                        let term = view.local_read().unwrap().term();
+                        assert!(term >= last, "term {term} after {last}");
+                        (last, loads) = (term, loads + 1);
+                    }
+                    loads
+                })
+            })
+            .collect();
+        for term in 1..=20_000 {
+            publish(term);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+    });
+    assert_eq!(view.local_read().unwrap().term(), 20_000);
+    let last = std::sync::Arc::downgrade(&view.local_read().unwrap());
+    node.forwarding.publish_local(None);
+    assert!(view.local_read().is_none());
+    assert!(last.upgrade().is_none(), "the replaced view stays alive");
+}
+
 #[tokio::test]
 async fn forwarding_uses_live_membership_and_stops_with_its_owner() {
     let dir = tempfile::tempdir().unwrap();
