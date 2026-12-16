@@ -25,6 +25,10 @@ use crate::WriteBatch;
 /// The versions of one key in a segment, in ascending sequence order. `None` is a delete.
 type Versions = Vec<(u64, Option<Bytes>)>;
 
+/// The most rows that one step of `Segment::insert` adds under the write lock. A step holds the
+/// lock for about 150 µs.
+const INSERT_STEP: usize = 1024;
+
 /// The rows of consecutive batches. Only the open segment receives new batches.
 pub(crate) struct Segment {
     rows: RwLock<BTreeMap<Bytes, Versions>>,
@@ -79,15 +83,28 @@ impl Default for Segment {
 }
 
 impl Segment {
+    /// Add the rows of the batch at `seq`, at most `INSERT_STEP` rows at a time. Between two
+    /// steps, the write lock goes to the reads that wait for it.
+    ///
+    /// A view reads only the versions at or below its sequence, and no view has `seq` before
+    /// the queue publishes it after this call. So no view sees a part of the batch.
     fn insert(&self, seq: u64, batch: &WriteBatch) {
-        let mut rows = self.rows.write();
         let mut added = 0;
-        for (key, value) in batch.rows() {
-            added += (key.len() + value.map_or(0, Bytes::len)) as u64;
-            rows.entry(key.clone())
-                .or_default()
-                .push((seq, value.cloned()));
+        let mut batch = batch.rows().peekable();
+        let mut rows = self.rows.write();
+        loop {
+            for (key, value) in batch.by_ref().take(INSERT_STEP) {
+                added += (key.len() + value.map_or(0, Bytes::len)) as u64;
+                rows.entry(key.clone())
+                    .or_default()
+                    .push((seq, value.cloned()));
+            }
+            if batch.peek().is_none() {
+                break;
+            }
+            rows.bump();
         }
+        drop(rows);
         self.bytes.fetch_add(added, Ordering::Relaxed);
         self.last.store(seq, Ordering::Release);
     }
@@ -606,6 +623,62 @@ mod tests {
         assert_eq!(segment.first_after(after_b, &end, 5, None), None);
         assert_eq!(overlay.queue().after(2, 10).len(), 2);
         assert_eq!(overlay.queue().pushed(), 7);
+    }
+
+    /// Large batches go into a segment in several steps while views read it. A view at the
+    /// pushed sequence sees each key at that batch, and never a row of a later batch.
+    #[test]
+    fn concurrent_views_never_see_a_part_of_a_batch() {
+        const KEYS: usize = INSERT_STEP * 3 + 5;
+        let key = |i: usize| format!("k/{i:05}");
+        let mut overlay = Overlay::new(0);
+        let segment = overlay.segments()[0].clone();
+        let queue = overlay.queue();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut checked = 0;
+                        while !done.load(Ordering::Acquire) {
+                            let seq = queue.pushed();
+                            if seq == 0 {
+                                continue;
+                            }
+                            let expected = Bytes::from(seq.to_string());
+                            let end = End::Prefix(b"k/".to_vec());
+                            let mut lower = Bytes::new();
+                            let mut seen = 0;
+                            while let Some((key, value)) = segment.first_after(
+                                Bound::Excluded(lower.as_ref()),
+                                &end,
+                                seq,
+                                None,
+                            ) {
+                                assert_eq!(value.as_ref(), Some(&expected), "{key:?} at {seq}");
+                                seen += 1;
+                                lower = key;
+                            }
+                            assert_eq!(seen, KEYS, "keys at {seq}");
+                            assert_eq!(segment.get(b"k/00000", seq), Some(Some(expected)));
+                            checked += 1;
+                        }
+                        checked
+                    })
+                })
+                .collect();
+            for seq in 1..=40u64 {
+                let value = seq.to_string();
+                let rows: Vec<_> = (0..KEYS).map(|i| (key(i), Some(value.as_str()))).collect();
+                let rows: Vec<_> = rows.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                overlay.push(seq, batch(&rows));
+            }
+            done.store(true, Ordering::Release);
+            for reader in readers {
+                assert!(reader.join().unwrap() > 0);
+            }
+        });
+        assert_eq!(segment.last(), 40);
     }
 
     #[test]
