@@ -366,10 +366,10 @@ impl<R: StateRead> View<'_, R> {
         // The key order of a pinned view holds the count, so a read that can stop early stops
         // once the rows are complete. Other reads scan the interval anyway and count it there,
         // without holding the key order lock.
-        let total = self
-            .keys
-            .filter(|_| out.can_stop())
-            .map(|keys| keys.count(&r.key, &r.range_end));
+        let total = match self.keys.filter(|_| out.can_stop()) {
+            Some(keys) => Some(keys.count(&r.key, &r.range_end).await),
+            None => None,
+        };
         if total.is_some() && r.count_only && !cfg!(debug_assertions) {
             return Ok(total);
         }

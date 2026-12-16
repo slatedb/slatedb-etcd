@@ -1,16 +1,16 @@
-//! Std locks that measure how long callers wait for them and hold them.
+//! Locks that measure how long callers wait for them and hold them.
 //!
-//! Most locks of a member are std locks on Tokio workers. A long hold blocks every worker that
-//! waits for the lock, and with an embedding host these are the host's workers. The wrappers
-//! here record the wait and the hold of each acquisition in two histograms, by lock name and
-//! mode. A hold longer than `SLOW_HOLD` also logs a warning, at most once per `WARN_EVERY` for
-//! each lock.
+//! Most locks of a member are blocking locks on Tokio workers. A long hold blocks every worker
+//! that waits for the lock, and with an embedding host these are the host's workers. The
+//! wrappers here record the wait and the hold of each acquisition in two histograms, by lock
+//! name and mode. A hold longer than `SLOW_HOLD` also logs a warning, at most once per
+//! `WARN_EVERY` for each lock.
 //!
 //! The meters are process-wide, like the read path counters. Embedded members of one process
 //! share them. Each meter is a handle resolved once, so an acquisition does not look up labels.
 //!
-//! A poisoned lock stays usable: the guarded values change only in short steps that cannot
-//! leave them broken.
+//! A poisoned mutex stays usable: the guarded values change only in short steps that cannot
+//! leave them broken. The read-write lock comes from `parking_lot`, which has no poisoning.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,7 +226,8 @@ fn sampled() -> bool {
 
 /// A guard that records its hold time when it drops.
 pub(crate) struct Guard<G> {
-    guard: G,
+    /// `None` only after `unlock_fair`.
+    guard: Option<G>,
     /// The meter and the time of the acquisition. `None` for an acquisition that a sample
     /// skipped.
     held: Option<(&'static Meter, Instant)>,
@@ -236,7 +237,7 @@ impl<G> Guard<G> {
     fn acquire(name: Name, mode: Mode, sample: bool, lock: impl FnOnce() -> G) -> Self {
         if sample && !sampled() {
             return Self {
-                guard: lock(),
+                guard: Some(lock()),
                 held: None,
             };
         }
@@ -246,8 +247,30 @@ impl<G> Guard<G> {
         let since = Instant::now();
         meter.wait.observe((since - start).as_secs_f64());
         Self {
-            guard,
+            guard: Some(guard),
             held: Some((meter, since)),
+        }
+    }
+
+    /// Record the hold since the acquisition.
+    fn release(&mut self) {
+        if let Some((meter, since)) = self.held.take() {
+            let held = since.elapsed();
+            meter.hold.observe(held.as_secs_f64());
+            if held > SLOW_HOLD {
+                METERS.slow(meter, held);
+            }
+        }
+    }
+}
+
+impl<'a, T> Guard<parking_lot::RwLockReadGuard<'a, T>> {
+    /// Unlock and hand the lock to a waiting writer, if one waits. A plain unlock lets this
+    /// thread or another reader take the lock again before the woken writer runs.
+    pub(crate) fn unlock_fair(mut self) {
+        self.release();
+        if let Some(guard) = self.guard.take() {
+            parking_lot::RwLockReadGuard::unlock_fair(guard);
         }
     }
 }
@@ -256,25 +279,23 @@ impl<G: Deref> Deref for Guard<G> {
     type Target = G::Target;
 
     fn deref(&self) -> &G::Target {
-        &self.guard
+        self.guard
+            .as_ref()
+            .expect("a guard is present until it unlocks")
     }
 }
 
 impl<G: DerefMut> DerefMut for Guard<G> {
     fn deref_mut(&mut self) -> &mut G::Target {
-        &mut self.guard
+        self.guard
+            .as_mut()
+            .expect("a guard is present until it unlocks")
     }
 }
 
 impl<G> Drop for Guard<G> {
     fn drop(&mut self) {
-        if let Some((meter, since)) = self.held {
-            let held = since.elapsed();
-            meter.hold.observe(held.as_secs_f64());
-            if held > SLOW_HOLD {
-                METERS.slow(meter, held);
-            }
-        }
+        self.release();
     }
 }
 
@@ -300,9 +321,12 @@ impl<T> Mutex<T> {
     }
 }
 
-/// A std read-write lock with wait and hold meters for each mode.
+/// A read-write lock with wait and hold meters for each mode.
+///
+/// It is a `parking_lot` lock. Its read guard can hand the lock to a waiting writer between
+/// the steps of a long task: see `Guard::unlock_fair`. The std lock has no such handoff.
 pub(crate) struct RwLock<T> {
-    inner: std::sync::RwLock<T>,
+    inner: parking_lot::RwLock<T>,
     name: Name,
 }
 
@@ -310,29 +334,29 @@ impl<T> RwLock<T> {
     pub(crate) fn new(name: Name, value: T) -> Self {
         debug_assert_eq!(name.modes(), [Mode::Read, Mode::Write]);
         Self {
-            inner: std::sync::RwLock::new(value),
+            inner: parking_lot::RwLock::new(value),
             name,
         }
     }
 
-    pub(crate) fn read(&self) -> Guard<std::sync::RwLockReadGuard<'_, T>> {
-        Guard::acquire(self.name, Mode::Read, false, || {
-            self.inner.read().unwrap_or_else(PoisonError::into_inner)
-        })
+    pub(crate) fn read(&self) -> Guard<parking_lot::RwLockReadGuard<'_, T>> {
+        Guard::acquire(self.name, Mode::Read, false, || self.inner.read())
     }
 
     /// Like `read`, but measure only one in `SAMPLE_EVERY` acquisitions of this thread. Use it
     /// where a caller takes the lock once per row.
-    pub(crate) fn read_sampled(&self) -> Guard<std::sync::RwLockReadGuard<'_, T>> {
-        Guard::acquire(self.name, Mode::Read, true, || {
-            self.inner.read().unwrap_or_else(PoisonError::into_inner)
-        })
+    pub(crate) fn read_sampled(&self) -> Guard<parking_lot::RwLockReadGuard<'_, T>> {
+        Guard::acquire(self.name, Mode::Read, true, || self.inner.read())
     }
 
-    pub(crate) fn write(&self) -> Guard<std::sync::RwLockWriteGuard<'_, T>> {
-        Guard::acquire(self.name, Mode::Write, false, || {
-            self.inner.write().unwrap_or_else(PoisonError::into_inner)
-        })
+    pub(crate) fn write(&self) -> Guard<parking_lot::RwLockWriteGuard<'_, T>> {
+        Guard::acquire(self.name, Mode::Write, false, || self.inner.write())
+    }
+
+    /// Tests: whether a thread holds the lock.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.inner.is_locked()
     }
 }
 
@@ -395,6 +419,25 @@ mod tests {
         .unwrap();
         // Other threads can record overlay reads at the same time, never fewer.
         assert!(recorded >= 4, "{recorded}");
+    }
+
+    /// A fair unlock hands the lock to a waiting writer before the reader can take it again.
+    #[test]
+    fn a_fair_unlock_lets_a_waiting_writer_in_first() {
+        let lock = std::sync::Arc::new(RwLock::new(Name::LocalRead, false));
+        let reader = lock.read();
+        let writer = std::thread::spawn({
+            let lock = lock.clone();
+            move || *lock.write() = true
+        });
+        // Let the writer start to wait.
+        std::thread::sleep(Duration::from_millis(50));
+        reader.unlock_fair();
+        assert!(
+            *lock.read(),
+            "the reader took the lock again before the writer"
+        );
+        writer.join().unwrap();
     }
 
     #[test]

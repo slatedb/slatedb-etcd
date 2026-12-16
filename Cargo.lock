@@ -3135,6 +3135,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "lz4_flex",
+ "parking_lot",
  "prometheus 0.14.0",
  "prost",
  "prost-types",
