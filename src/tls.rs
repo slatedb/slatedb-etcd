@@ -357,8 +357,86 @@ impl ConnectionService for Router {
     }
 }
 
+/// The source of the connections of a server loop. Tests use it to inject failures.
+trait Accept {
+    async fn accept(&mut self) -> std::io::Result<tokio::net::TcpStream>;
+
+    /// Set the socket options of an accepted connection.
+    fn prepare(&self, stream: &tokio::net::TcpStream) -> std::io::Result<()>;
+
+    /// The time to wait after the process ran out of a resource, such as file descriptors.
+    fn backoff(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+}
+
+impl Accept for TcpListener {
+    async fn accept(&mut self) -> std::io::Result<tokio::net::TcpStream> {
+        TcpListener::accept(self).await.map(|(stream, _)| stream)
+    }
+
+    fn prepare(&self, stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+        // Send small client and Raft replies without waiting for a delayed ACK.
+        stream.set_nodelay(true)
+    }
+}
+
+/// The effect of an `accept` error on the listener.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptError {
+    /// The error is about one connection. The listener accepts the next one.
+    Connection,
+    /// The process ran out of a resource. The listener waits, then accepts again.
+    Resource,
+    /// The listener cannot accept connections.
+    Fatal,
+}
+
+/// Classify an `accept` error like the accept loops of Hyper and Tonic: only an error of the
+/// listener itself stops it.
+fn accept_error(error: &std::io::Error) -> AcceptError {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+    ) {
+        return AcceptError::Connection;
+    }
+    match error.raw_os_error() {
+        // Linux `accept` returns the pending network error of the new socket. accept(2) tells
+        // the caller to retry, as for EAGAIN.
+        Some(
+            libc::ENETDOWN
+            | libc::EPROTO
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::EHOSTUNREACH
+            | libc::EOPNOTSUPP
+            | libc::ENETUNREACH,
+        ) => AcceptError::Connection,
+        #[cfg(target_os = "linux")]
+        Some(libc::ENONET) => AcceptError::Connection,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => AcceptError::Resource,
+        _ => AcceptError::Fatal,
+    }
+}
+
 pub(crate) async fn serve_until<S: ConnectionService>(
     listener: TcpListener,
+    app: S,
+    tls: Option<Arc<ServerTls>>,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    serve_accepted(listener, app, tls, stop).await
+}
+
+async fn serve_accepted<S: ConnectionService>(
+    mut listener: impl Accept,
     app: S,
     tls: Option<Arc<ServerTls>>,
     stop: impl std::future::Future<Output = ()>,
@@ -372,13 +450,29 @@ pub(crate) async fn serve_until<S: ConnectionService>(
             _ = connections.join_next(), if !connections.is_empty() => continue,
             incoming = listener.accept() => incoming,
         };
-        let (stream, _) = match incoming {
-            Ok(incoming) => incoming,
-            Err(error) => break Err(error.into()),
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(error) => match accept_error(&error) {
+                AcceptError::Connection => {
+                    tracing::debug!(%error, "an incoming connection failed before accept");
+                    continue;
+                }
+                AcceptError::Resource => {
+                    // The wait limits this warning to one for each backoff.
+                    tracing::warn!(%error, "cannot accept a connection, retry after a wait");
+                    tokio::select! {
+                        _ = &mut stop => break Ok(()),
+                        _ = tokio::time::sleep(listener.backoff()) => continue,
+                    }
+                }
+                AcceptError::Fatal => break Err(error.into()),
+            },
         };
-        // Send small client and Raft replies without waiting for a delayed ACK.
-        if let Err(error) = stream.set_nodelay(true) {
-            break Err(error.into());
+        // A peer can reset the connection before this step. Then macOS returns EINVAL. The
+        // connection is not usable, so drop it and accept the next one.
+        if let Err(error) = listener.prepare(&stream) {
+            tracing::debug!(%error, "cannot set up an accepted connection");
+            continue;
         }
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
@@ -602,5 +696,128 @@ mod reload_tests {
             .unwrap_err();
         assert!(error.to_string().contains("HTTP/2"), "{error}");
         task.abort();
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::{accept_error, serve, serve_accepted, Accept, AcceptError};
+    use axum::Router;
+    use std::collections::VecDeque;
+    use std::io::Error;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn app() -> Router {
+        Router::new().route("/", axum::routing::get(|| async { "ok" }))
+    }
+
+    async fn get(url: &str) -> reqwest::StatusCode {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[test]
+    fn only_listener_errors_are_fatal() {
+        for (code, expected) in [
+            (libc::ECONNABORTED, AcceptError::Connection),
+            (libc::ECONNRESET, AcceptError::Connection),
+            (libc::EINTR, AcceptError::Connection),
+            (libc::EAGAIN, AcceptError::Connection),
+            (libc::EPROTO, AcceptError::Connection),
+            (libc::ENETUNREACH, AcceptError::Connection),
+            (libc::EMFILE, AcceptError::Resource),
+            (libc::ENFILE, AcceptError::Resource),
+            (libc::ENOBUFS, AcceptError::Resource),
+            (libc::ENOMEM, AcceptError::Resource),
+            (libc::EBADF, AcceptError::Fatal),
+            (libc::EINVAL, AcceptError::Fatal),
+            (libc::ENOTSOCK, AcceptError::Fatal),
+        ] {
+            let error = Error::from_raw_os_error(code);
+            assert_eq!(accept_error(&error), expected, "{error}");
+        }
+    }
+
+    /// A listener that returns `errors` from `accept` first, then fails the setup of the next
+    /// `failures` connections with EINVAL, as macOS does after a reset.
+    struct Faulty {
+        listener: TcpListener,
+        errors: VecDeque<Error>,
+        failures: AtomicUsize,
+    }
+
+    impl Accept for Faulty {
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            match self.errors.pop_front() {
+                Some(error) => Err(error),
+                None => Accept::accept(&mut self.listener).await,
+            }
+        }
+
+        fn prepare(&self, stream: &TcpStream) -> std::io::Result<()> {
+            let failed = self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            match failed {
+                Ok(_) => Err(Error::from_raw_os_error(libc::EINVAL)),
+                Err(_) => self.listener.prepare(stream),
+            }
+        }
+
+        fn backoff(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+    }
+
+    /// Errors of single connections and a lack of file descriptors do not stop the listener.
+    /// It drops each connection whose setup fails, then serves the next one.
+    #[tokio::test]
+    async fn connection_errors_do_not_stop_the_listener() {
+        const FAILURES: usize = 20;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let errors = [libc::ECONNABORTED, libc::EMFILE, libc::EPROTO, libc::ENFILE];
+        let faulty = Faulty {
+            listener,
+            errors: errors.into_iter().map(Error::from_raw_os_error).collect(),
+            failures: AtomicUsize::new(FAILURES),
+        };
+        let server = tokio::spawn(serve_accepted(faulty, app(), None, std::future::pending()));
+        // Each of these connections fails its setup. The server closes it without a reply.
+        for _ in 0..FAILURES {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0; 1]))
+                .await
+                .expect("the server keeps a connection whose setup failed");
+            assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        }
+        assert_eq!(get(&format!("http://{address}/")).await, 200);
+        assert!(!server.is_finished());
+        server.abort();
+    }
+
+    /// Clients that reset their connections at once do not stop the listener. On macOS a
+    /// reset before `set_nodelay` makes it return EINVAL.
+    #[tokio::test]
+    async fn reset_connections_do_not_stop_the_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, app(), None));
+        for _ in 0..200 {
+            let stream = TcpStream::connect(address).await.unwrap();
+            stream.set_zero_linger().unwrap();
+            drop(stream);
+        }
+        assert_eq!(get(&format!("http://{address}/")).await, 200);
+        assert!(!server.is_finished());
+        server.abort();
     }
 }
