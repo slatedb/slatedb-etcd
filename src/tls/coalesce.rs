@@ -12,12 +12,22 @@
 //! and sends them with that write in one `writev`. A chained large payload therefore still
 //! leaves in one system call together with its frame header.
 //!
-//! Every write is accepted only into `pending` or the socket. `poll_flush` and
-//! `poll_shutdown` send `pending` first, so a flush still means that all accepted bytes
-//! reached the socket. hyper's HTTP/1 and HTTP/2 writers always flush after they write.
+//! Every write is accepted only into `pending` or the socket. `poll_shutdown` sends
+//! `pending` first. `poll_flush` does too, except during a [`Turn`] of the connection task:
+//! then the flush waits for the end of the turn, where the task flushes once
+//! (`local::drive`). hyper's HTTP/1 and HTTP/2 writers always flush after they write.
+//!
+//! h2 flushes at the end of each poll of its connection. A gRPC client that estimates the
+//! bandwidth-delay product sends a PING with its DATA, and h2 answers it in that poll, before
+//! the stream that the DATA woke has run. The 17-byte PING ACK then left in a write of its own,
+//! and the reply in a second one. A turn polls the woken stream and the connection again
+//! before it flushes, so the ACK and the reply leave in one write, as grpc-go's server sends
+//! them.
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -30,14 +40,40 @@ pub(crate) struct Coalesce<T> {
     pending: Vec<u8>,
     /// Bytes at the front of `pending` that the socket already took.
     written: usize,
+    turn: Arc<Turn>,
+}
+
+/// A poll of the connection task, shared by the task and the connection's `Coalesce`. While
+/// the turn is open, a flush only records that bytes wait. The task polls the connection with
+/// the turn closed before it returns, so that poll's flush sends them.
+#[derive(Default)]
+pub(crate) struct Turn {
+    open: AtomicBool,
+    held: AtomicBool,
+}
+
+impl Turn {
+    /// Hold the flushes from now on.
+    pub(crate) fn open(&self) {
+        self.open.store(true, Ordering::Relaxed);
+    }
+
+    /// Flush again from now on. Returns whether a flush was held since the last close, so
+    /// bytes wait for the next one.
+    pub(crate) fn close(&self) -> bool {
+        self.open.store(false, Ordering::Relaxed);
+        self.held.swap(false, Ordering::Relaxed)
+    }
 }
 
 impl<T> Coalesce<T> {
-    pub(crate) fn new(inner: T) -> Self {
+    /// A writer that flushes at once until `turn` opens.
+    pub(crate) fn new(inner: T, turn: Arc<Turn>) -> Self {
         Self {
             inner,
             pending: Vec::new(),
             written: 0,
+            turn,
         }
     }
 
@@ -126,6 +162,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Coalesce<T> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.unsent().is_empty() && this.turn.open.load(Ordering::Relaxed) {
+            this.turn.held.store(true, Ordering::Relaxed);
+            return Poll::Ready(Ok(()));
+        }
         ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -207,7 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn small_writes_leave_in_one_write_at_flush() {
-        let mut io = Coalesce::new(Counting::default());
+        let mut io = Coalesce::new(Counting::default(), Arc::default());
         io.write_all(b"headers").await.unwrap();
         io.write_all(b"data").await.unwrap();
         io.write_all(b"trailers").await.unwrap();
@@ -220,8 +260,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_flush_in_an_open_turn_waits_for_its_close() {
+        let turn = Arc::new(Turn::default());
+        let mut io = Coalesce::new(Counting::default(), turn.clone());
+        turn.open();
+        io.write_all(b"ping ack").await.unwrap();
+        io.flush().await.unwrap();
+        io.write_all(b"reply").await.unwrap();
+        io.flush().await.unwrap();
+        assert_eq!(io.get_ref().writes, 0);
+        assert!(turn.close());
+        io.flush().await.unwrap();
+        assert_eq!(io.get_ref().writes, 1);
+        assert_eq!(io.get_ref().data, b"ping ackreply");
+        // Nothing was held since.
+        assert!(!turn.close());
+        // An open turn does not hold a flush with nothing to send, nor a shutdown.
+        turn.open();
+        io.flush().await.unwrap();
+        io.write_all(b"goaway").await.unwrap();
+        io.shutdown().await.unwrap();
+        assert_eq!(io.get_ref().writes, 2);
+        assert!(!turn.close());
+    }
+
+    #[tokio::test]
     async fn a_large_write_carries_the_held_bytes() {
-        let mut io = Coalesce::new(Counting::default());
+        let mut io = Coalesce::new(Counting::default(), Arc::default());
         let large = vec![7; PENDING_LIMIT + 1];
         io.write_all(b"frame header").await.unwrap();
         io.write_all(&large).await.unwrap();
@@ -236,11 +301,14 @@ mod tests {
     #[tokio::test]
     async fn partial_and_pending_writes_keep_byte_order() {
         for (limit, stall) in [(Some(3), false), (Some(5000), true), (None, true)] {
-            let mut io = Coalesce::new(Counting {
-                limit,
-                stall,
-                ..Default::default()
-            });
+            let mut io = Coalesce::new(
+                Counting {
+                    limit,
+                    stall,
+                    ..Default::default()
+                },
+                Arc::default(),
+            );
             let mut expected = vec![];
             for round in 0..40u32 {
                 let chunk: Vec<u8> = (0..(round * 397) % 12_000)
@@ -261,8 +329,8 @@ mod tests {
     #[tokio::test]
     async fn reads_pass_through() {
         let (client, server) = tokio::io::duplex(64);
-        let mut server = Coalesce::new(server);
-        let mut client = Coalesce::new(client);
+        let mut server = Coalesce::new(server, Arc::default());
+        let mut client = Coalesce::new(client, Arc::default());
         client.write_all(b"ping").await.unwrap();
         client.flush().await.unwrap();
         let mut buf = [0; 4];

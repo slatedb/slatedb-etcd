@@ -484,11 +484,12 @@ async fn serve_accepted<S: ConnectionService>(
             let Some(tls) = tls else {
                 let (executor, streams) = local::executor();
                 let builder = connection_builder(executor);
+                let turn = Arc::new(coalesce::Turn::default());
                 let connection = builder.serve_connection_with_upgrades(
-                    TokioIo::new(coalesce::Coalesce::new(stream)),
+                    TokioIo::new(coalesce::Coalesce::new(stream, turn.clone())),
                     TowerToHyperService::new(app),
                 );
-                let _ = local::drive(connection, streams).await;
+                let _ = local::drive(connection, streams, turn).await;
                 return;
             };
             // Each connection takes the current configuration of the TLS files.
@@ -514,11 +515,12 @@ async fn serve_accepted<S: ConnectionService>(
             };
             let (executor, streams) = local::executor();
             let builder = connection_builder(executor);
+            let turn = Arc::new(coalesce::Turn::default());
             let connection = builder.serve_connection_with_upgrades(
-                TokioIo::new(coalesce::Coalesce::new(stream)),
+                TokioIo::new(coalesce::Coalesce::new(stream, turn.clone())),
                 TowerToHyperService::new(app),
             );
-            let _ = local::drive(connection, streams).await;
+            let _ = local::drive(connection, streams, turn).await;
         });
     };
     drop(listener);
@@ -818,6 +820,58 @@ mod accept_tests {
         }
         assert_eq!(get(&format!("http://{address}/")).await, 200);
         assert!(!server.is_finished());
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// An HTTP/2 frame header: length, type, flags, stream 0.
+    fn frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() as u32;
+        let mut out = len.to_be_bytes()[1..].to_vec();
+        out.extend_from_slice(&[kind, flags, 0, 0, 0, 0]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A PING without any stream is acknowledged at once: the connection task holds its
+    /// flushes only until the end of its turn, and no reply needs to follow.
+    #[tokio::test]
+    async fn a_lone_ping_is_acknowledged() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Router::new(), None));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        hello.extend(frame(4, 0, &[]));
+        client.write_all(&hello).await.unwrap();
+        // Read until the server's SETTINGS, then send a PING alone.
+        let mut pinged = false;
+        let ack = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut header = [0; 9];
+                client.read_exact(&mut header).await.unwrap();
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                let mut payload = vec![0; len];
+                client.read_exact(&mut payload).await.unwrap();
+                if header[3] == 6 && header[4] & 1 == 1 {
+                    return payload;
+                }
+                if header[3] == 4 && header[4] & 1 == 0 && !pinged {
+                    pinged = true;
+                    let mut ping = frame(4, 1, &[]);
+                    ping.extend(frame(6, 0, b"12345678"));
+                    client.write_all(&ping).await.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("the PING is acknowledged");
+        assert_eq!(ack, b"12345678");
         server.abort();
     }
 }
