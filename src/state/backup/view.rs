@@ -81,7 +81,11 @@ async fn copy_view(
     tx: &mpsc::Sender<Chunk>,
 ) -> Result<()> {
     let base = match view.base.checkpoint {
-        Some(id) => Arc::new(Base::open(source.store.clone(), &source.state(), id, None).await?),
+        Some(id) => {
+            let metrics = source.metrics.clone();
+            let state = source.state();
+            Arc::new(Base::open(source.store.clone(), &state, id, None, metrics).await?)
+        }
         None => view.base.clone(),
     };
     let state = SharedView::new(base, view.segments.clone(), view.seq);

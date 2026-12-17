@@ -7,6 +7,8 @@ mod rpc;
 pub(crate) use rpc::{
     GrpcMethod, Observation as RpcObservation, ObservedBody, Observer as RpcObserver,
 };
+mod recorder;
+pub use recorder::SlateDbMetrics;
 mod sample;
 #[cfg(test)]
 pub(crate) use sample::FAMILIES as SNAPSHOT_FAMILIES;

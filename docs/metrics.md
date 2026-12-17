@@ -227,6 +227,41 @@ wakes the Watch streams, so a long Watch queue wait with many streams means that
 behind. A queue wait that grows while the hold times stay short means that the queue task does not
 get a worker thread. With an embedding host, check the host's runtime.
 
+## SlateDB metrics
+
+The member gives SlateDB a recorder, so the SlateDB measurements reach the registry. They cover
+the writer database of the leader, with its compactor and garbage collector, and the checkpoint
+readers of each member. Each series has the label `db="member"`.
+
+A family name is the SlateDB name with `_` in place of each `.`. Counter names end in `_total`.
+SlateDB gauges and up-down counters become gauges. Other families have prefixes such as
+`slatedb_db_`, `slatedb_db_cache_`, `slatedb_compactor_`, and `slatedb_gc_`.
+
+| Family | Meaning |
+| --- | --- |
+| `slatedb_object_store_request_duration_seconds` | Time of each object store request |
+| `slatedb_object_store_request_count_total` | Object store requests |
+| `slatedb_object_store_error_count_total` | Object store requests that failed |
+
+| Label | Values |
+| --- | --- |
+| `component` | `db` (the writer), `reader` (a checkpoint reader), `compactor`, or `gc` |
+| `store_type` | `main`, or `wal` for a separate WAL store |
+| `op` | `get`, `put`, or `delete` |
+| `api` | The object store call, such as `get_range`, `head`, `put`, or `multipart_part` |
+
+The request histogram has buckets from 100 µs to 10 s: 0.1, 0.25, and 0.5 ms, then the SlateDB
+buckets from 1 ms to 10 s. Each try of a retried request counts as one request.
+
+```promql
+histogram_quantile(0.99, sum by (le, component, api) (
+  rate(slatedb_object_store_request_duration_seconds_bucket{db="member"}[5m])
+))
+```
+
+An embedding host can add the SlateDB metrics of its own databases with another `db` value. See
+[embedding](embedding.md#export-host-metrics).
+
 ## Upstream alerts and dashboard
 
 The v3.6.5 [alerts] contain 15 rules. The [dashboard] defines 16 query targets.

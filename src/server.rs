@@ -16,7 +16,7 @@ pub use crate::node::RaftState;
 use crate::node::{Event, LogMemory, Node, NodeOptions};
 use crate::proto::etcdserverpb::{request_op, RangeRequest, RequestOp};
 
-pub use crate::metrics::MetricsLevel;
+pub use crate::metrics::{MetricsLevel, SlateDbMetrics};
 
 /// The default age limit of unflushed shared-mode writes.
 pub const DEFAULT_VIEW_MAX_AGE: Duration = Duration::from_secs(10);

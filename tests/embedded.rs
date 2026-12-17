@@ -1342,6 +1342,104 @@ async fn host_services_share_the_client_listener() {
     }
 }
 
+/// The sample count of the series `name{labels}` in a scrape, or `None` without the series.
+fn sample_count(text: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    let prefix = format!("{name}_count{{");
+    text.lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .find(|line| {
+            labels
+                .iter()
+                .all(|(key, value)| line.contains(&format!("{key}=\"{value}\"")))
+        })
+        .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
+}
+
+/// `/metrics` serves the object store requests of the member database after a write flushes,
+/// by `op` and `api`. A host database in the same registry has its own series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_member_exports_the_slatedb_metrics_of_its_database() {
+    use slatedb_etcd::server::SlateDbMetrics;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::single_node(dir.path());
+    config.view_max_age = Duration::from_millis(500);
+    let registry = slatedb_etcd::prometheus::Registry::new();
+    let host_metrics = SlateDbMetrics::register(&registry, "host").unwrap();
+    config.host_services = HostServices::default().metrics_registry(registry.clone());
+    let server = Server::start(config).await.unwrap();
+    ready(&server).await;
+    // The registry has the member database now, so a second one with its label fails.
+    let error = SlateDbMetrics::register(&registry, "member").err().unwrap();
+    assert!(error.to_string().contains("db=\"member\""), "{error:#}");
+
+    let name = "slatedb_object_store_request_duration_seconds";
+    let member_put = [
+        ("api", "put"),
+        ("component", "db"),
+        ("db", "member"),
+        ("op", "put"),
+        ("store_type", "main"),
+    ];
+    let scrape = || async {
+        let url = format!("{}/metrics", server.client_url());
+        reqwest::get(url).await.unwrap().text().await.unwrap()
+    };
+    let before = sample_count(&scrape().await, name, &member_put).unwrap_or(0.0);
+    put(&server, b"metrics", &[b'v'; 4096]).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let text = loop {
+        let text = scrape().await;
+        if sample_count(&text, name, &member_put).is_some_and(|count| count > before) {
+            break text;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let get = [("db", "member"), ("op", "get")];
+    assert!(sample_count(&text, name, &get).is_some(), "{text}");
+    let bucket = "le=\"0.0001\"";
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with(&format!("{name}_bucket{{")) && line.contains(bucket)),
+        "{text}"
+    );
+    assert!(
+        text.contains("# TYPE slatedb_object_store_request_count_total counter"),
+        "{text}"
+    );
+
+    // A host database on the same store records into the same families with its own label.
+    let s3 = common::s3(dir.path());
+    let host = slatedb::Db::builder("host-db", s3.store().unwrap())
+        .with_metrics_recorder(host_metrics)
+        .build()
+        .await
+        .unwrap();
+    host.put(b"key", b"value").await.unwrap();
+    host.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    host.close().await.unwrap();
+    let host_put = [
+        ("api", "put"),
+        ("component", "db"),
+        ("db", "host"),
+        ("op", "put"),
+    ];
+    let text = scrape().await;
+    assert!(
+        sample_count(&text, name, &host_put).unwrap() > 0.0,
+        "{text}"
+    );
+    assert!(
+        sample_count(&text, name, &member_put).unwrap() > before,
+        "{text}"
+    );
+    server.shutdown().await.unwrap();
+}
+
 /// A host gRPC service cannot replace a built-in service or another host service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_services_reject_a_taken_name() {
