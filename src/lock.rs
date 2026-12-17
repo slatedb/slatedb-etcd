@@ -83,14 +83,22 @@ pub(crate) struct Meters {
     pub(crate) apply_queue: Histogram,
     /// The time from queueing a Watch feed job to its start on the fan-out task.
     pub(crate) watch_queue: Histogram,
+    /// The time from queueing a Raft log job to the start of its execution on the log worker.
+    pub(crate) log_queue: Histogram,
     /// The time of the last slow-hold warning of each lock, in microseconds after `START`.
     warned: [AtomicU64; Name::ALL.len()],
 }
 
-/// The buckets of every histogram here: 1 µs to about 1 s, by factors of 4.
+/// The buckets of the histograms here: 1 µs to about 1 s, by factors of 4.
 fn buckets() -> Result<Vec<f64>> {
     Ok(exponential_buckets(1e-6, 4.0, 11)?)
 }
+
+/// The buckets of the log queue wait: 100 µs to 1 s. A log job waits for the fsync of the job
+/// before it, so its waits are longer than those of the other queues.
+const LOG_QUEUE_BUCKETS: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+];
 
 impl Meters {
     fn new() -> Result<Self> {
@@ -145,6 +153,14 @@ impl Meters {
                 "Time from queueing a Watch view, event batch, or subscription of a member in \
                  this process to its start on the fan-out task.",
             )?,
+            log_queue: Histogram::with_opts(
+                HistogramOpts::new(
+                    "slatedb_etcd_log_queue_wait_duration_seconds",
+                    "Time from queueing a Raft log job of a member in this process to the start \
+                     of its execution on the log worker.",
+                )
+                .buckets(LOG_QUEUE_BUCKETS.to_vec()),
+            )?,
             warned: [const { AtomicU64::new(0) }; Name::ALL.len()],
         })
     }
@@ -156,6 +172,7 @@ impl Meters {
         registry.register(Box::new(self.owner_queue.clone()))?;
         registry.register(Box::new(self.apply_queue.clone()))?;
         registry.register(Box::new(self.watch_queue.clone()))?;
+        registry.register(Box::new(self.log_queue.clone()))?;
         Ok(())
     }
 

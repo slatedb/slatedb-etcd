@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use slatedb::Db;
+use slatedb_common::metrics::MetricsRecorder;
 
 use super::overlay::Overlay;
 use super::view::{Base, SharedView, StateView};
@@ -51,6 +52,8 @@ const BOOTSTRAP: &str = "shared/bootstrap.json";
 const STATE: &str = "shared/state";
 /// A received snapshot that Raft did not install releases its checkpoint after this time.
 const RECEIPT_LIFETIME: Duration = Duration::from_secs(60);
+/// The `db` label of the SlateDB metrics of the member.
+const MEMBER_DB: &str = "member";
 
 fn join(root: &str, name: &str) -> String {
     if root.is_empty() {
@@ -66,6 +69,8 @@ pub(crate) struct Source {
     /// `<prefix>/<sha256(cluster)>`, or empty for a store that holds one cluster.
     root: String,
     pub cache: Arc<dyn slatedb::db_cache::DbCache>,
+    /// The SlateDB recorder of the writer and of the bases of this member.
+    pub metrics: Arc<dyn MetricsRecorder>,
     /// Opens and deletions of checkpoints. One lock orders them. See `Pins`.
     pins: Mutex<Pins>,
     /// Bases of received snapshots that no install took yet, with their receive time. An
@@ -212,6 +217,7 @@ impl Source {
             &self.state(),
             id,
             Some(self.cache.clone()),
+            self.metrics.clone(),
         )
         .await?;
         let base = Arc::new(base);
@@ -403,7 +409,8 @@ impl Source {
         let mut builder = Db::builder(self.state(), self.store.clone())
             .with_db_cache(self.cache.clone(), 0)
             .with_settings(settings)
-            .with_block_cache_policy(block_cache_policy());
+            .with_block_cache_policy(block_cache_policy())
+            .with_metrics_recorder(self.metrics.clone());
         if let Some(clock) = clock {
             builder = builder.with_system_clock(clock);
         }
@@ -692,6 +699,7 @@ pub(crate) fn offline_source(
         store,
         root: root.to_owned(),
         cache: cache.build(),
+        metrics: Arc::new(slatedb_common::metrics::NoopMetricsRecorder),
         pins: Mutex::default(),
         received: Mutex::default(),
         #[cfg(test)]
@@ -1323,6 +1331,7 @@ impl StateMachine {
             store: store.clone(),
             root: root.to_owned(),
             cache: cache.build(),
+            metrics: crate::metrics::SlateDbMetrics::register(&registry, MEMBER_DB)?,
             pins: Mutex::default(),
             received: Mutex::default(),
             #[cfg(test)]

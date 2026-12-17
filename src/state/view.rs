@@ -57,14 +57,17 @@ impl Base {
     /// the checkpoint.
     ///
     /// A base shares the member's block `cache`. A backup opens its checkpoint for one
-    /// sequential scan without a cache.
+    /// sequential scan without a cache. The reader records its object store requests in
+    /// `metrics`.
     pub(crate) async fn open(
         store: Arc<dyn slatedb::object_store::ObjectStore>,
         root: &str,
         id: uuid::Uuid,
         cache: Option<Arc<dyn slatedb::db_cache::DbCache>>,
+        metrics: Arc<dyn slatedb_common::metrics::MetricsRecorder>,
     ) -> anyhow::Result<Self> {
         let builder = DbReader::builder(root.to_owned(), store)
+            .with_metrics_recorder(metrics)
             .with_reader_mode(DbReaderMode::Checkpoint(id))
             .with_options(DbReaderOptions {
                 skip_wal_replay: true,
@@ -670,7 +673,10 @@ mod tests {
             .unwrap()
             .id;
         let cache = crate::state::StateCache::default().build();
-        let base = Base::open(store, "state", id, Some(cache)).await.unwrap();
+        let metrics = Arc::new(slatedb_common::metrics::NoopMetricsRecorder);
+        let base = Base::open(store, "state", id, Some(cache), metrics)
+            .await
+            .unwrap();
         assert_eq!(base.applied, 3);
         (db, Arc::new(base))
     }
@@ -972,7 +978,8 @@ mod tests {
             .id;
         let open = || async {
             let cache = crate::state::StateCache::default().build();
-            Base::open(store.clone(), "state", id, Some(cache))
+            let metrics = Arc::new(slatedb_common::metrics::NoopMetricsRecorder);
+            Base::open(store.clone(), "state", id, Some(cache), metrics)
                 .await
                 .unwrap()
         };

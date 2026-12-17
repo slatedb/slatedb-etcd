@@ -58,6 +58,7 @@ histogram_quantile(0.99,
 ```
 
 The WAL histogram uses the same bucket boundaries as etcd. It measures the required platform sync.
+A sync longer than 50 ms also logs a warning with its wall-clock start time and duration.
 The backend commit histogram measures explicit SlateDB flush calls. Storage engines commit at
 different times. The size gauge uses the same manifest estimate and logical floor as Status.
 Peer byte counters exclude transport framing. A transport receipt cannot confirm a Raft commit.
@@ -190,7 +191,8 @@ one object store read. A low data hit ratio with a slow row read time means cold
 ## Lock and queue waits
 
 Every member also exports these histograms. Like the read path counters, they describe the whole
-process. Their buckets go from 1 µs to about 1 s, by factors of 4.
+process. Their buckets go from 1 µs to about 1 s, by factors of 4. The log queue histogram
+has buckets from 100 µs to 1 s.
 
 | Family | Meaning |
 | --- | --- |
@@ -199,6 +201,7 @@ process. Their buckets go from 1 µs to about 1 s, by factors of 4.
 | `slatedb_etcd_owner_queue_wait_duration_seconds` | Time of a client request in the owner queue |
 | `slatedb_etcd_apply_queue_wait_duration_seconds` | Time of an apply job in the apply queue |
 | `slatedb_etcd_watch_queue_wait_duration_seconds` | Time of a Watch feed job in the fan-out queue |
+| `slatedb_etcd_log_queue_wait_duration_seconds` | Time of a Raft log job in the log worker queue |
 
 | `lock` | Modes | Protects |
 | --- | --- | --- |
@@ -224,8 +227,46 @@ the start of their handling. The apply queue wait goes from the submit of a comm
 start of its apply. The Watch queue wait goes from the owner's send of a new view, an event batch, a
 new subscription, or a create barrier to the start of its fan-out. A fan-out task, not the owner,
 wakes the Watch streams, so a long Watch queue wait with many streams means that the fan-out falls
-behind. A queue wait that grows while the hold times stay short means that the queue task does not
-get a worker thread. With an embedding host, check the host's runtime.
+behind. The log queue wait goes from the owner's queueing of a Raft log job to the start of its
+execution on the log worker. A log job waits for the write and fsync of the job before it, so a
+long log queue wait with slow fsyncs means that the disk limits the writes. A queue wait that
+grows while the hold times stay short means that the queue task does not get a worker thread.
+With an embedding host, check the host's runtime.
+
+## SlateDB metrics
+
+The member gives SlateDB a recorder, so the SlateDB measurements reach the registry. They cover
+the writer database of the leader, with its compactor and garbage collector, and the checkpoint
+readers of each member. Each series has the label `db="member"`.
+
+A family name is the SlateDB name with `_` in place of each `.`. Counter names end in `_total`.
+SlateDB gauges and up-down counters become gauges. Other families have prefixes such as
+`slatedb_db_`, `slatedb_db_cache_`, `slatedb_compactor_`, and `slatedb_gc_`.
+
+| Family | Meaning |
+| --- | --- |
+| `slatedb_object_store_request_duration_seconds` | Time of each object store request |
+| `slatedb_object_store_request_count_total` | Object store requests |
+| `slatedb_object_store_error_count_total` | Object store requests that failed |
+
+| Label | Values |
+| --- | --- |
+| `component` | `db` (the writer), `reader` (a checkpoint reader), `compactor`, or `gc` |
+| `store_type` | `main`, or `wal` for a separate WAL store |
+| `op` | `get`, `put`, or `delete` |
+| `api` | The object store call, such as `get_range`, `head`, `put`, or `multipart_part` |
+
+The request histogram has buckets from 100 µs to 10 s: 0.1, 0.25, and 0.5 ms, then the SlateDB
+buckets from 1 ms to 10 s. Each try of a retried request counts as one request.
+
+```promql
+histogram_quantile(0.99, sum by (le, component, api) (
+  rate(slatedb_object_store_request_duration_seconds_bucket{db="member"}[5m])
+))
+```
+
+An embedding host can add the SlateDB metrics of its own databases with another `db` value. See
+[embedding](embedding.md#export-host-metrics).
 
 ## Upstream alerts and dashboard
 

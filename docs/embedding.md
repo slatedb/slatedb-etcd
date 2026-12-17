@@ -247,12 +247,31 @@ Use the `prometheus` crate that `slatedb_etcd::prometheus` re-exports.
 The member does not read the default registry of the `prometheus` crate.
 
 The member uses the names `etcd_*`, `slatedb_etcd_*`, `grpc_server_*`, and `promhttp_*`.
-On Linux it also uses `process_*`.
+On Linux it also uses `process_*`. Its [SlateDB metrics](metrics.md#slatedb-metrics) use
+`slatedb_*` with the label `db="member"`.
 `start` fails when the registry already has one of the member names, and the error names it.
 A host registration of a member name after the start also fails.
 The meters stay in the registry after shutdown or a failed start.
 Give each start a new registry.
 Without a registry, the member uses a registry of its own and serves only that one.
+
+A host can export the SlateDB metrics of its own databases in the same registry.
+`SlateDbMetrics` is a SlateDB recorder whose series have a `db` label:
+
+```rust
+use slatedb_etcd::server::SlateDbMetrics;
+
+let metrics = SlateDbMetrics::register(&registry, "catalog")?;
+let db = slatedb::Db::builder("catalog", store)
+    .with_metrics_recorder(metrics.clone())
+    .build()
+    .await?;
+```
+
+Each recorder in a registry needs its own `db` value. The member uses `member`.
+`register` fails for a value that the registry already has, and the error names it.
+Several databases can share one recorder, such as a writer and its readers.
+Their series with the same labels then add up.
 
 Go programs use the official `go.etcd.io/etcd/client/v3` client.
 Configure it with the advertised client endpoints.
