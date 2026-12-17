@@ -46,6 +46,8 @@ pub(in crate::node) struct LogTask {
     reads: Vec<raft::ReadState>,
     responses: Vec<Response>,
     stats_response: Option<Response>,
+    /// The queue time of this job, or of the earliest job that it joined.
+    queued: std::time::Instant,
 }
 
 /// What `Node` does for a finished job, in this order: it gives the Ready number to Raft, records
@@ -131,6 +133,7 @@ impl LogPipeline {
             reads,
             responses: vec![],
             stats_response: None,
+            queued: std::time::Instant::now(),
         });
     }
 
@@ -200,6 +203,7 @@ impl LogPipeline {
             worker.submit(log::Work {
                 id: task.id,
                 job,
+                queued: task.queued,
                 delay: Duration::from_millis(if reading {
                     self.read_delay_ms
                 } else {
@@ -331,5 +335,6 @@ fn join_log(task: &mut LogTask, next: LogTask) -> Result<()> {
     task.messages.extend(next.messages);
     task.reads.extend(next.reads);
     task.responses.extend(next.responses);
+    task.queued = task.queued.min(next.queued);
     Ok(())
 }

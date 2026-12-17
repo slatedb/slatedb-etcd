@@ -5,11 +5,14 @@ use std::io::{self, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use raft_engine::env::{DefaultFileSystem, FileSystem, Handle, Permission, WriteExt};
 
 pub(super) struct LogFileSystem(pub crate::metrics::Wal);
+
+/// A log file sync longer than this logs a warning with its start time and duration.
+const SLOW_SYNC: Duration = Duration::from_millis(50);
 
 pub(super) struct LogHandle {
     inner: Arc<<DefaultFileSystem as FileSystem>::Handle>,
@@ -28,9 +31,19 @@ impl Handle for LogHandle {
     }
 
     fn sync(&self) -> io::Result<()> {
+        let started = SystemTime::now();
         let start = Instant::now();
         let result = self.sync_file();
-        self.metrics.fsync.observe(start.elapsed().as_secs_f64());
+        let took = start.elapsed();
+        self.metrics.fsync.observe(took.as_secs_f64());
+        if took > SLOW_SYNC {
+            tracing::warn!(
+                started = %humantime::format_rfc3339_micros(started),
+                took_ms = took.as_secs_f64() * 1e3,
+                ok = result.is_ok(),
+                "a Raft log file sync took more than 50 ms"
+            );
+        }
         result
     }
 }

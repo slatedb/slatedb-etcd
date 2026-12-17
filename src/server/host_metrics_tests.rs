@@ -635,11 +635,13 @@ async fn host_grpc_services_need_descriptors() {
     }
 }
 
-/// A client Put waits in the owner and apply queues, and its view and event batch in the Watch
-/// queue. The scrape shows the three queue histograms and the lock histograms.
+/// A client Put waits in the owner and apply queues, its log write in the log queue, and its
+/// view and event batch in the Watch queue. The scrape shows the four queue histograms and the
+/// lock histograms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_records_its_queue_waits() {
     use crate::lock::METERS;
+    use prometheus::core::Collector;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(config(dir.path(), HostServices::default()))
         .await
@@ -648,6 +650,7 @@ async fn a_put_records_its_queue_waits() {
     let owner = METERS.owner_queue.get_sample_count();
     let apply = METERS.apply_queue.get_sample_count();
     let watch = METERS.watch_queue.get_sample_count();
+    let log = METERS.log_queue.get_sample_count();
     crate::proto::etcdserverpb::kv_client::KvClient::connect(server.client_url())
         .await
         .unwrap()
@@ -662,6 +665,19 @@ async fn a_put_records_its_queue_waits() {
     assert!(METERS.owner_queue.get_sample_count() > owner);
     assert!(METERS.apply_queue.get_sample_count() > apply);
     assert!(METERS.watch_queue.get_sample_count() > watch);
+    assert!(METERS.log_queue.get_sample_count() > log);
+    let bounds: Vec<f64> = METERS
+        .log_queue
+        .collect()
+        .remove(0)
+        .take_metric()
+        .remove(0)
+        .get_histogram()
+        .get_bucket()
+        .iter()
+        .map(|bucket| bucket.upper_bound())
+        .collect();
+    assert_eq!((bounds[0], bounds[bounds.len() - 1]), (0.0001, 1.0));
     let text = scrape(&server).await;
     for name in [
         "slatedb_etcd_lock_wait_duration_seconds",
@@ -669,6 +685,7 @@ async fn a_put_records_its_queue_waits() {
         "slatedb_etcd_owner_queue_wait_duration_seconds",
         "slatedb_etcd_apply_queue_wait_duration_seconds",
         "slatedb_etcd_watch_queue_wait_duration_seconds",
+        "slatedb_etcd_log_queue_wait_duration_seconds",
     ] {
         assert!(families(&text).contains(name), "{name}");
     }

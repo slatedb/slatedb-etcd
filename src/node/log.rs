@@ -135,6 +135,8 @@ impl Job {
 pub(super) struct Work {
     pub id: u64,
     pub job: Job,
+    /// The time when the owner queued the job, or the earliest of joined jobs.
+    pub queued: std::time::Instant,
     pub delay: Duration,
     pub fail: bool,
 }
@@ -152,6 +154,7 @@ struct Executor {
 
 impl Executor {
     fn execute(&mut self, work: Work) -> Result<Completion> {
+        crate::lock::queued(&crate::lock::METERS.log_queue, work.queued);
         ensure!(
             !work.fail || !work.job.writes(),
             "injected Raft log write failure"
