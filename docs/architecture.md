@@ -472,12 +472,12 @@ A member that is the only voter campaigns when the loop starts, like etcd's elec
 It waits for its election timeout instead when its committed backlog leaves the pending log no
 room for the term-start entries.
 A member of more voters probes its peers when the loop starts. Once more than one peer is active,
-it advances its election timer to two ticks before the shortest timeout, as etcd does. See
+it adds the election timeout less two ticks to its election timer, as etcd does. See
 [configuration](configuration.md#raft-timing).
-Unlike etcd, the advance stops at that point. etcd always adds the election timeout less two
-ticks, so a late peer report after normal ticks can end its timer at once. Only a follower that
-knows no leader and has not campaigned advances. A probe counts for this advance only, not for
-the reconfiguration health check. `/status` lists each advance in
+Unlike etcd, the timer stops one tick before the randomized timeout that Raft drew. In etcd, a
+late peer report after normal ticks can end the timer inside the advance and start a campaign
+there. Only a follower that knows no leader and has not campaigned advances. A probe counts for
+this advance only, not for the reconfiguration health check. `/status` lists each advance in
 `initial_election_tick_advances`.
 
 Status separates `raft_commit_index`, the log-worker-confirmed `commit_index`, and

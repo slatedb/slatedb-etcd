@@ -73,15 +73,16 @@ impl Node {
         self.advance_election_ticks();
     }
 
-    /// Once more than one peer is active, move the election timer to the election timeout less
-    /// two ticks, as etcd's `advanceTicks`. The timeout that Raft draws is at least one election
-    /// timeout, so a follower still has two ticks to hear from a leader. Pre-vote and
-    /// check-quorum keep a member that misses them from disrupting a live leader. The member
-    /// decides once: a late report after that, or after `TICK_ADVANCE_WAIT`, does nothing.
+    /// Once more than one peer is active, add the election timeout less two ticks to the election
+    /// timer, as etcd's `advanceTicks`. Pre-vote and check-quorum keep a member that then misses
+    /// the heartbeats of a live leader from disrupting it. The member decides once: a late
+    /// report after that, or after `TICK_ADVANCE_WAIT`, does nothing.
     ///
-    /// Two differences from etcd, which adds the full `ElectionTicks - 2`:
-    /// - The advance stops at two ticks before the shortest timeout. A late report, after
-    ///   normal ticks, would otherwise end the timer at once and campaign inside this call.
+    /// Two differences from etcd:
+    /// - The timer stops one tick before the randomized timeout that Raft drew. etcd adds the
+    ///   full `ElectionTicks - 2`, so after normal ticks its timer can reach the timeout and
+    ///   campaign inside the advance. Here the next tick, at the earliest, starts the pre-vote.
+    ///   Where etcd would not campaign inside the advance, both add the same ticks.
     /// - Only a follower that knows no leader and has not campaigned advances. Heartbeats reset
     ///   the timer of a follower with a leader, a campaign has its own timer, and an advanced
     ///   leader would run its quorum check early. A role change ends the advance (`run_loop`).
@@ -106,8 +107,8 @@ impl Node {
         {
             return;
         }
-        let target = raft.election_timeout() - 2;
-        let ticks = target.saturating_sub(raft.election_elapsed);
+        let ticks = (raft.election_timeout() - 2)
+            .min((raft.randomized_election_timeout() - 1).saturating_sub(raft.election_elapsed));
         tracing::info!(
             node = self.options.id,
             active,
@@ -115,7 +116,7 @@ impl Node {
             "initialized peer connections; fast-forwarding election ticks"
         );
         // The same as `ticks` calls of `RawNode::tick` on a follower: the timer stays below the
-        // shortest timeout, so no campaign starts.
+        // randomized timeout, so no campaign starts.
         self.raw.raft.election_elapsed += ticks;
         self.tick_advances
             .push((ticks, self.raw.raft.election_elapsed));

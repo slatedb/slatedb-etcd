@@ -226,8 +226,8 @@ pub struct ServerConfig {
     /// etcd's `--heartbeat-interval` and `--election-timeout`. 100 ms and 1 s by default.
     pub raft_timing: crate::node::RaftTiming,
     /// etcd's `--initial-election-tick-advance`: a member of more than one voter that sees more
-    /// than one active peer within 5 s of its start advances its election timer to two ticks
-    /// before the shortest election timeout. On by default.
+    /// than one active peer within 5 s of its start adds the election timeout less two ticks to
+    /// its election timer, and stops one tick before its randomized timeout. On by default.
     pub initial_election_tick_advance: bool,
     /// The gRPC services and HTTP routes of the host on the client listener. None by default.
     pub host_services: HostServices,

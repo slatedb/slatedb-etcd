@@ -3252,7 +3252,17 @@ async fn sent(node: &mut Node, peer: u64, success: bool) {
 /// A voter of three with manual links to its peers, the advance started, and its flag set. The
 /// receiver takes the messages to the peers.
 async fn advancing_node(dir: &std::path::Path, advance: bool) -> (Node, mpsc::Receiver<Message>) {
+    advancing_node_with(dir, RaftTiming::default(), advance).await
+}
+
+/// `advancing_node` with this Raft timing.
+async fn advancing_node_with(
+    dir: &std::path::Path,
+    timing: RaftTiming,
+    advance: bool,
+) -> (Node, mpsc::Receiver<Message>) {
     let mut config = options(dir);
+    config.raft_timing = timing;
     config.initial_election_tick_advance = advance;
     config.strict_reconfiguration = true;
     let (events, _) = mpsc::channel(256);
@@ -3266,7 +3276,7 @@ async fn advancing_node(dir: &std::path::Path, advance: bool) -> (Node, mpsc::Re
 }
 
 /// etcd's initial election tick advance: a voter of three waits until both peers are active,
-/// then moves its election timer to the election timeout less two ticks, one time. It does not
+/// then adds the election timeout less two ticks to its election timer, one time. It does not
 /// campaign then. With the flag off, the timer stays.
 #[tokio::test]
 async fn the_election_timer_advances_once_two_peers_are_active() {
@@ -3320,22 +3330,42 @@ async fn a_failed_send_clears_a_probed_peer() {
     assert_eq!(node.tick_advances.len(), 1);
 }
 
-/// A report that comes after normal ticks moves the timer only to two ticks before the shortest
-/// timeout. etcd would add the full advance, end the timer, and campaign inside the handler.
+/// A report that comes after normal ticks adds the election timeout less two ticks, as etcd, but
+/// stops one tick before the randomized timeout. With E = 6 and two ticks gone, a drawn timeout
+/// of 6 ends the timer at 5, not at 6 as in etcd, which would campaign inside the handler. A
+/// timeout of 9 gets the full four ticks and ends at 6. Neither sends a message.
 #[tokio::test]
-async fn a_late_report_leaves_two_ticks_before_the_shortest_timeout() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut node, _messages) = advancing_node(dir.path(), true).await;
-    let timeout = node.raw.raft.election_timeout();
-    node.raw.raft.set_randomized_election_timeout(timeout);
-    node.tick_raft().unwrap();
-    node.tick_raft().unwrap();
-    probed(&mut node, 2).await;
-    probed(&mut node, 3).await;
-    assert_eq!(node.raw.raft.state, StateRole::Follower);
-    assert!(node.raw.raft.msgs.is_empty(), "{:?}", node.raw.raft.msgs);
-    assert_eq!(node.raw.raft.election_elapsed, timeout - 2);
-    assert_eq!(node.tick_advances, vec![(timeout - 4, timeout - 2)]);
+async fn a_late_report_stops_one_tick_before_the_randomized_timeout() {
+    for (drawn, timer) in [(6, 5), (9, 6)] {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = RaftTiming::new(100, 600).unwrap();
+        let (mut node, _messages) = advancing_node_with(dir.path(), timing, true).await;
+        assert_eq!(node.raw.raft.election_timeout(), 6);
+        node.raw.raft.set_randomized_election_timeout(drawn);
+        node.tick_raft().unwrap();
+        node.tick_raft().unwrap();
+        assert_eq!(node.raw.raft.election_elapsed, 2);
+        let term = node.raw.raft.term;
+        probed(&mut node, 2).await;
+        probed(&mut node, 3).await;
+        assert_eq!(node.raw.raft.election_elapsed, timer, "drawn {drawn}");
+        assert_eq!(
+            node.tick_advances,
+            vec![(timer - 2, timer)],
+            "drawn {drawn}"
+        );
+        assert_eq!(node.raw.raft.state, StateRole::Follower, "drawn {drawn}");
+        assert_eq!(node.raw.raft.term, term, "drawn {drawn}");
+        assert!(
+            node.raw.raft.msgs.is_empty(),
+            "drawn {drawn}: {:?}",
+            node.raw.raft.msgs
+        );
+        // The next tick may end the timer. It starts the pre-vote then, not before.
+        node.tick_raft().unwrap();
+        let campaigned = node.raw.raft.state == StateRole::PreCandidate;
+        assert_eq!(campaigned, timer + 1 == drawn, "drawn {drawn}");
+    }
 }
 
 /// A report that comes after the member heard from a leader, or after it started a campaign,
