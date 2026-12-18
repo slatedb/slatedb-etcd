@@ -471,6 +471,14 @@ Startup disk reads run before the Raft event loop begins.
 A member that is the only voter campaigns when the loop starts, like etcd's election tick advance.
 It waits for its election timeout instead when its committed backlog leaves the pending log no
 room for the term-start entries.
+A member of more voters probes its peers when the loop starts. Once more than one peer is active,
+it advances its election timer to two ticks before the shortest timeout, as etcd does. See
+[configuration](configuration.md#raft-timing).
+Unlike etcd, the advance stops at that point. etcd always adds the election timeout less two
+ticks, so a late peer report after normal ticks can end its timer at once. Only a follower that
+knows no leader and has not campaigned advances. A probe counts for this advance only, not for
+the reconfiguration health check. `/status` lists each advance in
+`initial_election_tick_advances`.
 
 Status separates `raft_commit_index`, the log-worker-confirmed `commit_index`, and
 `applied_index`. It also reports `cached_last_log_index`, `log_busy`, `queued_log_jobs`,

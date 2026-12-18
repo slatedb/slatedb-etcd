@@ -286,6 +286,7 @@ impl Simulation {
                 restore: None,
                 state_disk_cache_dir: None,
                 raft_timing: self.timing,
+                initial_election_tick_advance: true,
                 registry: None,
                 object_store: crate::object::Config::Test(store, "root".into()),
                 strict_reconfiguration: false,

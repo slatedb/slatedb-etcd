@@ -1601,43 +1601,131 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     server.shutdown().await.unwrap();
 }
 
-/// The run loop ticks Raft at the configured heartbeat. With a 300 ms heartbeat and a 3 s
-/// election timeout, a member campaigns after at least 10 ticks; the first tick comes at once, so
-/// that takes 2.7 s. Ticked by the 100 ms member timer, every randomized timeout of 10 to 19
-/// ticks would end within 1.9 s.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_first_election_waits_for_the_configured_timeout() {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dir = tempfile::tempdir().unwrap();
+/// Start three shared voters on `store` with `timing`, with the initial election tick advance
+/// on or off.
+async fn three_voters(
+    store: &Arc<dyn ObjectStore>,
+    dir: &std::path::Path,
+    timing: crate::node::RaftTiming,
+    advance: bool,
+) -> Vec<Server> {
     let peers: std::collections::BTreeMap<u64, String> =
         (1..=3).map(|id| (id, crate::server::test_port())).collect();
-    let started = Instant::now();
     let mut servers = vec![];
     for id in 1..=3 {
         let store = Arc::new(FaultStore::new(store.clone()));
-        let mut config = shared_config(&dir.path().join(id.to_string()), &store);
+        let mut config = shared_config(&dir.join(id.to_string()), &store);
         config.id = id;
         config.listen = peers[&id].parse().unwrap();
         config.peers = peers.clone();
         config.client_peers = peers.clone();
-        config.raft_timing = crate::node::RaftTiming::new(300, 3000).unwrap();
+        config.raft_timing = timing;
+        config.initial_election_tick_advance = advance;
         servers.push(Server::start(config).await.unwrap());
     }
-    let elected = loop {
-        let mut leading = false;
-        for server in &servers {
-            leading |= status(server).await["role"] == "Leader";
-        }
-        if leading {
-            break started.elapsed();
+    servers
+}
+
+/// The time from `started` until a member of `servers` leads, and that member.
+async fn first_leader(servers: &[Server], started: Instant) -> (Duration, u64) {
+    loop {
+        for server in servers {
+            let status = status(server).await;
+            if status["role"] == "Leader" {
+                return (started.elapsed(), status["id"].as_u64().unwrap());
+            }
         }
         assert!(started.elapsed() < Duration::from_secs(30), "no leader");
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
+}
+
+/// The run loop ticks Raft at the configured heartbeat. With a 300 ms heartbeat and a 3 s
+/// election timeout, a member campaigns after at least 10 ticks; the first tick comes at once, so
+/// that takes 2.7 s. Ticked by the 100 ms member timer, every randomized timeout of 10 to 19
+/// ticks would end within 1.9 s. The initial election tick advance is off here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_election_waits_for_the_configured_timeout() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let timing = crate::node::RaftTiming::new(300, 3000).unwrap();
+    let started = Instant::now();
+    let servers = three_voters(&store, dir.path(), timing, false).await;
+    let (elected, _) = first_leader(&servers, started).await;
     assert!(
         elected >= Duration::from_millis(2500),
         "elected after {elected:?}"
     );
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// etcd's initial election tick advance: three voters stop and start again. Once both peers are
+/// active, each member moves its election timer to two ticks before the shortest timeout, one
+/// time. A 500 ms tick leaves a second between the first advance and the first campaign, while
+/// the starts take tens of milliseconds. The members then elect a leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_cluster_advances_each_election_timer_once() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let timing = crate::node::RaftTiming::new(500, 5000).unwrap();
+    let servers = three_voters(&store, dir.path(), timing, true).await;
+    first_leader(&servers, Instant::now()).await;
+    let mut configs = vec![];
+    for server in servers {
+        configs.push(server.config().clone());
+        server.shutdown().await.unwrap();
+    }
+    let mut servers = vec![];
+    for config in configs {
+        servers.push(Server::start(config).await.unwrap());
+    }
+    first_leader(&servers, Instant::now()).await;
+    let target = timing.election_ticks() as u64 - 2;
+    for server in &servers {
+        let status = status(server).await;
+        let advances = status["initial_election_tick_advances"].as_array().unwrap();
+        assert_eq!(advances.len(), 1, "{status}");
+        assert_eq!(advances[0]["timer"], target, "{status}");
+        let ticks = advances[0]["ticks"].as_u64().unwrap();
+        assert!(ticks > 0 && ticks <= target, "{status}");
+    }
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// A follower that restarts while the other two voters keep their leader also advances its
+/// timer. The heartbeats of the leader reach it in time, and pre-vote and check-quorum would
+/// refuse its campaign. The leader and the term stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_follower_keeps_the_leader_and_the_term() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let timing = crate::node::RaftTiming::default();
+    let mut servers = three_voters(&store, dir.path(), timing, true).await;
+    let (_, leader) = first_leader(&servers, Instant::now()).await;
+    let term = status(&servers[leader as usize - 1]).await["term"].clone();
+    let follower = if leader == 1 { 2 } else { 1 };
+    let stopped = servers.remove(follower as usize - 1);
+    let config = stopped.config().clone();
+    stopped.shutdown().await.unwrap();
+    servers.insert(follower as usize - 1, Server::start(config).await.unwrap());
+    eventually("the restarted follower to see the leader", async || {
+        status(&servers[follower as usize - 1]).await["leader_id"] == leader
+    })
+    .await;
+    // Three election timeouts: an advanced timer that the leader did not reset would end.
+    tokio::time::sleep(timing.tick() * 3 * timing.election_ticks() as u32).await;
+    for server in &servers {
+        let status = status(server).await;
+        assert_eq!(
+            (&status["leader_id"], &status["term"]),
+            (&leader.into(), &term),
+            "{status}"
+        );
+    }
     for server in servers {
         server.shutdown().await.unwrap();
     }

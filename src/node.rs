@@ -129,6 +129,8 @@ pub enum Event {
         snapshot: bool,
         success: bool,
     },
+    /// A startup probe reached this peer. See `crate::peer::probe`.
+    PeerProbed(u64),
     /// The shared-mode publisher created this checkpoint with this row `F`. The leader
     /// announces it. The reply tells whether Raft took the proposal.
     ViewCheckpoint(uuid::Uuid, u64, Option<tokio::sync::oneshot::Sender<bool>>),
@@ -264,6 +266,8 @@ pub struct NodeOptions {
     pub restore: Option<crate::state::shared::Restore>,
     /// etcd's `--heartbeat-interval` and `--election-timeout`.
     pub raft_timing: RaftTiming,
+    /// etcd's `--initial-election-tick-advance`. See `Node::advance_election_ticks`.
+    pub initial_election_tick_advance: bool,
     /// The registry of the member's meters. `None` selects a new registry of this member.
     pub registry: Option<prometheus::Registry>,
 }
@@ -329,6 +333,14 @@ pub struct Node {
     peer: crate::peer::Identity,
     /// This process can propose entries only after an election advances the stored term.
     startup_term: u64,
+    /// This member started with `join` on an empty Raft directory.
+    fresh_join: bool,
+    /// The end of the wait for active peers before the initial election tick advance. `None`
+    /// when the advance ended or does not apply.
+    tick_advance_until: Option<Instant>,
+    /// Each initial election tick advance: the ticks added, and the election timer after it.
+    /// `/status` shows them.
+    tick_advances: Vec<(usize, usize)>,
     last_observed_leader: u64,
     /// The last published Raft role. See `publish_raft_state`.
     raft_state: tokio::sync::watch::Sender<RaftState>,
@@ -639,6 +651,9 @@ impl Node {
         });
         let mut node = Self {
             startup_term: raw.raft.term,
+            fresh_join: options.join && empty_raft,
+            tick_advance_until: None,
+            tick_advances: vec![],
             _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
@@ -880,6 +895,7 @@ impl Node {
         );
         self.check_replica()?;
         self.campaign_alone()?;
+        self.start_tick_advance();
         self.publish_raft_state();
         loop {
             let mut step_responses = vec![];
@@ -912,6 +928,7 @@ impl Node {
                             | Event::PeerBatch(..)
                             | Event::Step(..)
                             | Event::NetworkResult { .. }
+                            | Event::PeerProbed(..)
                     );
                     self.handle(event, &mut step_responses).await?;
                     // Let ready tasks add proposals before starting the next durable log write.
@@ -949,6 +966,8 @@ impl Node {
                 self.raw.raft.leader_id,
             );
             if role != old_role {
+                // A known leader, a new term, or a campaign ends the wait for the advance.
+                self.tick_advance_until = None;
                 self.sync_writer();
                 self.publish_watch(None);
                 self.publish_local_reads();
@@ -1389,6 +1408,9 @@ impl Node {
                 success,
             } => {
                 self.links.reported(peer, success);
+                if success {
+                    self.advance_election_ticks();
+                }
                 if snapshot {
                     self.raw.report_snapshot(
                         peer,
@@ -1402,6 +1424,10 @@ impl Node {
                 if !success {
                     self.raw.report_unreachable(peer);
                 }
+            }
+            Event::PeerProbed(peer) => {
+                self.links.probed(peer);
+                self.advance_election_ticks();
             }
         }
         Ok(())
@@ -1765,6 +1791,9 @@ impl Node {
             "id": self.options.id, "cluster_id": self.options.cluster_id,
             "role": format!("{:?}", self.raw.raft.state), "leader_id": self.raw.raft.leader_id,
             "term": self.raw.raft.term, "commit_index": self.raw.store().commit_index(),
+            "initial_election_tick_advances": self.tick_advances.iter()
+                .map(|&(ticks, timer)| json!({"ticks": ticks, "timer": timer}))
+                .collect::<Vec<_>>(),
             "applied_index": self.state.applied,
             "state_write_batches": self.state.write_batches,
             "active_read_jobs": self.read_executor.len(), "queued_reads": self.reads.queued(),

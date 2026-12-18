@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The longest wait for active peers before the initial election tick advance: etcd's
+/// `rafthttp.ConnReadTimeout`.
+const TICK_ADVANCE_WAIT: Duration = Duration::from_secs(5);
+
 impl Node {
     /// Tick Raft. Between an accepted snapshot and its install, Raft scans the unapplied entries
     /// from its applied index at a campaign. The log starts above that index, so the scan fails
@@ -25,6 +29,10 @@ impl Node {
         if !self.lone_voter_writing() {
             self.raw.tick();
         }
+        if self.raw.raft.state != StateRole::Follower {
+            // A campaign started. The initial election tick advance no longer applies.
+            self.tick_advance_until = None;
+        }
         // A lone voter would elect itself at once, before its write ends, so it stays.
         if self.raw.raft.state == StateRole::Leader
             && self.log_stalled()
@@ -39,6 +47,78 @@ impl Node {
             self.raw.raft.become_follower(term, raft::INVALID_ID);
         }
         self.propose_term_start()
+    }
+
+    /// Start etcd's initial election tick advance (`EtcdServer.adjustTicks`,
+    /// server/etcdserver/server.go). A member of more than one voter waits up to
+    /// `TICK_ADVANCE_WAIT` for active peers, then advances its election timer. A lone voter
+    /// campaigns at once instead (`campaign_alone`). A member that joins with an empty Raft
+    /// directory does not advance: in etcd its Raft starts with no voters, so ticks cannot start
+    /// a campaign.
+    pub(super) fn start_tick_advance(&mut self) {
+        if !self.options.initial_election_tick_advance
+            || self.fresh_join
+            || self.raw.raft.prs().is_singleton()
+            || !self.raw.raft.promotable()
+        {
+            return;
+        }
+        let until = Instant::now() + TICK_ADVANCE_WAIT;
+        self.tick_advance_until = Some(until);
+        if !self.manual_transport {
+            let transport = self.options.transport.clone();
+            self.links
+                .probe(&self.peer, &self.events, &transport, until);
+        }
+        self.advance_election_ticks();
+    }
+
+    /// Once more than one peer is active, move the election timer to the election timeout less
+    /// two ticks, as etcd's `advanceTicks`. The timeout that Raft draws is at least one election
+    /// timeout, so a follower still has two ticks to hear from a leader. Pre-vote and
+    /// check-quorum keep a member that misses them from disrupting a live leader. The member
+    /// decides once: a late report after that, or after `TICK_ADVANCE_WAIT`, does nothing.
+    ///
+    /// Two differences from etcd, which adds the full `ElectionTicks - 2`:
+    /// - The advance stops at two ticks before the shortest timeout. A late report, after
+    ///   normal ticks, would otherwise end the timer at once and campaign inside this call.
+    /// - Only a follower that knows no leader and has not campaigned advances. Heartbeats reset
+    ///   the timer of a follower with a leader, a campaign has its own timer, and an advanced
+    ///   leader would run its quorum check early. A role change ends the advance (`run_loop`).
+    pub(super) fn advance_election_ticks(&mut self) {
+        let Some(until) = self.tick_advance_until else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.tick_advance_until = None;
+            return;
+        }
+        let active = self.links.active();
+        if active <= 1 {
+            return;
+        }
+        self.tick_advance_until = None;
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Follower
+            || raft.leader_id != raft::INVALID_ID
+            || !raft.promotable()
+            || self.installing()
+        {
+            return;
+        }
+        let target = raft.election_timeout() - 2;
+        let ticks = target.saturating_sub(raft.election_elapsed);
+        tracing::info!(
+            node = self.options.id,
+            active,
+            ticks,
+            "initialized peer connections; fast-forwarding election ticks"
+        );
+        // The same as `ticks` calls of `RawNode::tick` on a follower: the timer stays below the
+        // shortest timeout, so no campaign starts.
+        self.raw.raft.election_elapsed += ticks;
+        self.tick_advances
+            .push((ticks, self.raw.raft.election_elapsed));
     }
 
     /// How long one log job may run before this member counts as stalled: `log::STALL`, or
