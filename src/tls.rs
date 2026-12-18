@@ -328,7 +328,31 @@ async fn connect_tls(
 }
 
 pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<ServerTls>>) -> Result<()> {
-    serve_until(listener, app, tls, std::future::pending()).await
+    serve_until(listener, app, tls, std::future::pending(), None).await
+}
+
+/// A request to stop serving the clients of a listener while the member runs, as etcd's
+/// `stopServers`. The listener closes, and each connection closes gracefully: HTTP/2 sends
+/// GOAWAY, and the open streams continue. The connections left at the deadline close at once.
+/// Then the server loop waits for its `stop`, which closes the connections left at once.
+#[derive(Clone)]
+pub(crate) struct Drain {
+    /// The deadline, once the host asks for the drain.
+    pub(crate) deadline: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    /// Counts the listeners that closed and asked their connections to close.
+    pub(crate) closed: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Drain {
+    async fn requested(&self) -> tokio::time::Instant {
+        let mut deadline = self.deadline.clone();
+        let requested = deadline.wait_for(Option::is_some).await.map(|at| *at);
+        match requested {
+            Ok(at) => at.expect("a requested drain has a deadline"),
+            // The server dropped the sender: only `stop` ends the loop.
+            Err(_) => std::future::pending().await,
+        }
+    }
 }
 
 /// A per-connection HTTP service that can carry the verified client certificate user.
@@ -431,8 +455,9 @@ pub(crate) async fn serve_until<S: ConnectionService>(
     app: S,
     tls: Option<Arc<ServerTls>>,
     stop: impl std::future::Future<Output = ()>,
+    drain: Option<Drain>,
 ) -> Result<()> {
-    serve_accepted(listener, app, tls, stop).await
+    serve_accepted(listener, app, tls, stop, drain).await
 }
 
 async fn serve_accepted<S: ConnectionService>(
@@ -440,13 +465,29 @@ async fn serve_accepted<S: ConnectionService>(
     app: S,
     tls: Option<Arc<ServerTls>>,
     stop: impl std::future::Future<Output = ()>,
+    drain: Option<Drain>,
 ) -> Result<()> {
     let permits = Arc::new(tokio::sync::Semaphore::new(1024));
     let mut connections = tokio::task::JoinSet::new();
-    tokio::pin!(stop);
+    let (closing, _) = tokio::sync::watch::channel(false);
+    let requested = {
+        let drain = drain.clone();
+        async move {
+            match drain {
+                Some(drain) => drain.requested().await,
+                None => std::future::pending().await,
+            }
+        }
+    };
+    tokio::pin!(stop, requested);
+    let mut deadline = None;
     let result = loop {
         let incoming = tokio::select! {
             _ = &mut stop => break Ok(()),
+            at = &mut requested => {
+                deadline = Some(at);
+                break Ok(());
+            }
             _ = connections.join_next(), if !connections.is_empty() => continue,
             incoming = listener.accept() => incoming,
         };
@@ -462,6 +503,10 @@ async fn serve_accepted<S: ConnectionService>(
                     tracing::warn!(%error, "cannot accept a connection, retry after a wait");
                     tokio::select! {
                         _ = &mut stop => break Ok(()),
+                        at = &mut requested => {
+                            deadline = Some(at);
+                            break Ok(());
+                        }
                         _ = tokio::time::sleep(listener.backoff()) => continue,
                     }
                 }
@@ -479,6 +524,7 @@ async fn serve_accepted<S: ConnectionService>(
         };
         let tls = tls.clone();
         let app = app.clone();
+        let closing = closing.subscribe();
         connections.spawn(async move {
             let _permit = permit;
             let Some(tls) = tls else {
@@ -489,7 +535,7 @@ async fn serve_accepted<S: ConnectionService>(
                     TokioIo::new(coalesce::Coalesce::new(stream, turn.clone())),
                     TowerToHyperService::new(app),
                 );
-                let _ = local::drive(connection, streams, turn).await;
+                let _ = local::drive(graceful(connection, closing), streams, turn).await;
                 return;
             };
             // Each connection takes the current configuration of the TLS files.
@@ -520,12 +566,50 @@ async fn serve_accepted<S: ConnectionService>(
                 TokioIo::new(coalesce::Coalesce::new(stream, turn.clone())),
                 TowerToHyperService::new(app),
             );
-            let _ = local::drive(connection, streams, turn).await;
+            let _ = local::drive(graceful(connection, closing), streams, turn).await;
         });
     };
     drop(listener);
+    if let (Some(deadline), Some(drain)) = (deadline, drain) {
+        // Each connection gets GOAWAY and closes after its last stream. A connection in its TLS
+        // handshake gets it after the handshake.
+        closing.send_replace(true);
+        drain.closed.send_modify(|count| *count += 1);
+        let closed = async { while connections.join_next().await.is_some() {} };
+        let stopped = tokio::select! {
+            _ = tokio::time::timeout_at(deadline, closed) => false,
+            _ = &mut stop => true,
+        };
+        connections.shutdown().await;
+        if !stopped {
+            stop.await;
+        }
+        return Ok(());
+    }
     connections.shutdown().await;
     result
+}
+
+/// Serve `connection` until it ends. When `closing` turns true, close it gracefully: HTTP/2 sends
+/// GOAWAY, and HTTP/1 closes after the response in flight.
+async fn graceful<C: hyper_util::server::graceful::GracefulConnection>(
+    connection: C,
+    mut closing: tokio::sync::watch::Receiver<bool>,
+) -> C::Output {
+    tokio::pin!(connection);
+    let requested = async { closing.wait_for(|closing| *closing).await.is_ok() };
+    tokio::select! {
+        biased;
+        output = connection.as_mut() => return output,
+        requested = requested => {
+            if !requested {
+                // The server loop ended. It aborts this connection.
+                return connection.await;
+            }
+        }
+    }
+    connection.as_mut().graceful_shutdown();
+    connection.await
 }
 
 /// The HTTP/2 connection window. h2 closes a connection whose unread small DATA frames exceed a
@@ -792,7 +876,13 @@ mod accept_tests {
             errors: errors.into_iter().map(Error::from_raw_os_error).collect(),
             failures: AtomicUsize::new(FAILURES),
         };
-        let server = tokio::spawn(serve_accepted(faulty, app(), None, std::future::pending()));
+        let server = tokio::spawn(serve_accepted(
+            faulty,
+            app(),
+            None,
+            std::future::pending(),
+            None,
+        ));
         // Each of these connections fails its setup. The server closes it without a reply.
         for _ in 0..FAILURES {
             let mut stream = TcpStream::connect(address).await.unwrap();
@@ -873,5 +963,199 @@ mod ping_tests {
         .expect("the PING is acknowledged");
         assert_eq!(ack, b"12345678");
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
+
+    /// A listener loop with a drain, and the switches of its stop and its drain.
+    struct Served {
+        addr: std::net::SocketAddr,
+        stop: watch::Sender<bool>,
+        deadline: watch::Sender<Option<tokio::time::Instant>>,
+        closed: watch::Receiver<usize>,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    async fn served() -> Served {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "late"
+                }),
+            );
+        let (stop, stopped) = watch::channel(false);
+        let (deadline, requested) = watch::channel(None);
+        let (closed, count) = watch::channel(0);
+        let drain = Drain {
+            deadline: requested,
+            closed: Arc::new(closed),
+        };
+        let mut stopped = stopped;
+        let task = tokio::spawn(serve_until(
+            listener,
+            app,
+            None,
+            async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            },
+            Some(drain),
+        ));
+        Served {
+            addr,
+            stop,
+            deadline,
+            closed: count,
+            task,
+        }
+    }
+
+    /// Read HTTP/2 frames until a GOAWAY, after the client preface and SETTINGS.
+    async fn goaway(client: &mut tokio::net::TcpStream) {
+        loop {
+            let mut header = [0; 9];
+            client.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0; len];
+            client.read_exact(&mut payload).await.unwrap();
+            if header[3] == 7 {
+                return;
+            }
+        }
+    }
+
+    /// Open an idle HTTP/2 connection and an HTTP/1 request that waits for a minute.
+    async fn connections(
+        addr: std::net::SocketAddr,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<reqwest::Result<()>>,
+    ) {
+        let mut h2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        hello.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        h2.write_all(&hello).await.unwrap();
+        let url = format!("http://{addr}/slow");
+        let slow = tokio::spawn(async move { reqwest::get(url).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (h2, slow)
+    }
+
+    /// The drain closes the listener and sends GOAWAY to an HTTP/2 connection at once. A
+    /// request in flight continues until the deadline. The loop then serves nothing until its
+    /// stop.
+    #[tokio::test]
+    async fn a_drain_closes_the_listener_then_the_connections() {
+        let served = served().await;
+        let (mut h2, slow) = connections(served.addr).await;
+        let start = tokio::time::Instant::now();
+        served
+            .deadline
+            .send_replace(Some(start + Duration::from_secs(1)));
+        let mut closed = served.closed.clone();
+        closed.wait_for(|count| *count == 1).await.unwrap();
+        assert!(tokio::net::TcpStream::connect(served.addr).await.is_err());
+        tokio::time::timeout(Duration::from_millis(500), goaway(&mut h2))
+            .await
+            .expect("no GOAWAY");
+        assert!(!slow.is_finished());
+        assert!(slow.await.unwrap().is_err());
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(!served.task.is_finished());
+        served.stop.send_replace(true);
+        served.task.await.unwrap().unwrap();
+    }
+
+    /// The stop closes the connections that a drain left, before the deadline.
+    #[tokio::test]
+    async fn the_stop_ends_a_drain() {
+        let served = served().await;
+        let (_h2, slow) = connections(served.addr).await;
+        let start = tokio::time::Instant::now();
+        served
+            .deadline
+            .send_replace(Some(start + Duration::from_secs(60)));
+        let mut closed = served.closed.clone();
+        closed.wait_for(|count| *count == 1).await.unwrap();
+        served.stop.send_replace(true);
+        served.task.await.unwrap().unwrap();
+        assert!(slow.await.unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A listener that runs out of file descriptors once, then waits a minute before it accepts
+    /// again. It signals when the loop enters that wait.
+    struct Exhausted {
+        listener: TcpListener,
+        failed: bool,
+        waiting: Arc<tokio::sync::Notify>,
+    }
+
+    impl Accept for Exhausted {
+        async fn accept(&mut self) -> std::io::Result<tokio::net::TcpStream> {
+            if !std::mem::replace(&mut self.failed, true) {
+                return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+            }
+            Accept::accept(&mut self.listener).await
+        }
+
+        fn prepare(&self, stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+            self.listener.prepare(stream)
+        }
+
+        fn backoff(&self) -> Duration {
+            self.waiting.notify_one();
+            Duration::from_secs(60)
+        }
+    }
+
+    /// A drain during the wait after a resource error closes the listener at once.
+    #[tokio::test]
+    async fn a_drain_interrupts_the_resource_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let exhausted = Exhausted {
+            listener,
+            failed: false,
+            waiting: waiting.clone(),
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let (deadline, requested) = watch::channel(None);
+        let (closed, mut count) = watch::channel(0);
+        let drain = Drain {
+            deadline: requested,
+            closed: Arc::new(closed),
+        };
+        let task = tokio::spawn(serve_accepted(
+            exhausted,
+            Router::new(),
+            None,
+            async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            },
+            Some(drain),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+            .await
+            .expect("the loop does not wait after the resource error");
+        deadline.send_replace(Some(tokio::time::Instant::now() + Duration::from_secs(1)));
+        tokio::time::timeout(Duration::from_secs(5), count.wait_for(|count| *count == 1))
+            .await
+            .expect("the drain waits for the backoff")
+            .unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        assert!(!task.is_finished());
+        stop.send_replace(true);
+        task.await.unwrap().unwrap();
     }
 }

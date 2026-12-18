@@ -373,6 +373,11 @@ pub struct Server {
     config: ServerConfig,
     events: mpsc::Sender<Event>,
     stop: watch::Sender<bool>,
+    /// The deadline of `stop_serving_clients`, once called.
+    drain: watch::Sender<Option<tokio::time::Instant>>,
+    /// The client and metrics listeners that closed and asked their connections to close.
+    closed: watch::Receiver<usize>,
+    client_loops: usize,
     raft_state: watch::Receiver<RaftState>,
     task: Option<JoinHandle<Result<()>>>,
     /// Tests: the switch that holds apply. See `Node::apply_hold`.
@@ -695,6 +700,15 @@ impl Server {
             )
         };
         let (stop, _) = watch::channel(false);
+        // `stop_serving_clients` drains the client and metrics listeners, as etcd's `Close`
+        // stops them before its `Stop`. Without a peer listener the client listener carries Raft.
+        let (drain, drain_deadline) = watch::channel(None);
+        let (closed, closed_count) = watch::channel(0);
+        let client_drain = crate::tls::Drain {
+            deadline: drain_deadline,
+            closed: std::sync::Arc::new(closed),
+        };
+        let client_loops = 1 + metrics_listeners.len();
         let mut tasks = tokio::task::JoinSet::new();
         for (metrics_listener, secure) in metrics_listeners {
             let tls = if secure { client_tls.clone() } else { None };
@@ -703,6 +717,7 @@ impl Server {
                 metrics_app.clone(),
                 tls,
                 stopped(stop.subscribe()),
+                Some(client_drain.clone()),
             ));
         }
         let run = node.run_until(receiver, peer_receiver, stopped(stop.subscribe()));
@@ -717,11 +732,13 @@ impl Server {
             }
         };
         tasks.spawn(run);
+        let separate_peers = peer_listener.is_some();
         tasks.spawn(crate::tls::serve_until(
             listener,
             client_app,
             client_tls,
             stopped(stop.subscribe()),
+            separate_peers.then_some(client_drain),
         ));
         if let Some(listener) = peer_listener {
             tasks.spawn(crate::tls::serve_until(
@@ -729,6 +746,7 @@ impl Server {
                 peer_app,
                 peer_tls,
                 stopped(stop.subscribe()),
+                None,
             ));
         }
         let shutdown = stop.clone();
@@ -745,6 +763,9 @@ impl Server {
             config,
             events,
             stop,
+            drain,
+            closed: closed_count,
+            client_loops,
             raft_state,
             task: Some(task),
             #[cfg(test)]
@@ -856,6 +877,44 @@ impl Server {
             .result
             .map(|_| ())
             .map_err(|error| anyhow::anyhow!("{}", error.message))
+    }
+
+    /// Stop serving clients while the member stays in its cluster, like the first step of
+    /// etcd's `Etcd.Close` (`stopServers`), before the leadership transfer of `EtcdServer.Stop`.
+    /// The client and metrics listeners close. Each client connection closes gracefully: HTTP/2
+    /// sends GOAWAY, and the open streams continue. The connections left after `timeout` close at
+    /// once, as do all connections at `shutdown`. etcd gives them its request timeout.
+    ///
+    /// It returns when the listeners closed and each connection was asked to close. The return
+    /// is not a barrier for RPCs on open connections: a connection sends its GOAWAY soon after,
+    /// and HTTP/2 can still take a new stream for about one round trip. Unlike etcd, it does not
+    /// wait for the open streams, such as a Watch, so the host can transfer the leadership at
+    /// once. Raft and the peer listener keep running, so `move_leader` still works.
+    /// A second call keeps the first deadline. A member without a separate peer listener refuses:
+    /// its client listener also carries Raft.
+    pub async fn stop_serving_clients(&self, timeout: Duration) -> Result<()> {
+        ensure!(
+            self.config.peer_listen.is_some(),
+            "the client listener also serves the peers"
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.drain.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(deadline);
+            }
+            first
+        });
+        let mut closed = self.closed.clone();
+        let loops = self.client_loops;
+        tokio::select! {
+            biased;
+            done = closed.wait_for(|count| *count >= loops) => {
+                done.context("server stopped")?;
+                Ok(())
+            }
+            _ = stopped(self.stop.subscribe()) => anyhow::bail!("server stopped"),
+        }
     }
 
     /// Wait for termination and return any server failure. Cancellation leaves the handle usable.
