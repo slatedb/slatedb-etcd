@@ -885,9 +885,11 @@ impl Server {
     /// sends GOAWAY, and the open streams continue. The connections left after `timeout` close at
     /// once, as do all connections at `shutdown`. etcd gives them its request timeout.
     ///
-    /// It returns when the listeners closed and each connection was asked to close. Unlike etcd,
-    /// it does not wait for the open streams, such as a Watch, so the host can transfer the
-    /// leadership at once. Raft and the peer listener keep running, so `move_leader` still works.
+    /// It returns when the listeners closed and each connection was asked to close. The return
+    /// is not a barrier for RPCs on open connections: a connection sends its GOAWAY soon after,
+    /// and HTTP/2 can still take a new stream for about one round trip. Unlike etcd, it does not
+    /// wait for the open streams, such as a Watch, so the host can transfer the leadership at
+    /// once. Raft and the peer listener keep running, so `move_leader` still works.
     /// A second call keeps the first deadline. A member without a separate peer listener refuses:
     /// its client listener also carries Raft.
     pub async fn stop_serving_clients(&self, timeout: Duration) -> Result<()> {

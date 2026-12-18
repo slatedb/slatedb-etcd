@@ -191,9 +191,10 @@ It returns when the target leads, or fails after 10 seconds.
 `Server::stop_serving_clients(timeout)` stops the client service before a shutdown, like the first
 step of etcd's `Etcd.Close`. The client and metrics listeners close. HTTP/2 connections get
 GOAWAY, and their open streams continue until `timeout` or `shutdown`. The call does not wait for
-these streams. Raft and the peer listener keep running. A host that stops a leader can call it,
-then `move_leader`, then `shutdown`. Clients then look for another member before the transfer.
-It requires a separate peer listener.
+these streams. Its return is not a barrier for RPCs on open connections: they can start a new
+stream for about one round trip after it. Raft and the peer listener keep running. A host that
+stops a leader can call it, then `move_leader`, then `shutdown`. Clients then look for another
+member before the transfer. It requires a separate peer listener.
 
 ## Integrate clients
 

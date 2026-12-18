@@ -1964,13 +1964,24 @@ async fn a_leader_stops_serving_clients_and_still_transfers() {
             .is_err(),
         "the client listener accepts"
     );
-    // A new stream on the connection fails after its GOAWAY.
-    let mut request = tonic::Request::new(RangeRequest {
-        key: b"drained".to_vec(),
-        ..Default::default()
-    });
-    request.set_timeout(Duration::from_secs(1));
-    assert!(KvClient::new(channel.clone()).range(request).await.is_err());
+    // New streams on the open connection fail soon after its GOAWAY. The call's return is not
+    // a barrier for them: the connection task sends GOAWAY after the call, and h2 takes new
+    // streams for about one round trip of its graceful close.
+    let refused = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut request = tonic::Request::new(RangeRequest {
+                key: b"drained".to_vec(),
+                ..Default::default()
+            });
+            request.set_timeout(Duration::from_millis(500));
+            if KvClient::new(channel.clone()).range(request).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(refused.is_ok(), "the open connection takes new streams");
     // A second call keeps the first deadline and returns at once.
     servers[leader].stop_serving_clients(timeout).await.unwrap();
 

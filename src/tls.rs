@@ -503,6 +503,10 @@ async fn serve_accepted<S: ConnectionService>(
                     tracing::warn!(%error, "cannot accept a connection, retry after a wait");
                     tokio::select! {
                         _ = &mut stop => break Ok(()),
+                        at = &mut requested => {
+                            deadline = Some(at);
+                            break Ok(());
+                        }
                         _ = tokio::time::sleep(listener.backoff()) => continue,
                     }
                 }
@@ -1086,5 +1090,72 @@ mod drain_tests {
         served.task.await.unwrap().unwrap();
         assert!(slow.await.unwrap().is_err());
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A listener that runs out of file descriptors once, then waits a minute before it accepts
+    /// again. It signals when the loop enters that wait.
+    struct Exhausted {
+        listener: TcpListener,
+        failed: bool,
+        waiting: Arc<tokio::sync::Notify>,
+    }
+
+    impl Accept for Exhausted {
+        async fn accept(&mut self) -> std::io::Result<tokio::net::TcpStream> {
+            if !std::mem::replace(&mut self.failed, true) {
+                return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+            }
+            Accept::accept(&mut self.listener).await
+        }
+
+        fn prepare(&self, stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+            self.listener.prepare(stream)
+        }
+
+        fn backoff(&self) -> Duration {
+            self.waiting.notify_one();
+            Duration::from_secs(60)
+        }
+    }
+
+    /// A drain during the wait after a resource error closes the listener at once.
+    #[tokio::test]
+    async fn a_drain_interrupts_the_resource_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let exhausted = Exhausted {
+            listener,
+            failed: false,
+            waiting: waiting.clone(),
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let (deadline, requested) = watch::channel(None);
+        let (closed, mut count) = watch::channel(0);
+        let drain = Drain {
+            deadline: requested,
+            closed: Arc::new(closed),
+        };
+        let task = tokio::spawn(serve_accepted(
+            exhausted,
+            Router::new(),
+            None,
+            async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            },
+            Some(drain),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+            .await
+            .expect("the loop does not wait after the resource error");
+        deadline.send_replace(Some(tokio::time::Instant::now() + Duration::from_secs(1)));
+        tokio::time::timeout(Duration::from_secs(5), count.wait_for(|count| *count == 1))
+            .await
+            .expect("the drain waits for the backoff")
+            .unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        assert!(!task.is_finished());
+        stop.send_replace(true);
+        task.await.unwrap().unwrap();
     }
 }
