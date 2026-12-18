@@ -252,8 +252,9 @@ const PROBE_RETRY: Duration = Duration::from_millis(50);
 
 /// Find out when `peer` becomes active, as the stream dial of etcd's rafthttp does. Open a `Flow`
 /// stream and ask for a Receipt with one empty batch. The peer admits the stream only after its
-/// member opened, and only for this cluster and store. Report the first Receipt as a good send.
-/// Try again until `deadline`, and report no failure.
+/// member opened, and only for this cluster and store. Report the first Receipt as
+/// `Event::PeerProbed`, which only the initial election tick advance reads. Try again until
+/// `deadline`, and report no failure.
 pub(crate) async fn probe(
     peer: u64,
     address: String,
@@ -264,7 +265,10 @@ pub(crate) async fn probe(
 ) {
     while Instant::now() < deadline {
         match probe_once(&address, &identity, &transport, deadline).await {
-            Ok(()) => return report(&events, peer, false, true).await,
+            Ok(()) => {
+                let _ = events.send(Event::PeerProbed(peer)).await;
+                return;
+            }
             Err(error) => tracing::debug!(peer, %error, "peer probe failed"),
         }
         tokio::time::sleep(PROBE_RETRY).await;

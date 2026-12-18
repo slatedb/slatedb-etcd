@@ -129,6 +129,8 @@ pub enum Event {
         snapshot: bool,
         success: bool,
     },
+    /// A startup probe reached this peer. See `crate::peer::probe`.
+    PeerProbed(u64),
     /// The shared-mode publisher created this checkpoint with this row `F`. The leader
     /// announces it. The reply tells whether Raft took the proposal.
     ViewCheckpoint(uuid::Uuid, u64, Option<tokio::sync::oneshot::Sender<bool>>),
@@ -336,6 +338,9 @@ pub struct Node {
     /// The end of the wait for active peers before the initial election tick advance. `None`
     /// when the advance ended or does not apply.
     tick_advance_until: Option<Instant>,
+    /// Each initial election tick advance: the ticks added, and the election timer after it.
+    /// `/status` shows them.
+    tick_advances: Vec<(usize, usize)>,
     last_observed_leader: u64,
     /// The last published Raft role. See `publish_raft_state`.
     raft_state: tokio::sync::watch::Sender<RaftState>,
@@ -648,6 +653,7 @@ impl Node {
             startup_term: raw.raft.term,
             fresh_join: options.join && empty_raft,
             tick_advance_until: None,
+            tick_advances: vec![],
             _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
@@ -922,6 +928,7 @@ impl Node {
                             | Event::PeerBatch(..)
                             | Event::Step(..)
                             | Event::NetworkResult { .. }
+                            | Event::PeerProbed(..)
                     );
                     self.handle(event, &mut step_responses).await?;
                     // Let ready tasks add proposals before starting the next durable log write.
@@ -959,6 +966,8 @@ impl Node {
                 self.raw.raft.leader_id,
             );
             if role != old_role {
+                // A known leader, a new term, or a campaign ends the wait for the advance.
+                self.tick_advance_until = None;
                 self.sync_writer();
                 self.publish_watch(None);
                 self.publish_local_reads();
@@ -1416,6 +1425,10 @@ impl Node {
                     self.raw.report_unreachable(peer);
                 }
             }
+            Event::PeerProbed(peer) => {
+                self.links.probed(peer);
+                self.advance_election_ticks();
+            }
         }
         Ok(())
     }
@@ -1778,6 +1791,9 @@ impl Node {
             "id": self.options.id, "cluster_id": self.options.cluster_id,
             "role": format!("{:?}", self.raw.raft.state), "leader_id": self.raw.raft.leader_id,
             "term": self.raw.raft.term, "commit_index": self.raw.store().commit_index(),
+            "initial_election_tick_advances": self.tick_advances.iter()
+                .map(|&(ticks, timer)| json!({"ticks": ticks, "timer": timer}))
+                .collect::<Vec<_>>(),
             "applied_index": self.state.applied,
             "state_write_batches": self.state.write_batches,
             "active_read_jobs": self.read_executor.len(), "queued_reads": self.reads.queued(),

@@ -29,6 +29,10 @@ impl Node {
         if !self.lone_voter_writing() {
             self.raw.tick();
         }
+        if self.raw.raft.state != StateRole::Follower {
+            // A campaign started. The initial election tick advance no longer applies.
+            self.tick_advance_until = None;
+        }
         // A lone voter would elect itself at once, before its write ends, so it stays.
         if self.raw.raft.state == StateRole::Leader
             && self.log_stalled()
@@ -69,12 +73,18 @@ impl Node {
         self.advance_election_ticks();
     }
 
-    /// Once more than one peer is active, advance the election timer by the election timeout
-    /// less two ticks, as etcd's `advanceTicks`. The timeout that Raft draws is at least one
-    /// election timeout, so a follower still has two ticks to hear from a leader. Pre-vote and
-    /// check-quorum keep a member that misses them from disrupting a live leader. Unlike etcd,
-    /// a member that already knows a leader, or leads, does not advance: heartbeats reset its
-    /// timer, and an advanced leader would run its quorum check early.
+    /// Once more than one peer is active, move the election timer to the election timeout less
+    /// two ticks, as etcd's `advanceTicks`. The timeout that Raft draws is at least one election
+    /// timeout, so a follower still has two ticks to hear from a leader. Pre-vote and
+    /// check-quorum keep a member that misses them from disrupting a live leader. The member
+    /// decides once: a late report after that, or after `TICK_ADVANCE_WAIT`, does nothing.
+    ///
+    /// Two differences from etcd, which adds the full `ElectionTicks - 2`:
+    /// - The advance stops at two ticks before the shortest timeout. A late report, after
+    ///   normal ticks, would otherwise end the timer at once and campaign inside this call.
+    /// - Only a follower that knows no leader and has not campaigned advances. Heartbeats reset
+    ///   the timer of a follower with a leader, a campaign has its own timer, and an advanced
+    ///   leader would run its quorum check early. A role change ends the advance (`run_loop`).
     pub(super) fn advance_election_ticks(&mut self) {
         let Some(until) = self.tick_advance_until else {
             return;
@@ -89,23 +99,26 @@ impl Node {
         }
         self.tick_advance_until = None;
         let raft = &self.raw.raft;
-        if raft.state == StateRole::Leader
+        if raft.state != StateRole::Follower
             || raft.leader_id != raft::INVALID_ID
             || !raft.promotable()
             || self.installing()
         {
             return;
         }
-        let ticks = raft.election_timeout() - 2;
+        let target = raft.election_timeout() - 2;
+        let ticks = target.saturating_sub(raft.election_elapsed);
         tracing::info!(
             node = self.options.id,
             active,
             ticks,
             "initialized peer connections; fast-forwarding election ticks"
         );
-        for _ in 0..ticks {
-            self.raw.tick();
-        }
+        // The same as `ticks` calls of `RawNode::tick` on a follower: the timer stays below the
+        // shortest timeout, so no campaign starts.
+        self.raw.raft.election_elapsed += ticks;
+        self.tick_advances
+            .push((ticks, self.raw.raft.election_elapsed));
     }
 
     /// How long one log job may run before this member counts as stalled: `log::STALL`, or

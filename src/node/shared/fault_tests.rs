@@ -1661,16 +1661,15 @@ async fn the_first_election_waits_for_the_configured_timeout() {
     }
 }
 
-/// etcd's initial election tick advance: three voters that all stop and start again elect a
-/// leader before one election timeout. Each member advances its timer to two ticks before the
-/// shortest timeout once both peers are active. With a 10 s timeout of 100 ticks, the first
-/// campaign comes 2 to 101 ticks after the advance, the shortest of three draws: about 2.5 s.
-/// Without the advance, no member campaigns within 10 s.
+/// etcd's initial election tick advance: three voters stop and start again. Once both peers are
+/// active, each member moves its election timer to two ticks before the shortest timeout, one
+/// time. A 500 ms tick leaves a second between the first advance and the first campaign, while
+/// the starts take tens of milliseconds. The members then elect a leader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_cluster_elects_before_one_election_timeout() {
+async fn a_restarted_cluster_advances_each_election_timer_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = tempfile::tempdir().unwrap();
-    let timing = crate::node::RaftTiming::new(100, 10_000).unwrap();
+    let timing = crate::node::RaftTiming::new(500, 5000).unwrap();
     let servers = three_voters(&store, dir.path(), timing, true).await;
     first_leader(&servers, Instant::now()).await;
     let mut configs = vec![];
@@ -1678,16 +1677,20 @@ async fn a_restarted_cluster_elects_before_one_election_timeout() {
         configs.push(server.config().clone());
         server.shutdown().await.unwrap();
     }
-    let started = Instant::now();
     let mut servers = vec![];
     for config in configs {
         servers.push(Server::start(config).await.unwrap());
     }
-    let (elected, _) = first_leader(&servers, started).await;
-    assert!(
-        elected < Duration::from_secs(10),
-        "elected after {elected:?}"
-    );
+    first_leader(&servers, Instant::now()).await;
+    let target = timing.election_ticks() as u64 - 2;
+    for server in &servers {
+        let status = status(server).await;
+        let advances = status["initial_election_tick_advances"].as_array().unwrap();
+        assert_eq!(advances.len(), 1, "{status}");
+        assert_eq!(advances[0]["timer"], target, "{status}");
+        let ticks = advances[0]["ticks"].as_u64().unwrap();
+        assert!(ticks > 0 && ticks <= target, "{status}");
+    }
     for server in servers {
         server.shutdown().await.unwrap();
     }

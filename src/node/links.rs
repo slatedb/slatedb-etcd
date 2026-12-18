@@ -24,6 +24,10 @@ pub(super) struct PeerLinks {
     traffic: BTreeMap<u64, Arc<PeerTraffic>>,
     /// For each healthy peer, the time of its first success report after its last failure.
     health: BTreeMap<u64, Instant>,
+    /// The peers that a startup probe reached, with no failure report since. Only the initial
+    /// election tick advance reads them. They are not in `health`, so a probe does not start the
+    /// clock of `connected_since`.
+    probed: BTreeSet<u64>,
     /// The peer and the snapshot flag of each message that did not go into a queue.
     failures: Vec<(u64, bool)>,
 }
@@ -64,6 +68,7 @@ impl PeerLinks {
         self.traffic.retain(|id, _| peers.contains_key(id));
         self.senders.retain(|id, _| peers.contains_key(id));
         self.addresses.retain(|id, _| peers.contains_key(id));
+        self.probed.retain(|id| peers.contains_key(id));
         for (&id, address) in peers {
             if id == local {
                 continue;
@@ -133,7 +138,11 @@ impl PeerLinks {
     pub(super) fn reported(&mut self, peer: u64, success: bool) {
         if success {
             self.health.entry(peer).or_insert_with(Instant::now);
-        } else if self.health.remove(&peer).is_some() {
+            return;
+        }
+        // A probed peer that fails a send is no longer active for the tick advance.
+        self.probed.remove(&peer);
+        if self.health.remove(&peer).is_some() {
             if let Some(meter) = self.traffic.get(&peer) {
                 meter.disconnected.fetch_add(1, Ordering::Relaxed);
             }
@@ -146,11 +155,17 @@ impl PeerLinks {
         self.health.get(&peer).copied()
     }
 
-    /// The number of linked peers with a link that is up, as etcd's `Transport.ActivePeers`.
+    /// Record that a startup probe reached `peer`. See `crate::peer::probe`.
+    pub(super) fn probed(&mut self, peer: u64) {
+        self.probed.insert(peer);
+    }
+
+    /// The number of linked peers that a probe reached or that took a send, with no failure
+    /// since, as etcd's `Transport.ActivePeers`.
     pub(super) fn active(&self) -> usize {
-        self.health
+        self.senders
             .keys()
-            .filter(|id| self.senders.contains_key(id))
+            .filter(|id| self.health.contains_key(id) || self.probed.contains(id))
             .count()
     }
 

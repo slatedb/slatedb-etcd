@@ -3232,46 +3232,148 @@ async fn health(node: &mut Node) -> HealthView {
     rx.try_recv().expect("answered without the apply worker")
 }
 
-/// Report a good send to `peer`, as a transport task or a probe does.
-async fn peer_active(node: &mut Node, peer: u64) {
+/// Report that a startup probe reached `peer`.
+async fn probed(node: &mut Node, peer: u64) {
+    node.handle(Event::PeerProbed(peer), &mut vec![])
+        .await
+        .unwrap();
+}
+
+/// Report a send result for `peer`, as a transport task does.
+async fn sent(node: &mut Node, peer: u64, success: bool) {
     let event = Event::NetworkResult {
         peer,
         snapshot: false,
-        success: true,
+        success,
     };
     node.handle(event, &mut vec![]).await.unwrap();
 }
 
+/// A voter of three with manual links to its peers, the advance started, and its flag set. The
+/// receiver takes the messages to the peers.
+async fn advancing_node(dir: &std::path::Path, advance: bool) -> (Node, mpsc::Receiver<Message>) {
+    let mut config = options(dir);
+    config.initial_election_tick_advance = advance;
+    config.strict_reconfiguration = true;
+    let (events, _) = mpsc::channel(256);
+    let (peer, messages) = mpsc::channel(8);
+    let links = BTreeMap::from([(2, peer.clone()), (3, peer)]);
+    let mut node = Node::open_with_transport(config, events, Some(links))
+        .await
+        .unwrap();
+    node.start_tick_advance();
+    (node, messages)
+}
+
 /// etcd's initial election tick advance: a voter of three waits until both peers are active,
-/// then advances its election timer once, by the election timeout less two ticks. It does not
+/// then moves its election timer to the election timeout less two ticks, one time. It does not
 /// campaign then. With the flag off, the timer stays.
 #[tokio::test]
 async fn the_election_timer_advances_once_two_peers_are_active() {
     for advance in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = options(dir.path());
-        config.initial_election_tick_advance = advance;
-        let (events, _) = mpsc::channel(256);
-        let (peer, _messages) = mpsc::channel(8);
-        let links = BTreeMap::from([(2, peer.clone()), (3, peer)]);
-        let mut node = Node::open_with_transport(config, events, Some(links))
-            .await
-            .unwrap();
-        node.start_tick_advance();
-        peer_active(&mut node, 2).await;
+        let (mut node, _messages) = advancing_node(dir.path(), advance).await;
+        probed(&mut node, 2).await;
         assert_eq!(node.raw.raft.election_elapsed, 0, "one active peer");
-        peer_active(&mut node, 3).await;
-        let advanced = match advance {
-            true => node.raw.raft.election_timeout() - 2,
-            false => 0,
+        sent(&mut node, 3, true).await;
+        let target = node.raw.raft.election_timeout() - 2;
+        let (timer, advances) = match advance {
+            true => (target, vec![(target, target)]),
+            false => (0, vec![]),
         };
-        assert_eq!(
-            node.raw.raft.election_elapsed, advanced,
-            "advance {advance}"
-        );
+        assert_eq!(node.raw.raft.election_elapsed, timer, "advance {advance}");
+        assert_eq!(node.tick_advances, advances);
         assert_eq!(node.raw.raft.state, StateRole::Follower);
-        peer_active(&mut node, 2).await;
-        assert_eq!(node.raw.raft.election_elapsed, advanced, "a second advance");
+        probed(&mut node, 3).await;
+        assert_eq!(node.tick_advances, advances, "a second advance");
+    }
+}
+
+/// A probe marks a peer active for the advance only. The link health, and so the five seconds of
+/// connection that strict reconfiguration asks for, starts only with a real send.
+#[tokio::test]
+async fn a_probe_does_not_count_for_the_reconfiguration_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut node, _messages) = advancing_node(dir.path(), true).await;
+    probed(&mut node, 2).await;
+    probed(&mut node, 3).await;
+    assert_eq!(node.tick_advances.len(), 1);
+    assert_eq!(node.links.connected_since(2), None);
+    assert_eq!(node.links.connected_since(3), None);
+    let removal = node.check_membership(&crate::cluster::Command::Remove(3));
+    assert_eq!(removal.unwrap_err().code, tonic::Code::Unavailable as i32);
+    sent(&mut node, 2, true).await;
+    assert!(node.links.connected_since(2).is_some());
+}
+
+/// A failed send to a probed peer makes it inactive for the advance again.
+#[tokio::test]
+async fn a_failed_send_clears_a_probed_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut node, _messages) = advancing_node(dir.path(), true).await;
+    probed(&mut node, 2).await;
+    sent(&mut node, 2, false).await;
+    probed(&mut node, 3).await;
+    assert_eq!(node.links.active(), 1);
+    assert_eq!(node.raw.raft.election_elapsed, 0);
+    probed(&mut node, 2).await;
+    assert_eq!(node.tick_advances.len(), 1);
+}
+
+/// A report that comes after normal ticks moves the timer only to two ticks before the shortest
+/// timeout. etcd would add the full advance, end the timer, and campaign inside the handler.
+#[tokio::test]
+async fn a_late_report_leaves_two_ticks_before_the_shortest_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut node, _messages) = advancing_node(dir.path(), true).await;
+    let timeout = node.raw.raft.election_timeout();
+    node.raw.raft.set_randomized_election_timeout(timeout);
+    node.tick_raft().unwrap();
+    node.tick_raft().unwrap();
+    probed(&mut node, 2).await;
+    probed(&mut node, 3).await;
+    assert_eq!(node.raw.raft.state, StateRole::Follower);
+    assert!(node.raw.raft.msgs.is_empty(), "{:?}", node.raw.raft.msgs);
+    assert_eq!(node.raw.raft.election_elapsed, timeout - 2);
+    assert_eq!(node.tick_advances, vec![(timeout - 4, timeout - 2)]);
+}
+
+/// A report that comes after the member heard from a leader, or after it started a campaign,
+/// does not advance the timer.
+#[tokio::test]
+async fn a_late_report_does_not_advance_a_member_with_a_leader_or_a_campaign() {
+    for campaign in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut node, _messages) = advancing_node(dir.path(), true).await;
+        if campaign {
+            // Tick past the longest timeout: the member starts a pre-vote.
+            for _ in 0..2 * node.raw.raft.election_timeout() {
+                node.tick_raft().unwrap();
+            }
+            assert_eq!(node.raw.raft.state, StateRole::PreCandidate);
+        } else {
+            let heartbeat = Message {
+                msg_type: MessageType::MsgHeartbeat as i32,
+                from: 2,
+                to: 1,
+                term: 1,
+                ..Default::default()
+            };
+            let (tx, rx) = oneshot::channel();
+            node.handle(Event::Step(heartbeat, tx), &mut vec![])
+                .await
+                .unwrap();
+            rx.await.unwrap().unwrap();
+            assert_eq!(node.raw.raft.leader_id, 2);
+        }
+        let elapsed = node.raw.raft.election_elapsed;
+        probed(&mut node, 2).await;
+        probed(&mut node, 3).await;
+        assert_eq!(
+            node.raw.raft.election_elapsed, elapsed,
+            "campaign {campaign}"
+        );
+        assert!(node.tick_advances.is_empty(), "campaign {campaign}");
     }
 }
 
@@ -3302,7 +3404,7 @@ async fn a_joining_member_does_not_advance_its_election_timer() {
     assert!(node.fresh_join);
     node.start_tick_advance();
     for id in 1..=3 {
-        peer_active(&mut node, id).await;
+        probed(&mut node, id).await;
     }
     assert_eq!(node.raw.raft.election_elapsed, 0);
     assert_eq!(node.tick_advance_until, None);

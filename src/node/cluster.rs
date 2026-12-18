@@ -196,7 +196,7 @@ impl Node {
         )
     }
 
-    fn check_membership(&self, request: &C) -> std::result::Result<(), KvError> {
+    pub(super) fn check_membership(&self, request: &C) -> std::result::Result<(), KvError> {
         let urls = match request {
             C::Add(member) => &member.peer_ur_ls[..],
             C::Update(member) => &member.peer_ur_ls[..],

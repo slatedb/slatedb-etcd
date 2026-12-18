@@ -116,13 +116,16 @@ instant and draw the same timeout campaign together and split the vote. The rand
 members that start together from ticking together.
 
 The initial election tick advance follows etcd. A lone voter campaigns at once. A member of more
-voters probes its peers for up to 5 s after its start. When more than one peer is active, it
-advances its election timer by the election timeout less two ticks. The first campaign of a
-cluster that starts together then comes after two or more ticks, not after a full timeout. A
-member that knows a leader, or joins with an empty directory, does not advance. The two remaining
-ticks let a restarted follower hear from a live leader first. Pre-vote and check-quorum refuse
-its campaign if it does not. Set `--initial-election-tick-advance=false` to wait for the full
-timeout, for example when the leader heartbeats can arrive late.
+voters probes its peers for up to 5 s after its start. When more than one peer is active, it moves
+its election timer to two ticks before the shortest timeout. etcd adds that many ticks, and can
+pass this point after normal ticks. The first campaign of a cluster that starts together then
+comes after two or more ticks, not after a full timeout. A member that knows a leader, has started
+an election, or joins with an empty directory does not advance. A probe marks a peer active only
+for this advance, not for the reconfiguration health check. The two remaining ticks let a
+restarted follower hear from a live leader first. Pre-vote and check-quorum refuse its campaign if
+it does not. Set `--initial-election-tick-advance=false` to wait for the full timeout, for example
+when the leader heartbeats can arrive late. `/status` lists each advance in
+`initial_election_tick_advances`.
 
 Give every member the same values. The lease extension of a new leader must cover a renewal that
 the old leader finished late, and each member derives both from its own flags. While members
