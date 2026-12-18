@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The longest wait for active peers before the initial election tick advance: etcd's
+/// `rafthttp.ConnReadTimeout`.
+const TICK_ADVANCE_WAIT: Duration = Duration::from_secs(5);
+
 impl Node {
     /// Tick Raft. Between an accepted snapshot and its install, Raft scans the unapplied entries
     /// from its applied index at a campaign. The log starts above that index, so the scan fails
@@ -39,6 +43,69 @@ impl Node {
             self.raw.raft.become_follower(term, raft::INVALID_ID);
         }
         self.propose_term_start()
+    }
+
+    /// Start etcd's initial election tick advance (`EtcdServer.adjustTicks`,
+    /// server/etcdserver/server.go). A member of more than one voter waits up to
+    /// `TICK_ADVANCE_WAIT` for active peers, then advances its election timer. A lone voter
+    /// campaigns at once instead (`campaign_alone`). A member that joins with an empty Raft
+    /// directory does not advance: in etcd its Raft starts with no voters, so ticks cannot start
+    /// a campaign.
+    pub(super) fn start_tick_advance(&mut self) {
+        if !self.options.initial_election_tick_advance
+            || self.fresh_join
+            || self.raw.raft.prs().is_singleton()
+            || !self.raw.raft.promotable()
+        {
+            return;
+        }
+        let until = Instant::now() + TICK_ADVANCE_WAIT;
+        self.tick_advance_until = Some(until);
+        if !self.manual_transport {
+            let transport = self.options.transport.clone();
+            self.links
+                .probe(&self.peer, &self.events, &transport, until);
+        }
+        self.advance_election_ticks();
+    }
+
+    /// Once more than one peer is active, advance the election timer by the election timeout
+    /// less two ticks, as etcd's `advanceTicks`. The timeout that Raft draws is at least one
+    /// election timeout, so a follower still has two ticks to hear from a leader. Pre-vote and
+    /// check-quorum keep a member that misses them from disrupting a live leader. Unlike etcd,
+    /// a member that already knows a leader, or leads, does not advance: heartbeats reset its
+    /// timer, and an advanced leader would run its quorum check early.
+    pub(super) fn advance_election_ticks(&mut self) {
+        let Some(until) = self.tick_advance_until else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.tick_advance_until = None;
+            return;
+        }
+        let active = self.links.active();
+        if active <= 1 {
+            return;
+        }
+        self.tick_advance_until = None;
+        let raft = &self.raw.raft;
+        if raft.state == StateRole::Leader
+            || raft.leader_id != raft::INVALID_ID
+            || !raft.promotable()
+            || self.installing()
+        {
+            return;
+        }
+        let ticks = raft.election_timeout() - 2;
+        tracing::info!(
+            node = self.options.id,
+            active,
+            ticks,
+            "initialized peer connections; fast-forwarding election ticks"
+        );
+        for _ in 0..ticks {
+            self.raw.tick();
+        }
     }
 
     /// How long one log job may run before this member counts as stalled: `log::STALL`, or

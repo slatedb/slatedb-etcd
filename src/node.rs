@@ -264,6 +264,8 @@ pub struct NodeOptions {
     pub restore: Option<crate::state::shared::Restore>,
     /// etcd's `--heartbeat-interval` and `--election-timeout`.
     pub raft_timing: RaftTiming,
+    /// etcd's `--initial-election-tick-advance`. See `Node::advance_election_ticks`.
+    pub initial_election_tick_advance: bool,
     /// The registry of the member's meters. `None` selects a new registry of this member.
     pub registry: Option<prometheus::Registry>,
 }
@@ -329,6 +331,11 @@ pub struct Node {
     peer: crate::peer::Identity,
     /// This process can propose entries only after an election advances the stored term.
     startup_term: u64,
+    /// This member started with `join` on an empty Raft directory.
+    fresh_join: bool,
+    /// The end of the wait for active peers before the initial election tick advance. `None`
+    /// when the advance ended or does not apply.
+    tick_advance_until: Option<Instant>,
     last_observed_leader: u64,
     /// The last published Raft role. See `publish_raft_state`.
     raft_state: tokio::sync::watch::Sender<RaftState>,
@@ -639,6 +646,8 @@ impl Node {
         });
         let mut node = Self {
             startup_term: raw.raft.term,
+            fresh_join: options.join && empty_raft,
+            tick_advance_until: None,
             _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
@@ -880,6 +889,7 @@ impl Node {
         );
         self.check_replica()?;
         self.campaign_alone()?;
+        self.start_tick_advance();
         self.publish_raft_state();
         loop {
             let mut step_responses = vec![];
@@ -1389,6 +1399,9 @@ impl Node {
                 success,
             } => {
                 self.links.reported(peer, success);
+                if success {
+                    self.advance_election_ticks();
+                }
                 if snapshot {
                     self.raw.report_snapshot(
                         peer,

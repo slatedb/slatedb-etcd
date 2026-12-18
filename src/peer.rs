@@ -247,6 +247,54 @@ pub(crate) async fn transport_to(
     }
 }
 
+/// The wait between two tries of `probe`.
+const PROBE_RETRY: Duration = Duration::from_millis(50);
+
+/// Find out when `peer` becomes active, as the stream dial of etcd's rafthttp does. Open a `Flow`
+/// stream and ask for a Receipt with one empty batch. The peer admits the stream only after its
+/// member opened, and only for this cluster and store. Report the first Receipt as a good send.
+/// Try again until `deadline`, and report no failure.
+pub(crate) async fn probe(
+    peer: u64,
+    address: String,
+    identity: Identity,
+    events: mpsc::Sender<Event>,
+    transport: crate::tls::Transport,
+    deadline: Instant,
+) {
+    while Instant::now() < deadline {
+        match probe_once(&address, &identity, &transport, deadline).await {
+            Ok(()) => return report(&events, peer, false, true).await,
+            Err(error) => tracing::debug!(peer, %error, "peer probe failed"),
+        }
+        tokio::time::sleep(PROBE_RETRY).await;
+    }
+}
+
+async fn probe_once(
+    address: &str,
+    identity: &Identity,
+    transport: &crate::tls::Transport,
+    deadline: Instant,
+) -> Result<()> {
+    let mut client = TransportClient::new(transport.channel(address)?);
+    let batch = Batch {
+        sequence: 1,
+        messages: vec![],
+        confirm: true,
+    };
+    let request = peer_request(identity, tokio_stream::once(batch)).context("invalid identity")?;
+    let receipt = tokio::time::timeout_at(deadline, async {
+        client.flow(request).await?.into_inner().message().await
+    })
+    .await??;
+    ensure!(
+        receipt.is_some_and(|receipt| receipt.sequence == 1),
+        "no Receipt"
+    );
+    Ok(())
+}
+
 /// A batch takes queued messages up to this size, and always at least one message.
 const BATCH_BYTES: usize = 1024 * 1024;
 pub(super) const BATCH_MESSAGES: usize = 256;

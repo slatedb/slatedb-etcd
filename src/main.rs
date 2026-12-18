@@ -174,6 +174,9 @@ struct Args {
     /// Time (in milliseconds) for an election to timeout. At least five heartbeat intervals.
     #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_ELECTION_MS)]
     election_timeout: u64,
+    /// Advance the election timer at start once more than one peer is active, as etcd's flag.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    initial_election_tick_advance: bool,
     /// Log entry cache budget in bytes.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     log_cache_bytes: usize,
@@ -342,6 +345,7 @@ async fn run(args: Args) -> Result<()> {
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
         raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
+        initial_election_tick_advance: args.initial_election_tick_advance,
         host_services: Default::default(),
         // The CLI builds a runtime for the member alone.
         runtime: None,

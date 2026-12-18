@@ -13,6 +13,7 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         restore: None,
         state_disk_cache_dir: None,
         raft_timing: RaftTiming::default(),
+        initial_election_tick_advance: true,
         registry: None,
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
@@ -3229,4 +3230,80 @@ async fn health(node: &mut Node) -> HealthView {
     let (tx, mut rx) = oneshot::channel();
     node.handle(Event::Health(tx), &mut vec![]).await.unwrap();
     rx.try_recv().expect("answered without the apply worker")
+}
+
+/// Report a good send to `peer`, as a transport task or a probe does.
+async fn peer_active(node: &mut Node, peer: u64) {
+    let event = Event::NetworkResult {
+        peer,
+        snapshot: false,
+        success: true,
+    };
+    node.handle(event, &mut vec![]).await.unwrap();
+}
+
+/// etcd's initial election tick advance: a voter of three waits until both peers are active,
+/// then advances its election timer once, by the election timeout less two ticks. It does not
+/// campaign then. With the flag off, the timer stays.
+#[tokio::test]
+async fn the_election_timer_advances_once_two_peers_are_active() {
+    for advance in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = options(dir.path());
+        config.initial_election_tick_advance = advance;
+        let (events, _) = mpsc::channel(256);
+        let (peer, _messages) = mpsc::channel(8);
+        let links = BTreeMap::from([(2, peer.clone()), (3, peer)]);
+        let mut node = Node::open_with_transport(config, events, Some(links))
+            .await
+            .unwrap();
+        node.start_tick_advance();
+        peer_active(&mut node, 2).await;
+        assert_eq!(node.raw.raft.election_elapsed, 0, "one active peer");
+        peer_active(&mut node, 3).await;
+        let advanced = match advance {
+            true => node.raw.raft.election_timeout() - 2,
+            false => 0,
+        };
+        assert_eq!(
+            node.raw.raft.election_elapsed, advanced,
+            "advance {advance}"
+        );
+        assert_eq!(node.raw.raft.state, StateRole::Follower);
+        peer_active(&mut node, 2).await;
+        assert_eq!(node.raw.raft.election_elapsed, advanced, "a second advance");
+    }
+}
+
+/// A member that joins with an empty directory does not advance its election timer, also when
+/// its peers are active.
+#[tokio::test]
+async fn a_joining_member_does_not_advance_its_election_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, _) = mpsc::channel(256);
+    // The first member creates the shared cluster that the new member joins.
+    let first = Node::open_with_transport(
+        options(&dir.path().join("1")),
+        events.clone(),
+        Some(BTreeMap::new()),
+    )
+    .await
+    .unwrap();
+    let mut config = options(&dir.path().join("4"));
+    config.object_store = first.options.object_store.clone();
+    config.id = 4;
+    config.peers = (1..=4).map(|id| (id, format!("127.0.0.1:{id}"))).collect();
+    config.join = true;
+    let (peer, _messages) = mpsc::channel(8);
+    let links = (1..=3).map(|id| (id, peer.clone())).collect();
+    let mut node = Node::open_with_transport(config, events, Some(links))
+        .await
+        .unwrap();
+    assert!(node.fresh_join);
+    node.start_tick_advance();
+    for id in 1..=3 {
+        peer_active(&mut node, id).await;
+    }
+    assert_eq!(node.raw.raft.election_elapsed, 0);
+    assert_eq!(node.tick_advance_until, None);
 }

@@ -146,6 +146,35 @@ impl PeerLinks {
         self.health.get(&peer).copied()
     }
 
+    /// The number of linked peers with a link that is up, as etcd's `Transport.ActivePeers`.
+    pub(super) fn active(&self) -> usize {
+        self.health
+            .keys()
+            .filter(|id| self.senders.contains_key(id))
+            .count()
+    }
+
+    /// Probe each linked peer until it is active or until `deadline`. See `crate::peer::probe`.
+    pub(super) fn probe(
+        &mut self,
+        identity: &Identity,
+        events: &mpsc::Sender<Event>,
+        transport: &crate::tls::Transport,
+        deadline: Instant,
+    ) {
+        let deadline = tokio::time::Instant::from_std(deadline);
+        for (&id, address) in &self.addresses {
+            self.transports.spawn(crate::peer::probe(
+                id,
+                address.borrow().clone(),
+                identity.clone(),
+                events.clone(),
+                transport.clone(),
+                deadline,
+            ));
+        }
+    }
+
     /// The traffic meter of each peer link.
     pub(super) fn traffic(&self) -> Vec<(u64, Arc<PeerTraffic>)> {
         self.traffic
