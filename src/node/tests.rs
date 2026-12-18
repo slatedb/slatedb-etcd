@@ -2362,8 +2362,9 @@ async fn forwarding_uses_live_membership_and_stops_with_its_owner() {
         .members
         .insert(2, member);
     node.sync_members();
-    let mut client =
-        tonic_health::pb::health_client::HealthClient::new(service.peer_channel(2).await.unwrap());
+    let mut client = tonic_health::pb::health_client::HealthClient::new(
+        service.peer_channel(2).await.unwrap().channel(),
+    );
     let request = tokio::spawn(async move {
         client
             .check(tonic_health::pb::HealthCheckRequest::default())

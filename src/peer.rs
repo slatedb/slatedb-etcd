@@ -206,6 +206,13 @@ pub(crate) async fn transport(
 ///
 /// Like etcd, a changed peer URL applies when the sender dials again. A healthy stream keeps its
 /// connection, so a member update to an unreachable URL does not cut off a working peer.
+///
+/// After a failed stream, the sender drops its channel and the next stream dials again, as etcd's
+/// rafthttp does. A partition can drop every packet and send no reset. TCP retransmission backs
+/// off while it lasts, so on the old connection the first packet after the heal can come as late
+/// as the partition lasted. The old socket can stay open meanwhile; the new connection does not
+/// wait for it. The Receipt deadline of the stream allows for the bytes in flight, so a slow link
+/// that works keeps its connection.
 pub(crate) async fn transport_to(
     peer: u64,
     mut address: tokio::sync::watch::Receiver<String>,
@@ -215,24 +222,39 @@ pub(crate) async fn transport_to(
     transport: crate::tls::Transport,
     traffic: std::sync::Arc<crate::metrics::PeerTraffic>,
 ) {
-    let current = address.borrow_and_update().clone();
-    let Ok(mut channel) = transport.channel(&current) else {
+    let mut current = address.borrow_and_update().clone();
+    let Ok(channel) = transport.channel(&current) else {
         report(&events, peer, false, false).await;
         return;
     };
+    // The channel of the last stream. None after a failed stream.
+    let mut channel = Some(channel);
     let mut url = format!("{}/raft", crate::cluster::url(&current));
     while let Some(first) = messages.recv().await {
         if address.has_changed().unwrap_or(false) {
             let next = address.borrow_and_update().clone();
             if let Ok(next_channel) = transport.channel(&next) {
-                channel = next_channel;
+                channel = Some(next_channel);
                 url = format!("{}/raft", crate::cluster::url(&next));
+                current = next;
             }
         }
         if first.get_msg_type() == MessageType::MsgSnapshot {
             spawn_snapshot(&transport, &url, &identity, first, &traffic, &events, peer);
             continue;
         }
+        // The channel connects at its first request, so a new one dials again.
+        let stream_channel = match channel.take() {
+            Some(channel) => channel,
+            None => match transport.channel(&current) {
+                Ok(channel) => channel,
+                Err(error) => {
+                    tracing::debug!(peer, %error, "cannot build the peer channel");
+                    failed(&events, peer, &mut messages, false, 1, &traffic).await;
+                    continue;
+                }
+            },
+        };
         let link = Link {
             peer,
             identity: &identity,
@@ -241,8 +263,9 @@ pub(crate) async fn transport_to(
             url: &url,
             traffic: &traffic,
         };
-        if run_flow(first, &channel, &mut messages, link).await == FlowEnd::Closed {
-            return;
+        match run_flow(first, &stream_channel, &mut messages, link).await {
+            FlowEnd::Closed => return,
+            FlowEnd::Failed => drop(stream_channel),
         }
     }
 }
@@ -676,5 +699,7 @@ async fn post_snapshot(
     result.is_ok()
 }
 
+#[cfg(test)]
+mod blackhole;
 #[cfg(test)]
 mod tests;

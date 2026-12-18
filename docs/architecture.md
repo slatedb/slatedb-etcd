@@ -400,11 +400,23 @@ receiver gives the owner five seconds to process each complete batch. A refused 
 the stream. The sender discards the old queue and reports any pending snapshot failure.
 Raft retries.
 
+After a failed stream, the sender drops its channel and the next stream dials again, as etcd's
+rafthttp does. A partition can drop every packet and send no reset. On the old connection, the
+first packet after the heal could come as late as the TCP retransmission backoff, which grows with
+the partition. The old socket can stay open for that time, but the new connection does not wait
+for it.
+The Receipt deadline already allows for the bytes in flight, so a slow link that works keeps its
+connection. Peer channels send no HTTP/2 PINGs: a PING reply waits behind the queued data, so a
+short PING timeout would close a slow link that works. A TCP connection attempt gets two seconds.
+A forwarded client request that times out also makes the next request dial again.
+
 Snapshots retain the separate durable HTTP endpoint.
 The sender waits for the Receipt of the last batch before sending a snapshot. Later messages then
 continue on the stream, so a heartbeat can arrive while the snapshot is still in flight.
 A stream receipt cannot confirm snapshot persistence.
 Socket tests cover ordering, both admission limits, cancellation, failure, and reconnection.
+A test proxy stops forwarding in both directions without a reset, then models the TCP backoff.
+It also paces a link to 64 KiB/s.
 DST controls Raft messages directly; it does not model HTTP/2 framing.
 
 ### Bounded log pools
