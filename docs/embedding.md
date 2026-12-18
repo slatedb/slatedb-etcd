@@ -188,6 +188,13 @@ value out at once, as the example above does.
 Maintenance MoveLeader. The local member must be the leader. The call has root permission.
 It returns when the target leads, or fails after 10 seconds.
 
+`Server::stop_serving_clients(timeout)` stops the client service before a shutdown, like the first
+step of etcd's `Etcd.Close`. The client and metrics listeners close. HTTP/2 connections get
+GOAWAY, and their open streams continue until `timeout` or `shutdown`. The call does not wait for
+these streams. Raft and the peer listener keep running. A host that stops a leader can call it,
+then `move_leader`, then `shutdown`. Clients then look for another member before the transfer.
+It requires a separate peer listener.
+
 ## Integrate clients
 
 Rust callers can use the generated Tonic clients in `proto::etcdserverpb`.

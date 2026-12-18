@@ -1887,3 +1887,124 @@ async fn forwarded_requests_wait_for_a_busy_read_index_table() {
         server.shutdown().await.unwrap();
     }
 }
+
+/// Three members with separate client and peer listeners on loopback.
+async fn start_three_members_with_peer_listeners(dir: &std::path::Path) -> Vec<Server> {
+    let mut reservations = vec![];
+    let (mut peers, mut clients) = (BTreeMap::new(), BTreeMap::new());
+    for id in 1..=3u64 {
+        let client = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        clients.insert(id, format!("http://{}", client.local_addr().unwrap()));
+        peers.insert(id, format!("http://{}", peer.local_addr().unwrap()));
+        reservations.push((id, client, peer));
+    }
+    let mut configs = vec![];
+    for (id, client, peer) in &reservations {
+        let mut config = common::single_node(dir.join(id.to_string()));
+        config.id = *id;
+        config.listen = client.local_addr().unwrap();
+        config.peer_listen = Some(peer.local_addr().unwrap());
+        config.peers = peers.clone();
+        config.client_peers = clients.clone();
+        config.object_store = common::object_store(&dir.join("cluster"));
+        configs.push(config);
+    }
+    drop(reservations);
+    let mut servers = vec![];
+    for config in configs {
+        servers.push(Server::start(config).await.unwrap());
+    }
+    for server in &servers {
+        ready(server).await;
+    }
+    servers
+}
+
+/// A leader that stops serving clients, as etcd's `Close` does before its leadership transfer:
+/// its client listener closes at once, an open Watch stream gets events until the deadline, and
+/// Raft keeps running, so `move_leader` works. A member without a peer listener refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_stops_serving_clients_and_still_transfers() {
+    let dir = tempfile::tempdir().unwrap();
+    let servers = start_three_members_with_peer_listeners(dir.path()).await;
+    let leader = raft_leader(&servers).await;
+    let follower = (leader + 1) % servers.len();
+    let channel = tonic::transport::Endpoint::from_shared(servers[leader].client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (send, receive) = tokio::sync::mpsc::channel(1);
+    send.send(WatchRequest {
+        request_union: Some(watch_request::RequestUnion::CreateRequest(
+            WatchCreateRequest {
+                key: b"drained".to_vec(),
+                ..Default::default()
+            },
+        )),
+    })
+    .await
+    .unwrap();
+    let mut stream = WatchClient::new(channel.clone())
+        .watch(tokio_stream::wrappers::ReceiverStream::new(receive))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream.message().await.unwrap().unwrap().created);
+
+    let timeout = Duration::from_secs(8);
+    let start = tokio::time::Instant::now();
+    servers[leader].stop_serving_clients(timeout).await.unwrap();
+    // It does not wait for the open Watch stream.
+    assert!(start.elapsed() < timeout, "{:?}", start.elapsed());
+    assert!(
+        tokio::net::TcpStream::connect(servers[leader].client_addr())
+            .await
+            .is_err(),
+        "the client listener accepts"
+    );
+    // A new stream on the connection fails after its GOAWAY.
+    let mut request = tonic::Request::new(RangeRequest {
+        key: b"drained".to_vec(),
+        ..Default::default()
+    });
+    request.set_timeout(Duration::from_secs(1));
+    assert!(KvClient::new(channel.clone()).range(request).await.is_err());
+    // A second call keeps the first deadline and returns at once.
+    servers[leader].stop_serving_clients(timeout).await.unwrap();
+
+    // Raft and the open stream work on: a write through a follower reaches the Watch.
+    let target_id = servers[follower].config().id;
+    servers[leader].move_leader(target_id).await.unwrap();
+    let mut state = servers[leader].raft_state();
+    observe(&mut state, |state| state.leader_id == target_id).await;
+    put(&servers[follower], b"drained", b"event").await;
+    let event = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.events[0].kv.as_ref().unwrap().value, b"event");
+    // The connection closes at the deadline.
+    let closed = tokio::time::timeout(timeout + Duration::from_secs(5), stream.message())
+        .await
+        .expect("the connection stays open after the deadline");
+    assert!(closed.is_err() || closed.unwrap().is_none());
+    assert!(start.elapsed() >= timeout, "{:?}", start.elapsed());
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
+
+    let server = Server::start(common::single_node(dir.path().join("single")))
+        .await
+        .unwrap();
+    ready(&server).await;
+    let error = server.stop_serving_clients(timeout).await.unwrap_err();
+    assert!(
+        error.to_string().contains("also serves the peers"),
+        "{error:#}"
+    );
+    put(&server, b"still", b"served").await;
+    server.shutdown().await.unwrap();
+}
