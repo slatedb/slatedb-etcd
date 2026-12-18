@@ -448,11 +448,11 @@ impl Kv for Service {
         let mut response = match wait_reply(rx, Duration::from_secs(10), TIMED_OUT).await? {
             Ok(value) => decode::<CompactionResponse>(value)?,
             Err(error) if error.error == "not leader" && !forwarded => {
-                let channel = self.peer_channel(error.leader_id).await?;
-                let result = KvClient::new(channel)
+                let used = self.peer_channel(error.leader_id).await?;
+                let result = KvClient::new(used.channel())
                     .compact(forward_auth(request, &credentials))
                     .await;
-                let result = self.forwarded(error.leader_id, result);
+                let result = self.forwarded(&used, result);
                 let compacted = result.as_ref().is_err_and(|s| {
                     s.code() == tonic::Code::OutOfRange
                         && s.message().strip_prefix("etcdserver: ") == Some(crate::mvcc::COMPACTED)

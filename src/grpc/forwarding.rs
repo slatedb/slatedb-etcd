@@ -33,6 +33,26 @@ struct Peer {
     channel: Channel,
     /// The channel failed. The next request dials the current route.
     failed: AtomicBool,
+    /// A request timed out. The connection can be silent, as after a partition that sent no
+    /// reset, so the next request dials again also on the same route.
+    silent: AtomicBool,
+}
+
+/// The cached channel that one forwarded request uses. A failure of the request marks only this
+/// channel, never a later channel of the same peer.
+#[derive(Clone)]
+pub(crate) struct PeerChannel(Arc<Peer>);
+
+impl PeerChannel {
+    pub(crate) fn channel(&self) -> Channel {
+        self.0.channel.clone()
+    }
+}
+
+impl std::fmt::Debug for PeerChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PeerChannel").field(&self.0.address).finish()
+    }
 }
 
 impl Peer {
@@ -41,6 +61,7 @@ impl Peer {
             address,
             channel,
             failed: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
         })
     }
 }
@@ -78,7 +99,7 @@ impl Forwarding {
 
     /// The channel to peer `id` at its route in `routes`. A cached channel stays in use until
     /// it fails. Then the next request dials the current route.
-    fn channel(&self, id: u64, routes: &BTreeMap<u64, String>) -> Result<Channel, Status> {
+    fn channel(&self, id: u64, routes: &BTreeMap<u64, String>) -> Result<PeerChannel, Status> {
         let cached = self.channels.read_sampled().get(&id).cloned();
         let Some(address) = routes.get(&id) else {
             if cached.is_some() {
@@ -86,13 +107,18 @@ impl Forwarding {
             }
             return Err(Status::unavailable("etcdserver: no leader"));
         };
-        if let Some(peer) = &cached {
+        // A silent channel never comes back. So a request that clears `failed` on the same
+        // route cannot hide a timeout.
+        if let Some(peer) = cached
+            .as_ref()
+            .filter(|peer| !peer.silent.load(Ordering::Relaxed))
+        {
             if !peer.failed.load(Ordering::Relaxed) {
-                return Ok(peer.channel.clone());
+                return Ok(PeerChannel(peer.clone()));
             }
             if peer.address == *address {
                 peer.failed.store(false, Ordering::Relaxed);
-                return Ok(peer.channel.clone());
+                return Ok(PeerChannel(peer.clone()));
             }
         }
         // Build the channel outside the lock. This is endpoint setup, and with TLS a client
@@ -105,20 +131,21 @@ impl Forwarding {
         if let Some(current) = channels.get(&id) {
             // Another request replaced the same channel in the meantime. Keep its new channel.
             let replaced = cached.as_ref().is_none_or(|old| !Arc::ptr_eq(old, current));
-            if replaced && current.address == *address {
-                return Ok(current.channel.clone());
+            if replaced && current.address == *address && !current.silent.load(Ordering::Relaxed) {
+                return Ok(PeerChannel(current.clone()));
             }
         }
         channels.retain(|peer, _| routes.contains_key(peer));
-        channels.insert(id, Peer::new(address.clone(), channel.clone()));
-        Ok(channel)
+        let peer = Peer::new(address.clone(), channel);
+        channels.insert(id, peer.clone());
+        Ok(PeerChannel(peer))
     }
 
-    /// Mark the cached channel of peer `id` as failed.
-    fn fail(&self, id: u64) {
-        if let Some(peer) = self.channels.read().get(&id) {
-            peer.failed.store(true, Ordering::Relaxed);
-        }
+    /// Mark the channel that a request used as failed, and as `silent` after a timeout. A
+    /// channel that a later request already replaced stays replaced, and its successor stays.
+    fn fail(used: &PeerChannel, silent: bool) {
+        used.0.silent.fetch_or(silent, Ordering::Relaxed);
+        used.0.failed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -172,11 +199,11 @@ impl Service {
         op: Op,
         credentials: &crate::auth::Credentials,
     ) -> Result<ResponseOp, Status> {
-        let channel = self.peer_channel(leader).await?;
-        let mut client =
-            KvClient::new(channel).max_decoding_message_size(super::MAX_RANGE_RESPONSE_BYTES);
+        let used = self.peer_channel(leader).await?;
+        let mut client = KvClient::new(used.channel())
+            .max_decoding_message_size(super::MAX_RANGE_RESPONSE_BYTES);
         let response = self.forwarded(
-            leader,
+            &used,
             async {
                 Ok(match op {
                     Op::RequestRange(r) => Resp::ResponseRange(
@@ -242,20 +269,27 @@ impl Service {
             .await
     }
 
-    pub(crate) async fn peer_channel(&self, id: u64) -> Result<Channel, Status> {
+    pub(crate) async fn peer_channel(&self, id: u64) -> Result<PeerChannel, Status> {
         let view = self.forward_view().await?;
         let routes = view.peers.borrow().clone();
         self.forwarding.channel(id, &routes)
     }
 
     /// Record the result of a forwarded call. A connection failure makes the next call dial the
-    /// current route of that peer.
-    pub(crate) fn forwarded<T>(&self, id: u64, result: Result<T, Status>) -> Result<T, Status> {
-        if result
-            .as_ref()
-            .is_err_and(|status| status.code() == tonic::Code::Unavailable)
-        {
-            self.forwarding.fail(id);
+    /// current route of that peer. A Tonic channel dials again by itself after a connection
+    /// error. A timeout of the channel, which Tonic reports as `Cancelled`, closes no connection.
+    /// So the next call dials again also on the same route.
+    pub(crate) fn forwarded<T>(
+        &self,
+        used: &PeerChannel,
+        result: Result<T, Status>,
+    ) -> Result<T, Status> {
+        if let Err(status) = &result {
+            match status.code() {
+                tonic::Code::Unavailable => Forwarding::fail(used, false),
+                tonic::Code::Cancelled => Forwarding::fail(used, true),
+                _ => {}
+            }
         }
         result
     }
@@ -325,7 +359,8 @@ mod tests {
     }
 
     /// A cached channel stays in use after a route change until it fails. A failure then dials
-    /// the new route once, and a failure on an unchanged route keeps the channel.
+    /// the new route once, and a failure on an unchanged route keeps the channel. A timeout dials
+    /// again also on an unchanged route.
     #[tokio::test]
     async fn a_failed_channel_dials_only_a_changed_route() {
         let old = BTreeMap::from([(2, "http://127.0.0.1:2380".to_owned())]);
@@ -337,14 +372,14 @@ mod tests {
         forwarding.channel(2, &new).unwrap();
         assert!(Arc::ptr_eq(&cached(), &first), "a working channel stays");
 
-        forwarding.fail(2);
+        Forwarding::fail(&PeerChannel(cached()), false);
         forwarding.channel(2, &new).unwrap();
         let second = cached();
         assert!(!Arc::ptr_eq(&second, &first));
         assert_eq!(second.address, "http://127.0.0.1:2381");
         assert!(!second.failed.load(Ordering::Relaxed));
 
-        forwarding.fail(2);
+        Forwarding::fail(&PeerChannel(cached()), false);
         forwarding.channel(2, &new).unwrap();
         assert!(
             Arc::ptr_eq(&cached(), &second),
@@ -352,7 +387,14 @@ mod tests {
         );
         assert!(!second.failed.load(Ordering::Relaxed));
 
-        let code = |result: Result<Channel, Status>| result.unwrap_err().code();
+        Forwarding::fail(&PeerChannel(cached()), true);
+        forwarding.channel(2, &new).unwrap();
+        let third = cached();
+        assert!(!Arc::ptr_eq(&third, &second), "a timeout dials again");
+        assert_eq!(third.address, "http://127.0.0.1:2381");
+        assert!(!third.failed.load(Ordering::Relaxed) && !third.silent.load(Ordering::Relaxed));
+
+        let code = |result: Result<PeerChannel, Status>| result.unwrap_err().code();
         assert_eq!(
             code(forwarding.channel(2, &BTreeMap::new())),
             tonic::Code::Unavailable
@@ -360,5 +402,37 @@ mod tests {
         assert!(forwarding.channels.read().is_empty());
         forwarding.channel(2, &new).unwrap();
         assert_eq!(cached().address, "http://127.0.0.1:2381");
+    }
+    /// Two requests use channel A. The first times out, and the next request replaces A with B.
+    /// The late timeout of the second request marks only A. B stays, with no other dial. A
+    /// request that clears `failed` on the same route does not hide a timeout.
+    #[tokio::test]
+    async fn a_late_timeout_of_a_replaced_channel_keeps_its_successor() {
+        let routes = BTreeMap::from([(2, "http://127.0.0.1:2380".to_owned())]);
+        let forwarding = Forwarding::new(&routes, crate::tls::Transport::default()).unwrap();
+        let cached = || forwarding.channels.read().get(&2).cloned().unwrap();
+        let first = forwarding.channel(2, &routes).unwrap();
+        let second = forwarding.channel(2, &routes).unwrap();
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+
+        Forwarding::fail(&first, true);
+        let next = forwarding.channel(2, &routes).unwrap();
+        assert!(!Arc::ptr_eq(&next.0, &first.0), "the timeout dials again");
+        Forwarding::fail(&second, true);
+        let later = forwarding.channel(2, &routes).unwrap();
+        assert!(
+            Arc::ptr_eq(&later.0, &next.0),
+            "the late timeout dials again"
+        );
+        assert!(Arc::ptr_eq(&cached(), &next.0));
+        assert!(!next.0.failed.load(Ordering::Relaxed) && !next.0.silent.load(Ordering::Relaxed));
+
+        // A connection error and a timeout on the same channel: the timeout still dials again.
+        Forwarding::fail(&later, true);
+        Forwarding::fail(&later, false);
+        assert!(!Arc::ptr_eq(
+            &forwarding.channel(2, &routes).unwrap().0,
+            &later.0
+        ));
     }
 }

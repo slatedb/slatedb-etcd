@@ -1196,3 +1196,165 @@ async fn flow_receiver_refuses_too_many_messages() {
     server.abort();
     let _ = server.await;
 }
+
+/// A partition that drops every packet and sends no reset leaves the peer connection open. TCP
+/// retransmission backs off meanwhile, so the next packet after the heal can come as late as the
+/// partition lasted. A failed stream closes its connection, and the next stream dials again. So
+/// the peer gets Raft messages soon after the heal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_healed_partition_reaches_the_peer_without_the_tcp_backoff() {
+    const PARTITION: Duration = Duration::from_secs(20);
+    const RECOVERY: Duration = Duration::from_secs(5);
+    let (address, mut received, server) = server().await;
+    let proxy = super::blackhole::Proxy::start(address).await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut reports) = mpsc::channel(256);
+    let sender = tokio::spawn(transport(
+        2,
+        proxy.address.clone(),
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        Default::default(),
+    ));
+    let reports = tokio::spawn(async move { while reports.recv().await.is_some() {} });
+    // The peer takes each batch and counts the messages.
+    let (count, mut delivered) = tokio::sync::watch::channel(0_usize);
+    let peer = tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if let Event::PeerBatch(batch, _, response) = event {
+                let _ = response.send(Ok(()));
+                count.send_modify(|count| *count += batch.len());
+            }
+        }
+    });
+    messages.send(message(false)).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        delivered.wait_for(|&count| count > 0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The leader sends a heartbeat each 100 ms, as Raft does.
+    let heartbeats = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            ticks.tick().await;
+            let _ = messages.try_send(message(false));
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    proxy.partition();
+    tokio::time::sleep(PARTITION).await;
+    let before = *delivered.borrow_and_update();
+    proxy.heal();
+    let healed = Instant::now();
+    let reached =
+        tokio::time::timeout(4 * PARTITION, delivered.wait_for(|&count| count > before)).await;
+    let recovery = healed.elapsed();
+    eprintln!(
+        "first message {recovery:?} after the heal, {} connections",
+        proxy.accepted()
+    );
+    assert!(reached.is_ok_and(|changed| changed.is_ok()));
+    assert!(
+        recovery <= RECOVERY,
+        "first message {recovery:?} after the heal"
+    );
+
+    heartbeats.abort();
+    let _ = heartbeats.await;
+    sender.await.unwrap();
+    reports.await.unwrap();
+    server.abort();
+    let _ = server.await;
+    peer.abort();
+}
+
+/// A slow link that works keeps its connection. Two 1 MiB appends at full speed let the HTTP/2
+/// windows grow. Then the link slows to 64 KiB/s, and a third append takes about 16 s, which the
+/// Receipt deadline allows for its bytes. The heartbeats queue behind it. The sender reports no
+/// failure and does not dial again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_link_carries_a_large_append_on_one_connection() {
+    const RATE: u64 = 64 * 1024;
+    let (address, mut received, server) = server().await;
+    let proxy = super::blackhole::Proxy::start(address).await;
+    let (messages, queue) = mpsc::channel(256);
+    let (events, mut reports) = mpsc::channel(256);
+    let sender = tokio::spawn(transport(
+        2,
+        proxy.address.clone(),
+        "stream-test".into(),
+        queue,
+        events,
+        crate::tls::Transport::default(),
+        Default::default(),
+    ));
+    let failures = tokio::spawn(async move {
+        let mut failures = 0;
+        while let Some(event) = reports.recv().await {
+            if matches!(event, Event::NetworkResult { success: false, .. }) {
+                failures += 1;
+            }
+        }
+        failures
+    });
+    // The peer takes each batch and counts the appends.
+    let (count, mut appends) = tokio::sync::watch::channel(0_usize);
+    let peer = tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if let Event::PeerBatch(batch, _, response) = event {
+                let _ = response.send(Ok(()));
+                let append = |m: &Message| m.get_msg_type() == MessageType::MsgAppend;
+                count.send_modify(|count| *count += batch.iter().filter(|m| append(m)).count());
+            }
+        }
+    });
+    let sender_messages = messages.clone();
+    let heartbeats = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            ticks.tick().await;
+            let _ = sender_messages.try_send(message(false));
+        }
+    });
+    for sent in 1..=2 {
+        messages.send(append(1024 * 1024)).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            appends.wait_for(|&count| count >= sent),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    proxy.pace(Some(RATE));
+    let started = Instant::now();
+    messages.send(append(1024 * 1024)).await.unwrap();
+    let reached = tokio::time::timeout(
+        Duration::from_secs(60),
+        appends.wait_for(|&count| count >= 3),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    eprintln!(
+        "capped append reached the peer after {elapsed:?}, {} connections",
+        proxy.accepted()
+    );
+    assert!(reached.is_ok_and(|changed| changed.is_ok()), "no append");
+    // The heartbeats behind the append also arrive on the same connection.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(proxy.accepted(), 1, "the sender dialed again");
+
+    heartbeats.abort();
+    let _ = heartbeats.await;
+    drop(messages);
+    sender.await.unwrap();
+    assert_eq!(failures.await.unwrap(), 0, "the sender reported a failure");
+    server.abort();
+    let _ = server.await;
+    peer.abort();
+}

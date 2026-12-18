@@ -281,7 +281,9 @@ impl Transport {
             });
             return Ok(endpoint.connect_with_connector_lazy(connector));
         }
-        let mut endpoint = Endpoint::from_shared(url)?.timeout(Duration::from_secs(10));
+        let mut endpoint = Endpoint::from_shared(url)?
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(PEER_DIAL_TIMEOUT);
         if let Some(tls) = &self.auto_tls {
             endpoint = endpoint
                 .tls_config_with_verifier(tls.clone(), Arc::new(self_signed::SelfSigned))?;
@@ -292,6 +294,11 @@ impl Transport {
 
 /// The longest time for a peer TLS connection, from the file check to the end of the handshake.
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest TCP connection attempt to a peer. etcd's peer dial timeout is one second plus the
+/// election timeout, which is two seconds by default. A partition drops the SYN, and its
+/// retransmission backs off. So a short attempt and a new try reach a healed peer sooner.
+const PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The `http` URI that the TLS connector dials for the `https` URI `origin`, with its port.
 fn plain_uri(origin: &Uri) -> Result<String> {
@@ -313,6 +320,7 @@ async fn connect_tls(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.set_nodelay(true);
+    http.set_connect_timeout(Some(PEER_DIAL_TIMEOUT));
     let stream = tower::ServiceExt::oneshot(http, uri)
         .await
         .map_err(std::io::Error::other)?

@@ -14,10 +14,10 @@ impl Service {
         T: Message + Default + Send + Sync + 'static,
         R: Message + Default + Send + Sync + serde::Serialize + DeserializeOwned + 'static,
     {
-        let channel = self.peer_channel(leader).await?;
-        let mut client = tonic::client::Grpc::new(channel);
+        let used = self.peer_channel(leader).await?;
+        let mut client = tonic::client::Grpc::new(used.channel());
         let response: Response<R> = self.forwarded(
-            leader,
+            &used,
             async {
                 client
                     .ready()

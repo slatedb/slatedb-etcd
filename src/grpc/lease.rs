@@ -43,10 +43,10 @@ impl Service {
         command: LeaseCommand,
         credentials: &crate::auth::Credentials,
     ) -> Result<LeaseReply, Status> {
-        let channel = self.peer_channel(leader).await?;
-        let mut client = LeaseClient::new(channel);
+        let used = self.peer_channel(leader).await?;
+        let mut client = LeaseClient::new(used.channel());
         let response = self.forwarded(
-            leader,
+            &used,
             async {
                 Ok(match command {
                     LeaseCommand::Grant { id, ttl } => LeaseReply::Grant(
@@ -99,13 +99,13 @@ impl Service {
         credentials: &crate::auth::Credentials,
     ) -> KeepAliveResult {
         let local = self.local_header().await?;
-        let channel = self.peer_channel(leader).await?;
+        let used = self.peer_channel(leader).await?;
         let request = forward_auth(
             tokio_stream::iter([LeaseKeepAliveRequest { id }]),
             credentials,
         );
         let result = async {
-            LeaseClient::new(channel)
+            LeaseClient::new(used.channel())
                 .lease_keep_alive(request)
                 .await?
                 .into_inner()
@@ -114,7 +114,7 @@ impl Service {
                 .ok_or_else(|| Status::unavailable("lease stream closed"))
         }
         .await;
-        let mut response = self.forwarded(leader, result)?;
+        let mut response = self.forwarded(&used, result)?;
         local.fill(response.header.as_mut());
         Ok(response)
     }
