@@ -307,7 +307,9 @@ fn write_binding(dir: &Path, binding: &Binding) -> Result<()> {
 }
 
 /// Claim the member binding and the shared state before the writer opens. A start that loses any
-/// claim writes no state, so the cluster that won stays usable.
+/// claim writes no state, so the cluster that won stays usable. A start refused by an existing
+/// claim writes nothing at all. A first start that loses a concurrent bootstrap to another one
+/// has already claimed its member namespace, so its binding stays (#377).
 async fn claim_shared(
     store: &dyn ObjectStore,
     root: &str,
@@ -318,12 +320,16 @@ async fn claim_shared(
 ) -> Result<Claimed> {
     // A bound data directory only reads the claim, so a replaced store stays unchanged. A joining
     // member is not an initial voter. It checks the existing cluster before it writes anything,
-    // so a failed join leaves an empty namespace empty.
+    // so a failed join leaves an empty namespace empty. A bootstrap checks an existing claim's
+    // voters first too, so one refused there writes nothing.
     let voters = (!request.join).then_some(request.voters);
     let read = match binding.store_id {
         Some(id) => Some(cluster_claim::bound(store, root, cluster, id, voters).await?),
         None if request.join => Some(cluster_claim::joined(store, root, cluster).await?),
-        None => None,
+        None => {
+            cluster_claim::check_bootstrap(store, root, cluster, request.voters).await?;
+            None
+        }
     };
     // A member keeps no state of its own in its namespace. Its binding records the member.
     claim(store, prefix, BINDING, binding).await?;
@@ -541,6 +547,33 @@ mod tests {
         let store = InMemory::new();
         start(&store, dirs.path(), 1, &[1, 2]).await.unwrap();
         start(&store, dirs.path(), 2, &[2, 1]).await.unwrap();
+    }
+
+    /// A member without a data directory that bootstraps other voters over a cluster is refused
+    /// before it claims its member namespace: the refused start writes nothing.
+    #[tokio::test]
+    async fn a_bootstrap_over_another_cluster_writes_nothing() {
+        let store = InMemory::new();
+        let dirs = tempfile::tempdir().unwrap();
+        start(&store, dirs.path(), 1, &[1]).await.unwrap();
+        let before: Vec<_> = store
+            .list(None)
+            .map(|o| o.unwrap().location)
+            .collect()
+            .await;
+        let error = start(&store, dirs.path(), 2, &[2]).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("other initial voters [1], not [2]"),
+            "{error:#}"
+        );
+        let after: Vec<_> = store
+            .list(None)
+            .map(|o| o.unwrap().location)
+            .collect()
+            .await;
+        assert_eq!(after, before);
     }
 
     #[test]
