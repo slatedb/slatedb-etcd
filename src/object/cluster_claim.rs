@@ -127,6 +127,30 @@ pub(crate) async fn bound(
     })
 }
 
+/// Check the claim before a bootstrap writes anything: an existing claim must name the same
+/// initial voters. A member without a data directory that bootstraps another set of voters (a
+/// lost data directory started again with an initial cluster of only itself) is refused before
+/// it claims its member namespace, so the refused start leaves the namespace of the cluster as
+/// it was. An absent claim passes; [`claim`] creates it and settles concurrent bootstraps.
+pub(crate) async fn check_bootstrap(
+    store: &dyn ObjectStore,
+    root: &str,
+    cluster: &str,
+    voters: &[u64],
+) -> Result<()> {
+    if let Some(existing) = read_claim(store, root, cluster).await? {
+        let mut voters = voters.to_vec();
+        voters.sort_unstable();
+        ensure!(
+            existing.voters == voters,
+            "the shared state belongs to other initial voters {:?}, not {voters:?}: a new \
+             cluster is never bootstrapped over an existing one",
+            existing.voters
+        );
+    }
+    Ok(())
+}
+
 /// Read the claim for a joining member. It is not one of the initial voters, so it never creates
 /// the claim.
 pub(crate) async fn joined(store: &dyn ObjectStore, root: &str, cluster: &str) -> Result<Claimed> {
