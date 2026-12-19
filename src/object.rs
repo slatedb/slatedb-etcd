@@ -21,12 +21,41 @@ use cluster_claim::Claimed;
 /// The object store of the shared state. Every cluster needs one, a single member too.
 #[derive(Clone, Debug)]
 pub enum Config {
+    /// A client that `S3::store` makes, with the default `Pool`.
     S3(S3),
+    /// The S3 layout on a client that the host made, for example with `S3::store_with` and a
+    /// pool of its own. The host can share the client with its own requests, so the process has
+    /// one pool of connections. The member uses `S3` for its namespace and its binding, and
+    /// sends every request through `store`, so `store` must reach the bucket that `S3` names.
+    S3Client { s3: S3, store: Arc<dyn ObjectStore> },
     #[cfg(test)]
     Test(Arc<dyn ObjectStore>, String),
-    /// The S3 layout on another store, for tests.
-    #[cfg(test)]
-    TestS3(Arc<dyn ObjectStore>, S3),
+}
+
+/// The connection pool of an S3 client. The client opens a connection for each request beyond
+/// the idle ones, so the pool limits the connections that stay open, not those in use. Without a
+/// limit, every connection of a burst stayed open for 90 s, the HTTP client's default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pool {
+    /// The most idle connections the client keeps to the store. A connection that finishes a
+    /// request beyond them closes. Keep it at or above the requests that the client sends at
+    /// once in a burst: below that, each burst closes connections as its requests end and the
+    /// next one opens new connections, which leaves sockets in `TIME_WAIT`.
+    pub max_idle: usize,
+    /// How long an idle connection stays open. The client hands out its most recently used
+    /// connection first, so the connections of a steady load stay in use, and those a burst
+    /// opened beyond them close this long after it.
+    pub idle_timeout: Duration,
+}
+
+impl Default for Pool {
+    /// 32 idle connections for 20 s.
+    fn default() -> Self {
+        Self {
+            max_idle: 32,
+            idle_timeout: Duration::from_secs(20),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +166,17 @@ impl S3 {
         )
     }
 
+    /// A client of this store with the default `Pool`.
     pub fn store(&self) -> Result<Arc<dyn ObjectStore>> {
+        self.store_with(Pool::default())
+    }
+
+    /// A client of this store with `pool`.
+    pub fn store_with(&self, pool: Pool) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(self.builder(pool)?.build()?))
+    }
+
+    fn builder(&self, pool: Pool) -> Result<AmazonS3Builder> {
         // Read credential settings only. Endpoint and TLS policy come from validated options.
         let mut builder = AmazonS3Builder::new();
         for name in [
@@ -158,23 +197,22 @@ impl S3 {
         if let Some(endpoint) = &self.endpoint {
             builder = builder.with_endpoint(endpoint);
         }
-        Ok(Arc::new(
-            builder
-                .with_bucket_name(&self.bucket)
-                .with_region(&self.region)
-                .with_client_options(
-                    ClientOptions::new()
-                        .with_allow_http(self.allow_http)
-                        .with_connect_timeout(Duration::from_secs(3))
-                        .with_timeout(Duration::from_secs(10)),
-                )
-                .with_retry(RetryConfig {
-                    max_retries: 2,
-                    retry_timeout: Duration::from_secs(15),
-                    ..Default::default()
-                })
-                .build()?,
-        ))
+        Ok(builder
+            .with_bucket_name(&self.bucket)
+            .with_region(&self.region)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(self.allow_http)
+                    .with_connect_timeout(Duration::from_secs(3))
+                    .with_timeout(Duration::from_secs(10))
+                    .with_pool_max_idle_per_host(pool.max_idle)
+                    .with_pool_idle_timeout(pool.idle_timeout),
+            )
+            .with_retry(RetryConfig {
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(15),
+                ..Default::default()
+            }))
     }
 }
 
@@ -238,8 +276,11 @@ impl Config {
                     claimed: None,
                 })
             }
-            #[cfg(test)]
-            Self::TestS3(_, s3) => s3.clone(),
+            Self::S3Client { s3, .. } => {
+                let mut s3 = s3.clone();
+                s3.validate()?;
+                s3
+            }
         };
         // The binding file work and its `fsync` run on the blocking pool.
         let binding = {
@@ -266,8 +307,7 @@ impl Config {
 impl Config {
     /// The object store of an S3 configuration.
     pub(crate) fn s3_store(&self, s3: &S3) -> Result<Arc<dyn ObjectStore>> {
-        #[cfg(test)]
-        if let Self::TestS3(store, _) = self {
+        if let Self::S3Client { store, .. } = self {
             return Ok(store.clone());
         }
         s3.store()
@@ -447,6 +487,30 @@ mod tests {
             prefix: "tests".into(),
             allow_http: true,
         }
+    }
+
+    /// The client keeps at most `Pool::max_idle` idle connections, each for `Pool::idle_timeout`.
+    #[test]
+    fn the_client_pool_is_bounded() {
+        use slatedb::object_store::aws::AmazonS3ConfigKey;
+        use slatedb::object_store::ClientConfigKey;
+        let pool = |b: &AmazonS3Builder| {
+            let get = |k| b.get_config_value(&AmazonS3ConfigKey::Client(k)).unwrap();
+            (
+                get(ClientConfigKey::PoolMaxIdlePerHost),
+                get(ClientConfigKey::PoolIdleTimeout),
+            )
+        };
+        let default = s3().builder(Pool::default()).unwrap();
+        assert_eq!(pool(&default), ("32".into(), "20s".into()));
+        let set = s3()
+            .builder(Pool {
+                max_idle: 4,
+                idle_timeout: Duration::from_secs(5),
+            })
+            .unwrap();
+        assert_eq!(pool(&set), ("4".into(), "5s".into()));
+        s3().store().unwrap();
     }
 
     #[tokio::test]
