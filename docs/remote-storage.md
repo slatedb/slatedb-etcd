@@ -49,6 +49,13 @@ Conditional object creation and update must work correctly.
 The HTTP client uses a three-second connection timeout and a ten-second request timeout.
 It permits two retries within a fifteen-second retry window. SlateDB adds three operation retries.
 These are per-operation bounds, not an end-to-end outage deadline.
+The client keeps at most 32 idle connections to the store and closes those idle for 20 s
+(`object::Pool`). It checks that often, so an idle connection goes 20 to 40 s after its last
+request.
+It opens a connection for each request beyond the idle ones, so the pool bounds the connections that
+stay open after a burst, not those in use. A limit below the requests of a burst makes the client
+close and open connections on every burst. An embedding host can set another pool, see
+[embedding](embedding.md).
 SlateDB can continue to retry an SST upload. Compaction and administration can wait for storage.
 Backpressure can eventually stop writes during a long outage. This is not an availability promise
 for an unavailable object service.

@@ -1489,7 +1489,7 @@ async fn open_member(store: Arc<dyn ObjectStore>, dir: &std::path::Path) -> Resu
         record: None,
         store_id: None,
     };
-    let config = crate::object::Config::TestS3(store, s3());
+    let config = crate::object::Config::S3Client { s3: s3(), store };
     let cache = StateCache::default();
     let state = StateMachine::open_bound(
         &config,
@@ -1515,7 +1515,10 @@ async fn open_member(store: Arc<dyn ObjectStore>, dir: &std::path::Path) -> Resu
 async fn shared_members_touch_the_keys_of_the_guide_policy() {
     use crate::object::faults::FaultStore;
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let config = crate::object::Config::TestS3(faults.clone(), s3());
+    let config = crate::object::Config::S3Client {
+        s3: s3(),
+        store: faults.clone(),
+    };
     let root = format!("{}/", s3().cluster_prefix("cluster"));
     let dirs = tempfile::tempdir().unwrap();
     let open = |member: u64, join: bool| {
