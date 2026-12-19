@@ -162,6 +162,8 @@ async fn attempt<T>(
 ///    abandons the writer, and the task opens it again after a backoff. The overlay keeps every
 ///    batch, so the new writer writes them again. Apply, replies, and reads continue. Only an
 ///    error of this member's own invariants stops the member.
+/// 5. A stop of the member during the open lets the open end and closes the writer, so no write
+///    of the open lands after the stop.
 ///
 /// Each step that reads or writes storage also ends when the node restarts a stalled writer.
 /// The writer then opens again after `fault::STALL` and the backoff, also when the stalled I/O
@@ -226,9 +228,37 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 continue;
             }
         }
-        let opening = open_writer(&publisher, &gate);
-        let opened = attempt(opening, &mut stopped, &mut health);
-        let (db, stored) = match opened.await {
+        let close = |db: Arc<crate::state::shared::WriterDb>| async move {
+            // A writer that a newer writer fenced cannot close cleanly. GC closes with it.
+            if let Err(error) = db
+                .close_with_options(slatedb::config::CloseOptions { flush_type: None })
+                .await
+            {
+                tracing::warn!(%error, "cannot close the shared writer");
+            }
+        };
+        let opened = {
+            let opening = open_writer(&publisher, &gate);
+            tokio::pin!(opening);
+            match attempt(opening.as_mut(), &mut stopped, &mut health).await {
+                // The member stops while it leads this term. The open can have fenced the
+                // manifest and be writing its empty WAL SST, and a dropped request can still
+                // reach the store after the stop. So the open ends and the writer closes before
+                // the member stops: no write of this open comes after the stop. `Writer::stop`
+                // bounds the wait.
+                //
+                // After a step-down the open is dropped: another leader may open now, and the
+                // rest of this open would fence it. Its next open fences the dropped one.
+                Attempt::Stopped if current() => {
+                    if let Ok((db, _)) = opening.await {
+                        close(Arc::new(db)).await;
+                    }
+                    return Ok(());
+                }
+                opened => opened,
+            }
+        };
+        let (db, stored) = match opened {
             Attempt::Done(Ok((db, stored))) => {
                 // The open wrote the manifest. The next step has its own timer.
                 health.progressed();
@@ -248,15 +278,6 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
             Attempt::Restarted => {
                 delay = health.restarted();
                 continue;
-            }
-        };
-        let close = |db: Arc<crate::state::shared::WriterDb>| async move {
-            // A writer that a newer writer fenced cannot close cleanly. GC closes with it.
-            if let Err(error) = db
-                .close_with_options(slatedb::config::CloseOptions { flush_type: None })
-                .await
-            {
-                tracing::warn!(%error, "cannot close the shared writer");
             }
         };
         // Apply and replies continued during the open. A later election ends this term.

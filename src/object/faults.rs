@@ -25,6 +25,10 @@ pub(crate) struct FaultStore {
     pub read: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The put that `DETACH_STATE_PUT` kept.
     detached: std::sync::Mutex<Option<(Path, PutPayload, PutOptions)>>,
+    /// True while the mode is `HOLD_WAL_PUT`.
+    wal_held: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The puts that `HOLD_WAL_PUT` started and that have not landed yet.
+    wal_in_flight: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub(crate) const FAIL_PUT: u8 = 1;
@@ -85,6 +89,10 @@ pub(crate) const HOLD_SST_GET: u8 = 26;
 /// Fail every read, list, put, and multipart upload of the shared database with a retryable
 /// error, like an S3 outage that returns 503. Claims beside it still succeed.
 pub(crate) const STATE_OUTAGE: u8 = 27;
+/// Hold every put of a WAL SST of the shared database until the mode changes, like a request
+/// that is already on its way to the store: the put lands also when its caller stops waiting.
+/// Each held put adds an `entered` permit. `wal_in_flight` counts the puts not landed yet.
+pub(crate) const HOLD_WAL_PUT: u8 = 28;
 
 impl FaultStore {
     /// True for a list in the shared database during `STATE_OUTAGE`.
@@ -104,7 +112,14 @@ impl FaultStore {
             written: Default::default(),
             read: Default::default(),
             detached: Default::default(),
+            wal_held: Arc::new(tokio::sync::watch::channel(false).0),
+            wal_in_flight: Default::default(),
         }
+    }
+
+    /// The puts of `HOLD_WAL_PUT` that have not landed yet.
+    pub fn wal_in_flight(&self) -> usize {
+        self.wal_in_flight.load(Ordering::SeqCst)
     }
 
     /// Write the put that `DETACH_STATE_PUT` kept.
@@ -116,6 +131,7 @@ impl FaultStore {
 
     pub fn set(&self, mode: u8) {
         self.mode.store(mode, Ordering::SeqCst);
+        self.wal_held.send_replace(mode == HOLD_WAL_PUT);
         self.resumed.notify_waiters();
     }
 
@@ -190,6 +206,23 @@ impl ObjectStore for FaultStore {
         options: PutOptions,
     ) -> Result<PutResult> {
         self.written.lock().unwrap().insert(path.to_string());
+        if self.mode.load(Ordering::SeqCst) == HOLD_WAL_PUT
+            && path.as_ref().contains("shared/state/wal/")
+        {
+            let (inner, path) = (self.inner.clone(), path.clone());
+            let mut held = self.wal_held.subscribe();
+            let in_flight = self.wal_in_flight.clone();
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            self.entered.add_permits(1);
+            // The put runs on its own task, so a caller that drops it does not cancel it.
+            let put = tokio::spawn(async move {
+                let _ = held.wait_for(|held| !*held).await;
+                let result = inner.put_opts(&path, payload, options).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                result
+            });
+            return put.await.expect("a held WAL put panicked");
+        }
         self.stall(path).await;
         self.lag(path).await;
         if matches!(
