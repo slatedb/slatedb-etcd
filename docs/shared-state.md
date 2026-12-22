@@ -500,7 +500,8 @@ adopt a checkpoint above `applied` either. When no checkpoint is in the range, t
 with a missing object and changes nothing. A missing object or corrupt data in a rebase holds
 apply on the next entry, as for an install. A held follower asks its leader for a snapshot, and
 the install of that snapshot adopts a base above the held entry. A transient error runs the
-rebase again after the backoff.
+rebase again after the backoff. A store that does not list the checkpoints within 5 s is such an
+error, so the member reports the pause also in an outage.
 
 ## Log truncation and Raft snapshots
 

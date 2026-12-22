@@ -105,15 +105,20 @@ impl StateMachine {
             shared.base_index,
         );
         // The search reads manifests and opens a checkpoint. It changes nothing, so a storage
-        // error keeps its class, and apply can run the rebase again.
+        // error keeps its class, and apply can run the rebase again. A listing has a limit,
+        // because SlateDB retries it until the store answers.
         let mark = crate::storage_fault::read_cause;
-        let newest = newest_base_between(&self.admin, &shared.source, 0, limit, None)
+        let views = view_checkpoints_for_apply(&self.admin)
+            .await
+            .map_err(mark)?;
+        let newest = newest_base_between(views, &shared.source, 0, limit, None)
             .await
             .map_err(mark)?;
         let base = match (newest, current) {
             (Some(base), _) if base.applied >= index => base,
             (_, Some(current)) if index > row => {
-                reopen_above_row(&self.admin, &shared.source, current, Some(row), index)
+                let views = view_checkpoints_for_apply(&self.admin);
+                reopen_above_row(views, &shared.source, current, Some(row), index)
                     .await
                     .map_err(mark)?
             }

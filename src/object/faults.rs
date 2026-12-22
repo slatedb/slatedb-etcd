@@ -73,6 +73,10 @@ pub(crate) const RETRYABLE_SST_GET: u8 = 17;
 pub(crate) const LOSE_SST_TWICE_THEN_FAIL: u8 = 18;
 /// The second step of `LOSE_SST_TWICE_THEN_FAIL`.
 const LOSE_SST_ONCE_THEN_FAIL: u8 = 19;
+/// Report the next two SST reads as missing, like `LOSE_SST_TWICE`. Then `STATE_OUTAGE`.
+pub(crate) const LOSE_SST_TWICE_THEN_OUTAGE: u8 = 34;
+/// The second step of `LOSE_SST_TWICE_THEN_OUTAGE`.
+const LOSE_SST_ONCE_THEN_OUTAGE: u8 = 35;
 /// Fail every delete in the shared database, like a credential that can create but not delete
 /// objects there.
 pub(crate) const FAIL_STATE_DELETE: u8 = 20;
@@ -392,12 +396,16 @@ impl ObjectStore for FaultStore {
             LOSE_SST_TWICE,
             LOSE_SST_TWICE_THEN_FAIL,
             LOSE_SST_ONCE_THEN_FAIL,
+            LOSE_SST_TWICE_THEN_OUTAGE,
+            LOSE_SST_ONCE_THEN_OUTAGE,
         ];
         if losing.contains(&mode) && path.as_ref().ends_with(".sst") {
             let next = match mode {
                 LOSE_SST_TWICE => LOSE_SST_ONCE,
                 LOSE_SST_TWICE_THEN_FAIL => LOSE_SST_ONCE_THEN_FAIL,
                 LOSE_SST_ONCE_THEN_FAIL => FAIL_GET,
+                LOSE_SST_TWICE_THEN_OUTAGE => LOSE_SST_ONCE_THEN_OUTAGE,
+                LOSE_SST_ONCE_THEN_OUTAGE => STATE_OUTAGE,
                 _ => 0,
             };
             self.mode.store(next, Ordering::SeqCst);

@@ -70,6 +70,14 @@ async fn covering_snapshots_preempt_a_rebase_and_an_install_that_retry() {
     lose_a_checkpoint_object(Lose::Stuck).await;
 }
 
+/// A read loses its object, and then the store is out. The rebase cannot list the checkpoints.
+/// Apply reports its pause within the limit of the listing, not only when the store answers.
+/// After the outage the rebase ends, and each entry completes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebase_in_an_outage_reports_its_pause_and_ends_after_it() {
+    lose_a_checkpoint_object(Lose::Outage).await;
+}
+
 /// A read loses its object. The rebase adopts its checkpoint, but its replay then fails on the
 /// store. A covering snapshot ends the job. The node gets the prefix boundary and no state
 /// below it. A queued job behind it also reports the boundary, the end of the prefix, and not
@@ -106,6 +114,8 @@ enum Lose {
     Newer,
     /// The base has row 20. After the lost read every read of the store fails.
     Stuck,
+    /// The base has row 20. After the lost read the store is out until apply reports its pause.
+    Outage,
     /// The base has row 20. The first read of the rebase replay fails.
     Replay,
     /// As `AboveRow`, with a flush at 10. The read of the membership for a Checkpoint job
@@ -116,7 +126,12 @@ enum Lose {
 async fn lose_a_checkpoint_object(lose: Lose) {
     let truncated = !matches!(
         lose,
-        Lose::AtRow | Lose::Unavailable | Lose::Stuck | Lose::Replay | Lose::DeletedInLog
+        Lose::AtRow
+            | Lose::Unavailable
+            | Lose::Stuck
+            | Lose::Outage
+            | Lose::Replay
+            | Lose::DeletedInLog
     );
     let deleted = matches!(
         lose,
@@ -128,6 +143,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
     );
     use crate::object::faults::{
         FaultStore, FAIL_SST_GET, LOSE_SST_TWICE, LOSE_SST_TWICE_THEN_FAIL,
+        LOSE_SST_TWICE_THEN_OUTAGE,
     };
     use slatedb::config::{CheckpointOptions, CheckpointScope, WriteOptions};
     use slatedb::object_store::ObjectStore;
@@ -214,7 +230,10 @@ async fn lose_a_checkpoint_object(lose: Lose) {
     entries[21].data = change.encode_to_vec();
     // A lease grant instead of the Compact starts no background compaction read, which could
     // take the lost reads.
-    if matches!(lose, Lose::Unavailable | Lose::Replay | Lose::Stuck) {
+    if matches!(
+        lose,
+        Lose::Unavailable | Lose::Replay | Lose::Stuck | Lose::Outage
+    ) {
         entries[20].data = RaftCommand::Lease {
             id: "21".into(),
             lease: LeaseCommand::Grant { id: 77, ttl: 60 },
@@ -427,6 +446,8 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         });
     } else if lose == Lose::Stuck {
         faults.set(LOSE_SST_TWICE_THEN_FAIL);
+    } else if lose == Lose::Outage {
+        faults.set(LOSE_SST_TWICE_THEN_OUTAGE);
     } else if lose == Lose::Replay {
         faults.set(LOSE_SST_TWICE);
         // The first replay read fails on the store, after the rebase adopted the base at 20.
@@ -444,7 +465,16 @@ async fn lose_a_checkpoint_object(lose: Lose) {
     // waited on, and whether it held there.
     let (preempt, mut paused) = control.handles();
     let stuck = deleted || matches!(lose, Lose::Stuck | Lose::Replay);
+    let recover = faults.clone();
     let covering = tokio::spawn(async move {
+        if lose == Lose::Outage {
+            let paused = paused.wait_for(|paused| paused.is_some());
+            let paused = tokio::time::timeout(Duration::from_secs(5), paused).await;
+            recover.set(0);
+            let paused = paused.ok()?.ok()?.clone()?;
+            assert!(paused.reason.contains("did not list"), "{}", paused.reason);
+            return Some((paused.index, paused.held));
+        }
         if !stuck {
             return None;
         }
@@ -655,7 +685,13 @@ async fn lose_a_checkpoint_object(lose: Lose) {
     };
     let ids: Vec<_> = replies.iter().map(|reply| reply.id.as_str()).collect();
     assert_eq!(ids, ["21", "22", "23", "24"]);
-    assert!(matches!(replies[0].reply, Reply::PhysicalCompact { .. }));
+    if lose == Lose::Outage {
+        assert!(matches!(replies[0].reply, Reply::Lease(_)));
+        assert_eq!(waited, Some((23, false)), "apply reported no pause");
+        assert_eq!(control.paused(), None);
+    } else {
+        assert!(matches!(replies[0].reply, Reply::PhysicalCompact { .. }));
+    }
     assert_eq!(replies[1].change.as_ref().unwrap().node_id, 9);
     let Reply::Kv(outcome) = &replies[2].reply else {
         panic!("expected a KV reply");

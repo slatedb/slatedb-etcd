@@ -542,8 +542,9 @@ impl Writer {
         let opened = self.opened_slot.clone();
         tokio::spawn(async move {
             let result = async {
+                let views = view_checkpoints(&admin).await?;
                 let newer =
-                    newest_base_between(&admin, &source, base + 1, committed, current).await?;
+                    newest_base_between(views, &source, base + 1, committed, current).await?;
                 if let Some(newer) = newer {
                     opened.offer(newer, 0);
                 }
