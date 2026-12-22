@@ -97,6 +97,9 @@ pub struct Restore {
     input: Input,
     /// The file size, for the progress log.
     bytes: u64,
+    /// The member has a Raft log, so it must not write rows. It can start with the snapshot that
+    /// its cluster came from, so a supervisor can keep the flag.
+    pub(crate) restarted: bool,
     #[cfg(test)]
     pub(crate) hooks: Arc<Hooks>,
 }
@@ -135,6 +138,7 @@ impl Restore {
             bytes: std::fs::metadata(&checked.path)?.len(),
             path: checked.path,
             input,
+            restarted: false,
             #[cfg(test)]
             hooks: Arc::default(),
         })
@@ -536,6 +540,17 @@ pub(crate) async fn seed(
     let ours = BootstrapOp::Restore {
         snapshot: restore.input.digest.clone(),
     };
+    if restore.restarted {
+        ensure!(
+            source.bootstrapped().await?
+                && source.restored_snapshot().await?.as_ref() == Some(&restore.input.digest),
+            "snapshot restore requires a new, empty data directory"
+        );
+        tracing::info!(
+            "this cluster is a restore of the snapshot; --restore-snapshot has no effect"
+        );
+        return Ok(());
+    }
     let mut log = Every(None);
     loop {
         let facts = observe(source, admin, None).await?;

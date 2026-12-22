@@ -153,8 +153,9 @@ members.
 The restore path verifies the checksum, replaces membership, and invalidates old auth tokens.
 It retains KV revisions, compaction, leases, users, roles, and alarm types.
 Each lease gets generation 1. The source generation is a Raft index of the old log.
-Remove `--restore-snapshot` when restarting the restored cluster. Existing directories are never
-replaced. A damaged checksum stops restoration before any data directory is created.
+A restart of a restored member ignores `--restore-snapshot` with the same file, after it read and
+checked the file. Remove the flag to save that time. Existing directories are never replaced.
+A damaged checksum stops restoration before any data directory is created.
 The member pins its applied view and streams the image from it. It creates no checkpoint.
 Writes continue while the stream runs and do not reach the image.
 The image holds every write that the cluster acknowledged before the call. When no quorum confirms
@@ -236,7 +237,8 @@ The new cluster then differs from the backup in these points:
 
 All other keys keep their value and their revisions. A new cluster removes their older versions in
 the background. A member with other recovery flags than the first one refuses to start. The flags
-stop at the first start: remove them together with `--restore-snapshot` later.
+have no effect after the first start. `--recovery-bump-revision` needs `--restore-snapshot`, so
+remove them together.
 
 Downgrade authenticates the administrator and returns Unimplemented.
 The SlateDB format cannot run an older etcd binary. No rolling binary downgrade is claimed.
