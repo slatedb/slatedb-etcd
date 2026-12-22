@@ -1431,7 +1431,7 @@ async fn an_abandoned_restore_keeps_the_store_id_and_restores_another_image() {
                 restore: Some(restore),
                 ..options()
             };
-            let config = crate::object::Config::TestS3(store, s3);
+            let config = crate::object::Config::S3Client { s3, store };
             StateMachine::open_bound(
                 &config,
                 &dir,

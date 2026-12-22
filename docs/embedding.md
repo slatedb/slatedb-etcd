@@ -120,7 +120,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `client_tls`, `peer_tls` | Set certificate, key, and trusted CA paths, and allowed CNs. |
 | `allow_remote` | Require separate listeners and mutual client and peer TLS for remote hosts. |
 | `allow_insecure_remote` | Permit remote hosts without TLS. It excludes `allow_remote`. |
-| `object_store` | Set `object::Config::S3`. Every member needs an object store. |
+| `object_store` | Set `object::Config::S3` or `S3Client`. Every member needs an object store. |
 | `log_memory`, `quota_bytes` | Set separate log budgets and the logical data quota. |
 | `max_request_bytes` | Set the largest client write; 1.5 MiB by default, as in etcd. |
 | `snapshot_every` | Set the automatic checkpoint interval. Zero disables it. |
@@ -139,6 +139,26 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 Use it only on a network that the host protects, such as a private network or a service mesh.
 Any host that can reach a plaintext listener can send Raft messages and use the etcd API.
 The CLI has no flag for it.
+
+`object::Config::S3` makes the member's client with the default pool (`object::Pool`: 32 idle
+connections for 20 s). To set another pool, or to share one client with the host's own requests to
+the same bucket, make the client with `S3::store_with` and pass it in `object::Config::S3Client`:
+
+```rust
+let pool = slatedb_etcd::object::Pool {
+    max_idle: 16,
+    idle_timeout: Duration::from_secs(15),
+};
+let store = s3.store_with(pool)?;
+let objects = slatedb_etcd::object::Config::S3Client { s3, store: store.clone() };
+// The host sends its own requests through `store` too.
+```
+
+The member sends every request through that client and uses `s3` for its namespace and binding.
+Share a client only when the host and the member use the same Tokio runtime. The runtime that opens
+a connection also drives it. So when the member has a runtime of its own (`ServerConfig::runtime`),
+a blocked host runtime stalls the member's requests, and a request of the host can fail when the
+member's runtime ends. In that case, give the member its own client.
 
 Start all initial members before waiting for readiness.
 A three-voter group needs two available voters.
