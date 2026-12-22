@@ -230,6 +230,13 @@ struct Args {
     /// Restore a native snapshot into a new data directory.
     #[arg(long, conflicts_with = "join")]
     restore_snapshot: Option<PathBuf>,
+    /// The restored cluster replaces one whose last writes can be lost: raise the revision by
+    /// this much, compact through it, and drop all leases and the keys that have one.
+    #[arg(long, requires = "restore_snapshot")]
+    recovery_bump_revision: Option<i64>,
+    /// Leave out the keys with this prefix in a recovery. Repeat it for more prefixes.
+    #[arg(long, requires = "recovery_bump_revision")]
+    recovery_drop_prefix: Vec<String>,
     /// Pending log entry budget in bytes, including unapplied entries.
     #[arg(long, default_value_t = 32 * 1024 * 1024)]
     log_pending_bytes: usize,
@@ -339,6 +346,16 @@ async fn run(args: Args) -> Result<()> {
         replica: args.replica,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
+        recovery: args.recovery_bump_revision.map(|bump_revision| {
+            slatedb_etcd::state::recovery::Recovery {
+                bump_revision,
+                drop_prefixes: args
+                    .recovery_drop_prefix
+                    .into_iter()
+                    .map(String::into_bytes)
+                    .collect(),
+            }
+        }),
         view_max_age: args.view_max_age,
         view_pin_max: args.view_pin_max,
         overlay_max_bytes: args.overlay_max_bytes,

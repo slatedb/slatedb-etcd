@@ -28,7 +28,7 @@ fn members() -> crate::cluster::Store {
 
 /// Check a native backup for a restore into a new cluster.
 async fn restore(path: &std::path::Path) -> Result<()> {
-    StateMachine::restore_shared(path, 1, &members())
+    StateMachine::restore_shared(path, 1, &members(), None)
         .await
         .map(drop)
 }
@@ -105,7 +105,7 @@ async fn a_restore_check_does_not_stall_a_single_worker_runtime() {
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&path, bytes).unwrap();
     let started = std::time::Instant::now();
-    assert!(super::check(&path, super::replaced).is_err());
+    assert!(super::check(&path, super::Filter::new(super::replaced, None)).is_err());
     let pass = started.elapsed();
 
     let gap = Arc::new(AtomicU64::new(0));

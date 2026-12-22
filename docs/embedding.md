@@ -128,6 +128,7 @@ Create one `ServerConfig` for each member. Set these fields before `Server::star
 | `log_file_bytes` | Set the size of one Raft log file. Truncation frees whole files. |
 | `auth_token` | Select the same simple or JWT token configuration as the CLI. |
 | `join`, `restore_snapshot` | Select member join or native restore. They cannot both be enabled. |
+| `recovery` | [Recover](administration.md#recover-a-lost-cluster) with `restore_snapshot`. |
 | `view_max_age` | Set the age of the oldest unflushed write that starts a checkpoint. |
 | `strict_reconfiguration` | Enable quorum health checks for membership changes. |
 | `initial_election_tick_advance` | Advance the election timer at start, as etcd; on by default. |

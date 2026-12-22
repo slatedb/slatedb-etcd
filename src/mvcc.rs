@@ -89,6 +89,15 @@ pub(crate) fn history_key(key: &[u8], revision: i64) -> Vec<u8> {
     out
 }
 
+/// The user key of a history row. See `history_key`.
+pub(crate) fn history_user_key(row: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let name = row
+        .strip_prefix(HISTORY)
+        .and_then(|name| name.get(..name.len().checked_sub(9)?));
+    name.and_then(|name| hex::decode(name).ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid history key"))
+}
+
 pub(crate) fn contains(key: &[u8], begin: &[u8], end: &[u8]) -> bool {
     if end.is_empty() {
         key == begin

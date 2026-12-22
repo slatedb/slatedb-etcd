@@ -16,7 +16,7 @@ use prost::Message;
 use serde_json::{json, Value};
 
 pub(crate) const PENDING: &[u8] = b"etcd/compact-pending";
-const HASH_CACHE: &[u8] = b"etcd/hash-cache";
+pub(crate) const HASH_CACHE: &[u8] = b"etcd/hash-cache";
 /// The scan cost that one step may use. One scanned row costs one unit.
 const STEP_COST: usize = 2048;
 /// A hash row lookup costs about as much as 12 sequential rows.
@@ -80,6 +80,21 @@ impl Progress {
             len_new: 0,
             crc_keep: crc32c::crc32c(b"key"),
             retained: false,
+        }
+    }
+
+    /// One pending compaction through `revision`, the store revision, of a state that has no
+    /// obsolete rows through `done`.
+    pub(crate) fn through(revision: i64, done: i64) -> Self {
+        let target = Target {
+            revision,
+            previous: done,
+            current: revision,
+            physical: false,
+        };
+        Self {
+            targets: [target].into(),
+            ..Self::new(done)
         }
     }
 

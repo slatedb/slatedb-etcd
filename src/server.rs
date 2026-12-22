@@ -212,6 +212,9 @@ pub struct ServerConfig {
     pub replica: bool,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
+    /// The restored cluster replaces one whose last writes can be lost. All members of the new
+    /// cluster need the same value. See `docs/administration.md#recover-a-lost-cluster`.
+    pub recovery: Option<crate::state::recovery::Recovery>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
     pub view_max_age: Duration,
     /// Shared mode: a read fails with a retryable error when its view is older than this.
@@ -306,6 +309,7 @@ impl ServerConfig {
             replica: false,
             join: false,
             restore_snapshot: None,
+            recovery: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
             view_pin_max: DEFAULT_VIEW_PIN_MAX,
             overlay_max_bytes: DEFAULT_OVERLAY_MAX_BYTES,
@@ -429,6 +433,13 @@ impl Server {
             !config.join || config.restore_snapshot.is_none(),
             "join cannot restore a snapshot"
         );
+        if let Some(recovery) = &config.recovery {
+            ensure!(
+                config.restore_snapshot.is_some(),
+                "a recovery needs a snapshot to restore"
+            );
+            recovery.validate()?;
+        }
         ensure!(
             config.id != 0 && !config.peers.contains_key(&0),
             "invalid member ID"
@@ -558,8 +569,10 @@ impl Server {
         if let Some(backup) = config.restore_snapshot.take() {
             let members = crate::cluster::Store::bootstrap(&config.peers, &config.client_peers);
             // A new cluster gets the rows in its shared database when it opens.
+            let recovery = config.recovery.take();
             restore = Some(
-                crate::state::StateMachine::restore_shared(&backup, config.id, &members).await?,
+                crate::state::StateMachine::restore_shared(&backup, config.id, &members, recovery)
+                    .await?,
             );
         }
         // Snapshot restore must see the original data directory before AutoTLS creates fixtures.

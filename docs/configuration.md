@@ -24,6 +24,8 @@ The valid range is 1 through 18446744073709551615.
 | `--client-peer` | Repeatable `ID=URL` client address; `--peer-listen` needs each initial member. |
 | `--join` | Join an existing cluster after MemberAdd. Start with a new directory. |
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
+| `--recovery-bump-revision` | Raise the revision by this much in a [recovery]. |
+| `--recovery-drop-prefix` | Leave out the keys with this prefix in a [recovery]. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |
 | `--max-learners` | Most learners in the membership; 1 by default, as in etcd. |
 | `--replica` | Run as a learner that is never promoted: a [read replica][read-replicas]. |
@@ -307,3 +309,5 @@ For example, `RUST_LOG=slatedb_etcd=info,slatedb=warn` reduces storage log volum
 Test-only environment variables appear in the [test guide](../tests/README.md).
 
 [read-replicas]: administration.md#read-replicas
+
+[recovery]: administration.md#recover-a-lost-cluster
