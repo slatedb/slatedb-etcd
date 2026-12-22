@@ -50,7 +50,7 @@ pub enum ViewRetention {
 /// The name prefix of the checkpoints that the publisher creates.
 const VIEW: &str = "view-";
 const BOOTSTRAP: &str = "shared/bootstrap.json";
-const STATE: &str = "shared/state";
+pub(super) const STATE: &str = "shared/state";
 /// A received snapshot that Raft did not install releases its checkpoint after this time.
 const RECEIPT_LIFETIME: Duration = Duration::from_secs(60);
 /// The `db` label of the SlateDB metrics of the member.

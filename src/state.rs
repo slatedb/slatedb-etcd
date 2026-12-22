@@ -23,6 +23,7 @@ pub(crate) mod compaction;
 pub(crate) mod compaction_tests;
 pub(crate) mod current;
 mod diagnostic;
+pub mod export;
 pub(crate) mod key_index;
 mod kv;
 mod lease;
