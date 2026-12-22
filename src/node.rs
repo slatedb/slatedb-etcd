@@ -195,6 +195,9 @@ pub struct RaftState {
     pub is_learner: bool,
     /// This member is the leader of `term`. A learner is never the leader.
     pub is_leader: bool,
+    /// Another cluster replaced this one (`slatedb-etcd retire`), so this member never leads again.
+    /// It never turns false. The member still gives a backup, so a host must keep it running.
+    pub retired: bool,
 }
 
 impl RaftState {
@@ -847,6 +850,7 @@ impl Node {
                 .get(&self.options.id)
                 .is_none_or(|member| member.is_learner),
             is_leader: self.raw.raft.state == StateRole::Leader,
+            retired: self.retired(),
         };
         if *self.raft_state.borrow() != state {
             self.raft_state.send_replace(state);

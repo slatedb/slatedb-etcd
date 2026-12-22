@@ -177,6 +177,8 @@ The first value comes from the recovered Raft state, before `Server::start` retu
 It holds the recovered term and applied index, and no leader. A joining member is a learner.
 The Raft owner publishes a new value after each change, at the end of an event batch.
 The term in a sequence of values never decreases. A learner is never the leader.
+`retired` says that [another cluster replaced this one](administration.md#recover-a-lost-cluster).
+The member then never leads again, but it still gives a backup, so keep it running.
 
 A watch keeps only the latest value. A slow receiver can miss an intermediate leader or term.
 A member can lose and regain leadership between two reads, so `is_leader` can stay true.

@@ -190,15 +190,21 @@ an older one, does not have the last writes that the cluster acknowledged. A pla
 not safe: clients can hold revisions that the new cluster gives to other writes, and an owner key
 can name a client that gave its ownership up in a lost write.
 
-1. Mark the old cluster as replaced, and wait 30 s:
+1. Mark the old cluster as replaced:
 
    ```sh
    slatedb-etcd retire --s3-bucket <bucket> --s3-prefix <prefix> --cluster-id <old cluster ID>
    ```
 
    Every member reads the mark when it starts and then every 10 s. A marked member never leads, so
-   the old cluster accepts no write, also when lost members come back later. The mark does not go
-   away. A member that cannot read the object store does not see it.
+   the old cluster accepts no write, also when lost members come back later. A member that cannot
+   read the object store does not see the mark.
+
+   Wait 30 s. Then check that `/status` of every member that answers has `"retired": true`. A slow
+   store can delay the mark by some more seconds. Go on only when each member has it.
+
+   Did you mark the wrong cluster? Delete the object `shared/retired.json` under its prefix and
+   restart all its members. Never do that once a new cluster has served clients.
 2. Get a backup with the highest applied index that you can find:
    - Save one from each member that still answers, with `etcdctl snapshot save`. A member without
      a quorum gives its own state, also after a restart. Endpoint status shows its applied index.

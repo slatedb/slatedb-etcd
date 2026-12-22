@@ -1495,3 +1495,158 @@ async fn a_retired_cluster_never_leads_and_still_gives_a_backup() {
     })
     .await;
 }
+
+/// Run `slatedb-etcd retire` for the cluster under `dir`.
+async fn retire(dir: &std::path::Path) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_slatedb-etcd"));
+    command
+        .args(["retire", "--cluster-id", "slatedb-raft-poc"])
+        .args(common::cli_args(dir));
+    let result = tokio::task::spawn_blocking(move || command.output());
+    let result = result.await.unwrap().unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+/// The native backup of one member.
+async fn backup(server: &Server) -> Vec<u8> {
+    use slatedb_etcd::proto::etcdserverpb::SnapshotRequest;
+    let mut snapshot = MaintenanceClient::new(channel(server).await)
+        .snapshot(SnapshotRequest {})
+        .await
+        .expect("no backup of a retired cluster")
+        .into_inner();
+    let mut bytes = Vec::new();
+    while let Some(part) = snapshot.message().await.unwrap() {
+        bytes.extend(part.blob);
+    }
+    bytes
+}
+
+/// Clients write while the mark arrives. The backup of the member with the highest applied index
+/// holds each acknowledged write, also when all members restarted after the mark. A restart with
+/// a quorum elects nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_backup_after_the_mark_holds_every_acknowledged_write() {
+    within(async {
+        let dir = tempfile::tempdir().unwrap();
+        let peers = addresses(3).await;
+        let mut servers = vec![];
+        for id in 1..=3 {
+            let server = Server::start(member_config(dir.path(), id, &peers)).await;
+            servers.push(Some(server.unwrap()));
+        }
+        let mut writers = vec![];
+        for (id, server) in servers.iter().flatten().enumerate() {
+            server.wait_ready(Duration::from_secs(15)).await.unwrap();
+            let mut client = KvClient::new(channel(server).await);
+            writers.push(tokio::spawn(async move {
+                let mut acked = vec![];
+                for n in 0.. {
+                    let key = format!("w{id}/{n:06}");
+                    let write = client.put(put(&key, "v"));
+                    match tokio::time::timeout(Duration::from_secs(3), write).await {
+                        Ok(Ok(_)) => acked.push(key),
+                        _ => break,
+                    }
+                }
+                acked
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        retire(dir.path()).await;
+        let mut acked = vec![];
+        for writer in writers {
+            acked.extend(writer.await.unwrap());
+        }
+        eventually("every member stops", async || {
+            let mut stopped = true;
+            for server in servers.iter().flatten() {
+                let status = status(server).await;
+                stopped &= status["retired"] == true && status["leader_id"] == 0;
+            }
+            stopped
+        })
+        .await;
+        let mut before = vec![];
+        for server in servers.iter().flatten() {
+            before.push(status(server).await["applied_index"].as_u64().unwrap());
+        }
+        for server in &mut servers {
+            server.take().unwrap().shutdown().await.unwrap();
+        }
+        // All voters are back, so only the mark stops an election.
+        for id in 1..=3 {
+            let server = Server::start(member_config(dir.path(), id, &peers)).await;
+            servers[id as usize - 1] = Some(server.unwrap());
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut after = vec![];
+        for server in servers.iter().flatten() {
+            let status = status(server).await;
+            assert_eq!(status["leader_id"], 0);
+            assert_eq!(status["retired"], true);
+            after.push(status["applied_index"].as_u64().unwrap());
+        }
+        assert!(acked.len() > 100);
+        let best = (0..3).max_by_key(|&n| after[n]).unwrap();
+        let image = backup(servers[best].as_ref().unwrap()).await;
+        for server in &mut servers {
+            server.take().unwrap().shutdown().await.unwrap();
+        }
+        let path = dir.path().join("snapshot");
+        std::fs::write(&path, image).unwrap();
+        let mut restored = config(&dir.path().join("restored"), Duration::from_secs(1));
+        restored.restore_snapshot = Some(path);
+        let (restored, channel) = start(restored).await;
+        let read = KvClient::new(channel)
+            .max_decoding_message_size(usize::MAX)
+            .range(RangeRequest {
+                keys_only: true,
+                ..all()
+            })
+            .await
+            .unwrap();
+        let kept: std::collections::HashSet<_> =
+            read.into_inner().kvs.into_iter().map(|kv| kv.key).collect();
+        let lost: Vec<_> = acked
+            .iter()
+            .filter(|key| !kept.contains(key.as_bytes()))
+            .collect();
+        assert!(lost.is_empty(), "lost {} {lost:?}", lost.len());
+        assert!(
+            after.iter().max() >= before.iter().max(),
+            "{before:?} {after:?}"
+        );
+        restored.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+/// A lone voter elects itself at once without the mark. With it, it stops and stays stopped after
+/// a restart, and it still gives a backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_retired_lone_voter_never_leads() {
+    within(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, channel) = start(config(dir.path(), Duration::from_secs(1))).await;
+        KvClient::new(channel)
+            .put(put("kept", "value"))
+            .await
+            .unwrap();
+        retire(dir.path()).await;
+        eventually("the lone voter stops", async || {
+            let status = status(&server).await;
+            status["retired"] == true && status["leader_id"] == 0
+        })
+        .await;
+        server.shutdown().await.unwrap();
+        let server = Server::start(config(dir.path(), Duration::from_secs(1)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(status(&server).await["leader_id"], 0);
+        assert!(!backup(&server).await.is_empty());
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
