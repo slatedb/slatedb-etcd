@@ -5,7 +5,7 @@ use crate::state::shared::tests::{checkpoint, open_shared, options, put, writer}
 use slatedb::object_store::memory::InMemory;
 use std::path::Path as FilePath;
 
-const URL: &str = "http://127.0.0.1:2380";
+pub(super) const URL: &str = "http://127.0.0.1:2380";
 
 fn input(rows: u64) -> Input {
     Input {
@@ -16,6 +16,7 @@ fn input(rows: u64) -> Input {
         auth_tokens: DROP_TOKENS.to_owned(),
         transform: TRANSFORM,
         writer: 1,
+        recovery: None,
     }
 }
 
@@ -324,12 +325,12 @@ fn next_maps_each_observation_to_one_step() {
 
 /// A restoring member with its own source of the shared store.
 #[derive(Clone)]
-struct Member {
+pub(super) struct Member {
     source: Arc<Source>,
     admin: Arc<slatedb::admin::Admin>,
 }
 
-fn member(store: Arc<dyn ObjectStore>) -> Member {
+pub(super) fn member(store: Arc<dyn ObjectStore>) -> Member {
     let source = offline_source(store.clone(), "cluster", StateCache::default()).unwrap();
     let admin = slatedb::admin::Admin::builder(source.state().as_str(), store).build();
     Member {
@@ -339,7 +340,7 @@ fn member(store: Arc<dyn ObjectStore>) -> Member {
 }
 
 impl Member {
-    async fn restore(&self, restore: &Restore) -> Result<()> {
+    pub(super) async fn restore(&self, restore: &Restore) -> Result<()> {
         seed(&self.source, &self.admin, restore).await
     }
 
@@ -356,7 +357,7 @@ impl Member {
     }
 }
 
-fn store() -> Arc<dyn ObjectStore> {
+pub(super) fn store() -> Arc<dyn ObjectStore> {
     Arc::new(InMemory::new())
 }
 
@@ -370,8 +371,8 @@ fn by(path: &FilePath, member: u64, hooks: Hooks) -> Restore {
         .map(|id| (id, format!("http://127.0.0.1:{}", 2379 + id)))
         .collect();
     let members = crate::cluster::Store::initial(&peers);
-    let checked = backup::check(path, not_restored).unwrap();
-    let mut restore = Restore::new(checked, member, &members).unwrap();
+    let checked = backup::check(path, Filter::new(not_restored, None)).unwrap();
+    let mut restore = Restore::new(checked, member, &members, None).unwrap();
     restore.hooks = Arc::new(hooks);
     restore
 }
@@ -452,7 +453,9 @@ fn first_key_row(rows: &[(Vec<u8>, Vec<u8>)]) -> usize {
 }
 
 /// The restored index, the loaded fields, and every stored row of the restored state.
-async fn contents(store: Arc<dyn ObjectStore>) -> (u64, String, Vec<(Vec<u8>, Vec<u8>)>) {
+pub(super) async fn contents(
+    store: Arc<dyn ObjectStore>,
+) -> (u64, String, Vec<(Vec<u8>, Vec<u8>)>) {
     contents_of(open_shared(store).await).await
 }
 
@@ -884,7 +887,7 @@ async fn a_restore_copies_the_largest_row() {
     larger.push(b'v');
     backup::write_image(&path, vec![(key, larger)]);
     let members = crate::cluster::Store::initial(&[(1, URL.to_owned())].into());
-    let error = StateMachine::restore_shared(&path, 1, &members)
+    let error = StateMachine::restore_shared(&path, 1, &members, None)
         .await
         .unwrap_err();
     assert!(
@@ -906,7 +909,7 @@ async fn a_restore_rejects_unordered_rows() {
         ],
     );
     let members = crate::cluster::Store::initial(&[(1, URL.to_owned())].into());
-    let error = StateMachine::restore_shared(&path, 1, &members)
+    let error = StateMachine::restore_shared(&path, 1, &members, None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("unordered"), "{error:#}");

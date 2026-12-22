@@ -84,7 +84,7 @@ fn request(n: u64) -> RequestOp {
     }
 }
 
-async fn rows(state: &StateMachine, prefix: &[u8]) -> Vec<Row> {
+pub(super) async fn rows(state: &StateMachine, prefix: &[u8]) -> Vec<Row> {
     source::rows(state.applied_state(), prefix).await
 }
 

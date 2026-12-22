@@ -44,6 +44,10 @@ func TestReadIndexAndNestedReadTxnDoNotWriteLogs(t *testing.T) {
 			if checked == nil || checked["term"] != state["term"] {
 				return false
 			}
+			// A member can apply an entry before its own log write of it ends.
+			if state["log_busy"] != false || state["queued_log_jobs"] != float64(0) {
+				return false
+			}
 			index := max(target, checked["index"].(float64))
 			if state["applied_index"].(float64) >= index &&
 				state["commit_index"].(float64) >= index {

@@ -30,6 +30,7 @@ pub(crate) mod overlay;
 pub(crate) mod put_batch;
 pub(crate) mod quota;
 mod read;
+pub mod recovery;
 pub(crate) mod shared;
 mod snapshot;
 mod source;

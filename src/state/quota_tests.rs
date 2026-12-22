@@ -284,7 +284,7 @@ async fn snapshot_import_requires_the_current_format() {
         1,
         "http://127.0.0.1:2380".into(),
     )]));
-    let error = StateMachine::restore_shared(&path, 1, &members)
+    let error = StateMachine::restore_shared(&path, 1, &members, None)
         .await
         .err()
         .unwrap();

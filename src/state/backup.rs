@@ -6,6 +6,7 @@
 //!
 //! A backup pins a view. See `view`.
 
+use super::recovery::Filter;
 use super::*;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -327,14 +328,14 @@ pub(super) struct ImageFile {
     version: u32,
     rows: u64,
     read: u64,
-    /// Return true for a row that the restore does not copy. `next` skips it.
-    skip: fn(&[u8]) -> bool,
+    /// `next` skips the rows that the restore does not copy.
+    filter: Filter,
     /// The digest state after the last copied row.
     copied: Sha256,
 }
 
 impl ImageFile {
-    pub(super) fn open(path: &Path, skip: fn(&[u8]) -> bool) -> Result<Self> {
+    pub(super) fn open(path: &Path, filter: Filter) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         ensure!(len > DIGEST, "snapshot is missing its checksum");
@@ -349,7 +350,7 @@ impl ImageFile {
             version: 0,
             rows: 0,
             read: 0,
-            skip,
+            filter,
             copied: Sha256::new(),
         })
     }
@@ -380,7 +381,7 @@ impl ImageFile {
             let (key, value): (Bytes, Bytes) =
                 crate::codec::read::<_, MAX_ROW_BYTES>(&mut self.payload)
                     .context("invalid native snapshot")?;
-            if !(self.skip)(&key) {
+            if self.filter.copies(&key, &value)? {
                 self.copied = self.payload.hash.clone();
                 return Ok(Some((key, value)));
             }
@@ -440,11 +441,13 @@ pub(super) struct Checked {
     /// The number of rows that a restore copies.
     pub(super) copied: u64,
     pub(super) digest: [u8; DIGEST as usize],
+    /// The MVCC position of the image, for a recovery.
+    pub(super) position: Option<recovery::Position>,
 }
 
-/// Check every row in one pass. `skip` returns true for the rows that the restore does not copy.
-pub(super) fn check(path: &Path, skip: fn(&[u8]) -> bool) -> Result<Checked> {
-    let mut image = ImageFile::open(path, skip)?;
+/// Check every row in one pass. `filter` selects the rows that the restore copies.
+pub(super) fn check(path: &Path, filter: Filter) -> Result<Checked> {
+    let mut image = ImageFile::open(path, filter)?;
     let mut copied = 0;
     let rows = (|| {
         image.header()?;
@@ -463,11 +466,13 @@ pub(super) fn check(path: &Path, skip: fn(&[u8]) -> bool) -> Result<Checked> {
         }
         Ok(())
     })();
+    let position = image.filter.position();
     let digest = image.finish(rows)?;
     Ok(Checked {
         path: path.to_owned(),
         copied,
         digest,
+        position,
     })
 }
 
@@ -548,6 +553,7 @@ impl StateMachine {
         backup: &Path,
         id: u64,
         members: &crate::cluster::Store,
+        recovery: Option<recovery::Recovery>,
     ) -> Result<shared::Restore> {
         ensure!(
             members.members.contains_key(&id),
@@ -556,10 +562,10 @@ impl StateMachine {
         let started = std::time::Instant::now();
         // A large image reads for long. Keep the reads off the runtime.
         let path = backup.to_owned();
-        let checked =
-            tokio::task::spawn_blocking(move || check(&path, shared::not_restored)).await??;
+        let filter = Filter::new(shared::not_restored, recovery.clone());
+        let checked = tokio::task::spawn_blocking(move || check(&path, filter)).await??;
         tracing::info!(rows = checked.copied, elapsed = ?started.elapsed(), "checked the snapshot to restore");
-        shared::Restore::new(checked, id, members)
+        shared::Restore::new(checked, id, members, recovery)
     }
 }
 

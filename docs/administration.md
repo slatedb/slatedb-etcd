@@ -183,6 +183,30 @@ A member serves no request until its restore completes, so give startup probes a
 timeouts that time.
 See [the shared restore](shared-state-guide.md#operations).
 
+### Recover a lost cluster
+
+Use this when a majority of the members lost their data for good. A backup of the last member, or
+an older one, does not have the last writes that the cluster acknowledged. A plain restore is then
+not safe: clients can hold revisions that the new cluster gives to other writes, and an owner key
+can name a client that gave its ownership up in a lost write.
+
+1. Stop all members of the old cluster. The restore does not stop them.
+2. Save a backup from the member with the highest applied index.
+3. Start the members of the new cluster as for a restore, and add `--recovery-bump-revision
+   1000000000` on each. The number must be higher than the count of writes that can be lost.
+
+The new cluster then differs from the backup in these points:
+
+- The revision is higher by that number, and the cluster is compacted through it. A read or a
+  watch from an older revision gets "required revision has been compacted" and must start again.
+- It has no lease and no key that had one. Clients see an expired lease and create a new one.
+- It has no key with a prefix that `--recovery-drop-prefix` names. Repeat the flag for more
+  prefixes, with the same list on each member.
+
+All other keys keep their value and their revisions. A new cluster removes their older versions in
+the background. A member with other recovery flags than the first one refuses to start. The flags
+stop at the first start: remove them together with `--restore-snapshot` later.
+
 Downgrade authenticates the administrator and returns Unimplemented.
 The SlateDB format cannot run an older etcd binary. No rolling binary downgrade is claimed.
 Status advertises the compatible etcd API version, not a shared on-disk format.

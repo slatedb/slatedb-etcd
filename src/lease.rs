@@ -8,7 +8,7 @@ use crate::mvcc::{self, KvError};
 use crate::proto::etcdserverpb::*;
 use crate::state::{StateRead, StateScan};
 
-const PREFIX: &[u8] = b"etcd/leases/";
+pub(crate) const PREFIX: &[u8] = b"etcd/leases/";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeaseRecord {

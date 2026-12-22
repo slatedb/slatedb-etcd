@@ -26,7 +26,10 @@ use std::time::Instant;
 
 use super::*;
 use crate::state::backup::{self, Checked, ImageFile};
+use crate::state::recovery::{self, Filter, Position, Recovery};
 
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +106,7 @@ impl Restore {
         checked: Checked,
         member: u64,
         members: &crate::cluster::Store,
+        recovery: Option<Recovery>,
     ) -> Result<Self> {
         let members_row = serde_json::to_vec(members)?;
         backup::row_size(crate::cluster::KEY, &members_row)?;
@@ -118,6 +122,14 @@ impl Restore {
             auth_tokens: DROP_TOKENS.to_owned(),
             transform: TRANSFORM,
             writer: member,
+            recovery: recovery
+                .map(|rules| {
+                    let position = checked.position.context("the recovery has no position")?;
+                    // Fail before the claim, not after the rows.
+                    recovery::rows(&rules, &position)?;
+                    anyhow::Ok(InputRecovery { rules, position })
+                })
+                .transpose()?,
         };
         Ok(Self {
             bytes: std::fs::metadata(&checked.path)?.len(),
@@ -134,8 +146,8 @@ impl Restore {
     /// Check the image at `path` for member 1 with peer URL `url`.
     pub(crate) fn for_test(path: &std::path::Path, url: &str, hooks: Hooks) -> Self {
         let members = crate::cluster::Store::initial(&[(1, url.to_owned())].into());
-        let checked = backup::check(path, not_restored).unwrap();
-        let mut restore = Self::new(checked, 1, &members).unwrap();
+        let checked = backup::check(path, Filter::new(not_restored, None)).unwrap();
+        let mut restore = Self::new(checked, 1, &members, None).unwrap();
         restore.hooks = Arc::new(hooks);
         restore
     }
@@ -221,6 +233,15 @@ pub(super) struct Input {
     transform: u32,
     /// The member that writes the rows. It is the member that created the input.
     writer: u64,
+    /// The rules of a restore that replaces a lost cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<InputRecovery>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct InputRecovery {
+    rules: Recovery,
+    position: Position,
 }
 
 impl Input {
@@ -235,6 +256,7 @@ impl Input {
             && self.rows == stored.rows
             && self.auth_tokens == stored.auth_tokens
             && self.transform == stored.transform
+            && self.recovery == stored.recovery
     }
 }
 
@@ -751,7 +773,9 @@ fn reopen(
     from: Option<&Progress>,
     counted: Arc<AtomicU64>,
 ) -> Result<ImageFile> {
-    let mut image = ImageFile::open(&restore.path, not_restored)?;
+    let recovery = restore.input.recovery.as_ref();
+    let filter = Filter::new(not_restored, recovery.map(|r| r.rules.clone()));
+    let mut image = ImageFile::open(&restore.path, filter)?;
     image.count_in(counted);
     image.header()?;
     let Some(from) = from else {
@@ -776,6 +800,12 @@ async fn complete(db: &Db, input: &Input, mut usage: crate::state::Usage) -> Res
     // The first checkpoint must hold the membership. See `newest_base`.
     batch.put(crate::cluster::KEY, input.members.as_bytes());
     usage.add_row(crate::cluster::KEY, input.members.len())?;
+    if let Some(InputRecovery { rules, position }) = &input.recovery {
+        for (key, value) in recovery::rows(rules, position)? {
+            usage.add_row(key, value.len())?;
+            batch.put(key, &value);
+        }
+    }
     batch.put(LOGICAL_SIZE, logical_size_row(index, usage));
     batch.delete(PROGRESS);
     db.write_with_options(batch, &slatedb::config::WriteOptions { seqnum: index })
