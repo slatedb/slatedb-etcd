@@ -179,7 +179,7 @@ checkpoint age limits are short by the remaining lead. See [Clocks](shared-state
 | Physical Compact | Each member applies the steps. The reply waits for a covering base |
 | Defragment | Runs on the leader writer. A follower forwards it to the leader |
 | Manual checkpoint, `POST /checkpoint` | Returns when the member's base covers the commit index |
-| Status `db_size` | Read from the shared manifest. All members report about the same value |
+| Status `db_size` | Read from the shared manifest. After 250 ms, the last known size |
 | HashKV and Hash | Computed from the member's view |
 | Native backup | Streams the member's view. See [backups](shared-state.md#backups) |
 | `--restore-snapshot` | Seeds a new shared cluster at the copied row count plus one |

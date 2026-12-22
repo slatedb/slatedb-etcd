@@ -45,7 +45,8 @@ impl StateMachine {
             Command::Status => {
                 let size = self.logical_size();
                 status.db_size_in_use = size as i64;
-                status.db_size = self.physical_size().await?.max(size) as i64;
+                // The apply worker reads no store here. `PhysicalSize` raises this value later.
+                status.db_size = size as i64;
                 status.raft_applied_index = self.applied;
                 status.errors = self.alarms.iter().map(alarm_text).collect();
                 Ok(serde_json::to_value(status)?)
@@ -164,10 +165,6 @@ impl StateMachine {
         }
     }
 
-    async fn physical_size(&self) -> Result<u64> {
-        Self::manifest_size(&self.admin).await
-    }
-
     pub(crate) async fn manifest_size(admin: &slatedb::admin::Admin) -> Result<u64> {
         // A shared database has no manifest until its first leader opens the writer.
         let Some(manifest) = admin.read_manifest(None).await? else {
@@ -277,6 +274,51 @@ impl StateMachine {
         let hash = empty_hash.unwrap_or(hash);
         Ok(json!({"header": mvcc::header(self.revision), "hash": hash,
             "compact_revision": self.compact_revision, "hash_revision": revision}))
+    }
+}
+
+/// The wait of a Status for the shared manifest. After it, Status uses the last known size.
+const SIZE_WAIT: Duration = Duration::from_millis(250);
+
+/// The size of the SSTs in the shared manifest, for the `db_size` of Status.
+#[derive(Default)]
+pub(crate) struct PhysicalSize {
+    /// The size at the last complete read. Zero until then.
+    last: std::sync::atomic::AtomicU64,
+    /// One read runs at a time. SlateDB retries a manifest read until the store answers.
+    reading: tokio::sync::Mutex<()>,
+}
+
+impl PhysicalSize {
+    /// Raise `db_size` of a Status reply from the logical size to the size of the SSTs.
+    pub(crate) async fn raise(&self, admin: &slatedb::admin::Admin, status: &mut Value) {
+        let physical = self.read(admin).await.min(i64::MAX as u64) as i64;
+        if status["db_size"]
+            .as_i64()
+            .is_some_and(|size| size < physical)
+        {
+            status["db_size"] = json!(physical);
+        }
+    }
+
+    async fn read(&self, admin: &slatedb::admin::Admin) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let read = async {
+            let Ok(_reading) = self.reading.try_lock() else {
+                // The read that runs now also serves this call.
+                drop(self.reading.lock().await);
+                return Ok(());
+            };
+            let size = StateMachine::manifest_size(admin).await?;
+            self.last.store(size, Relaxed);
+            anyhow::Ok(())
+        };
+        match tokio::time::timeout(SIZE_WAIT, read).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Status uses the last known database size"),
+            Err(_) => tracing::warn!("the store is slow: Status uses the last known database size"),
+        }
+        self.last.load(Relaxed)
     }
 }
 
