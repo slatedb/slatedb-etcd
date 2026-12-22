@@ -11,21 +11,54 @@ three-member cluster at `5e41fe3`, on macOS arm64 with Colima.
 - A three-replica nginx Deployment rolled out, and its Service answered HTTP requests.
 - k3s stored its objects under `/registry` in slatedb-etcd.
 
-## Kubernetes conformance on k3s
+## Kubernetes conformance on two-node k3s
 
-On 2026-11-29, Sonobuoy v0.57.5 ran the Kubernetes conformance tests (`[Conformance]`, serial)
-on the k3s demo above. The run took 1 h 44 min.
+On 2026-12-21, all 424 `[Conformance]` specs of Kubernetes v1.34.1 passed on a two-node k3s cluster
+that stores in slatedb-etcd. We ran the suite twice, each time on a new cluster. No spec failed in
+either run, and we did not retry a spec.
 
-| Specs run | Pass | Fail |
-| --- | --- | --- |
-| 424 | 422 | 2 |
+| Ginkgo processes | Without `[Serial]` | Time | `[Serial]` | Time | Total time |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 395 of 395 pass | 23 min 40 s | 29 of 29 pass | 17 min 20 s | 41 min 30 s |
+| 12 | 395 of 395 pass | 14 min 0 s | 29 of 29 pass | 17 min 20 s | 31 min 50 s |
 
-Both failures need a second node, and the demo has one k3s node:
+The specs without `[Serial]` ran in parallel, and then the `[Serial]` specs ran one at a time. The
+names in the JUnit files equal the 424 names in `conformance.yaml` of Kubernetes v1.34.1. No spec
+was missing, and none ran twice.
+
+- Server: commit `4956a34`, image `ghcr.io/slatedb/slatedb-etcd:sha-4956a34`, digest
+  `sha256:3681668dbded375f0d72d33b488bc1c51d25e8d812ec166e52ec2ffba0eac04b`.
+- Datastore: three members and RustFS 1.0.6, over loopback without TLS.
+- Kubernetes: k3s v1.34.1+k3s1 with one server and one agent. Both nodes accept pods and have no
+  taints. Each node has its own network namespace.
+- Tests: Sonobuoy v0.57.5, `e2e` plugin only.
+- Host: one macOS arm64 machine. All containers share one Colima VM with 8 CPUs and 16 GB.
+
+More processes give little more speed. One parallel spec waits for a compaction and took 9 to
+10 min, and the `[Serial]` part took 17 min in both runs.
+
+Run it again with kubectl and Sonobuoy in `PATH`:
+
+```sh
+export SLATEDB_ETCD_IMAGE=ghcr.io/slatedb/slatedb-etcd:sha-4956a34
+python3 scripts/check-kubernetes-conformance.py up --output tmp/conformance
+python3 scripts/check-kubernetes-conformance.py run --output tmp/conformance
+python3 scripts/check-kubernetes-conformance.py down --output tmp/conformance
+```
+
+### Earlier run on one node
+
+On 2026-11-29, Sonobuoy v0.57.5 ran the same 424 specs one at a time on the one-node k3s demo
+above. The run took 1 h 44 min. 422 specs passed and 2 failed:
 
 - `Conformance Tests should have at least two untainted nodes`
 - `Daemon set should rollback without unnecessary restarts`
 
-No failure came from the datastore. We did not run the same suite on k3s with etcd.
+Both need a second node. On 2026-12-21 we ran them at `4956a34` with two nodes, and both passed. We
+then removed the agent and ran them again. Both failed at once, because they require at least two
+nodes.
+
+We did not run the conformance suite on k3s with etcd.
 
 ## Kubernetes storage tests
 
@@ -62,5 +95,4 @@ failed on both.
 
 ## Open work
 
-- Run the conformance tests on a k3s cluster with two or more nodes.
 - Run kind and kubeadm with an external slatedb-etcd cluster.
