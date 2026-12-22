@@ -538,9 +538,10 @@ pub(crate) fn view_name(seq: u64) -> String {
 }
 
 /// The `view-` checkpoints, ordered by the sequence in their names.
-pub(crate) async fn view_checkpoints(
-    admin: &slatedb::admin::Admin,
-) -> Result<Vec<(u64, slatedb::Checkpoint)>> {
+type Views = Vec<(u64, slatedb::Checkpoint)>;
+
+/// List the `view-` checkpoints. SlateDB retries the manifest read until the store answers.
+pub(crate) async fn view_checkpoints(admin: &slatedb::admin::Admin) -> Result<Views> {
     // The first leader creates the database. Before that it has no manifest.
     if admin.read_manifest(None).await?.is_none() {
         return Ok(vec![]);
@@ -562,6 +563,24 @@ pub(crate) async fn view_checkpoints(
     // A Defragment publishes a second checkpoint at the same sequence. Its manifest is newer.
     views.sort_by_key(|(seq, checkpoint)| (*seq, checkpoint.manifest_id));
     Ok(views)
+}
+
+/// The limit of one checkpoint listing on the apply worker.
+#[cfg(not(test))]
+const LIST_LIMIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const LIST_LIMIT: Duration = Duration::from_millis(500);
+
+/// List the `view-` checkpoints for the apply worker. After `LIST_LIMIT` this fails with a
+/// transient storage error, so apply reports its pause, and a snapshot or a stop can end it.
+async fn view_checkpoints_for_apply(admin: &slatedb::admin::Admin) -> Result<Views> {
+    match tokio::time::timeout(LIST_LIMIT, view_checkpoints(admin)).await {
+        Ok(views) => views,
+        Err(_) => Err(anyhow::Error::new(crate::storage_fault::Classified {
+            fault: crate::storage_fault::StorageFault::Transient,
+            message: format!("the store did not list the checkpoints within {LIST_LIMIT:?}"),
+        })),
+    }
 }
 
 /// Return the view checkpoints to delete: every checkpoint except the newest `keep`, and only
@@ -657,7 +676,7 @@ pub(crate) fn gone(error: &anyhow::Error) -> bool {
         })
 }
 
-/// Open the newest `view-` checkpoint whose row is in `[low, high]` and that holds the
+/// Open the newest checkpoint of `views` whose row is in `[low, high]` and that holds the
 /// membership. The name gives only a lower bound of the row, so each candidate opens and its own
 /// row decides. The search ends at checkpoint `stop`: each older publication has no higher row.
 ///
@@ -665,13 +684,13 @@ pub(crate) fn gone(error: &anyhow::Error) -> bool {
 /// certified that no entry in `(low, high]` changed state, so each checkpoint of this shared
 /// state with its row in the range holds the state at `high`.
 pub(crate) async fn newest_base_between(
-    admin: &slatedb::admin::Admin,
+    views: Views,
     source: &Source,
     low: u64,
     high: u64,
     stop: Option<uuid::Uuid>,
 ) -> Result<Option<Arc<Base>>> {
-    for (seq, checkpoint) in view_checkpoints(admin).await?.into_iter().rev() {
+    for (seq, checkpoint) in views.into_iter().rev() {
         if Some(checkpoint.id) == stop {
             break;
         }
@@ -690,9 +709,10 @@ pub(crate) async fn newest_base_between(
 
 /// Open checkpoint `checkpoint` of a base above its row `row` at `index`. If it is gone, take
 /// the newest checkpoint with its row in `[row, index]`. A missing row means the record names no
-/// range, so only the checkpoint itself can serve. Another error stops the open.
+/// range, so only the checkpoint itself can serve. Another error stops the open. `views` lists
+/// the checkpoints, and runs only for a replacement.
 async fn reopen_above_row(
-    admin: &slatedb::admin::Admin,
+    views: impl std::future::Future<Output = Result<Views>>,
     source: &Source,
     checkpoint: uuid::Uuid,
     row: Option<u64>,
@@ -704,7 +724,7 @@ async fn reopen_above_row(
         Err(error) => return Err(error),
     };
     let replacement = match row {
-        Some(row) => newest_base_between(admin, source, row, index, None).await?,
+        Some(row) => newest_base_between(views.await?, source, row, index, None).await?,
         None => None,
     };
     replacement.ok_or(error).with_context(|| {
@@ -1415,7 +1435,8 @@ impl StateMachine {
         let record = options.record.filter(|record| base.applied < record.index);
         let base = match record {
             Some(record) if base.checkpoint != Some(record.checkpoint) => {
-                reopen_above_row(&admin, &source, record.checkpoint, record.row, record.index)
+                let views = view_checkpoints(&admin);
+                reopen_above_row(views, &source, record.checkpoint, record.row, record.index)
                     .await?
             }
             _ => base,
