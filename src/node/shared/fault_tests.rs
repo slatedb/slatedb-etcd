@@ -2587,3 +2587,53 @@ async fn republishes_do_not_hide_a_waiting_request() {
     assert!(publications.load(std::sync::atomic::Ordering::Relaxed) > 20);
     leader.close().await;
 }
+
+/// The member stops while its writer open writes the empty WAL SST that fences older writers,
+/// and that put is already on its way to the store. The stop waits for the open and closes the
+/// writer, so nothing of the open lands in the store after the stop returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_the_writer_open_leaves_no_write_in_flight() {
+    use crate::object::faults::HOLD_WAL_PUT;
+    use futures::TryStreamExt;
+    let memory = Arc::new(InMemory::new());
+    let faults = Arc::new(FaultStore::new(memory.clone()));
+    faults.set(HOLD_WAL_PUT);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(shared_config(dir.path(), &faults))
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(Duration::from_secs(15), faults.entered.acquire());
+    entered.await.expect("no WAL put").unwrap().forget();
+    let mut stopping = tokio::spawn(server.shutdown());
+    // A stop that drops the open returns at once, with the WAL SST still in flight.
+    if tokio::time::timeout(Duration::from_secs(1), &mut stopping)
+        .await
+        .is_err()
+    {
+        faults.set(0);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), &mut stopping);
+        stopped.await.expect("the stop hangs").unwrap().unwrap();
+    }
+    assert_eq!(
+        faults.wal_in_flight(),
+        0,
+        "the stop returned while a WAL put of the writer open was in flight"
+    );
+    faults.set(0);
+    let list = async || {
+        let mut objects: Vec<_> = memory
+            .list(None)
+            .map_ok(|object| object.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        objects.sort();
+        objects
+    };
+    let stopped = list().await;
+    assert!(stopped
+        .iter()
+        .any(|path| path.contains("shared/state/wal/")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(list().await, stopped, "a write landed after the stop");
+}
