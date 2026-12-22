@@ -116,6 +116,8 @@ pub(crate) const HOLD_WAL_GET_AFTER_FENCE: u8 = 32;
 /// Hold each list of the compacted SSTs until the mode changes, as a collector's pass that
 /// runs. `collected` counts it when it starts.
 pub(crate) const HOLD_COMPACTED_LIST: u8 = 33;
+/// Fail every read of the mark of `object::retired`. Each one adds an `entered` permit.
+pub(crate) const FAIL_RETIRED_GET: u8 = 36;
 
 impl FaultStore {
     /// True for a list in the shared database during `STATE_OUTAGE`.
@@ -373,6 +375,12 @@ impl ObjectStore for FaultStore {
             }
         }
         if self.mode.load(Ordering::SeqCst) == STATE_OUTAGE && state(path) {
+            return Err(outage());
+        }
+        if self.mode.load(Ordering::SeqCst) == FAIL_RETIRED_GET
+            && path.as_ref().ends_with("shared/retired.json")
+        {
+            self.entered.add_permits(1);
             return Err(outage());
         }
         if path.as_ref().contains("shared/bootstrap") {

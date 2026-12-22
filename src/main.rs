@@ -274,6 +274,20 @@ struct ExportArgs {
     output: PathBuf,
 }
 
+/// Mark a cluster as replaced for good, so that none of its members leads again.
+///
+/// A running member sees the mark within 10 s. Wait 30 s before you take the last backup. The
+/// members still answer a snapshot request. Stop them after it.
+#[derive(Parser)]
+#[command(name = "slatedb-etcd retire")]
+struct RetireArgs {
+    #[command(flatten)]
+    object: slatedb_etcd::object::Args,
+    /// Cluster identity of the cluster that must not serve again.
+    #[arg(long)]
+    cluster_id: String,
+}
+
 fn main() -> Result<()> {
     let command = std::env::args_os().nth(1);
     match command.as_deref().and_then(std::ffi::OsStr::to_str) {
@@ -285,6 +299,9 @@ fn main() -> Result<()> {
         }
         Some("export") => {
             return export(ExportArgs::parse_from(std::env::args_os().skip(1)));
+        }
+        Some("retire") => {
+            return retire(RetireArgs::parse_from(std::env::args_os().skip(1)));
         }
         _ => {}
     }
@@ -303,16 +320,36 @@ fn export(args: ExportArgs) -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let slatedb_etcd::object::Config::S3(store) = args.object.config()? else {
-        anyhow::bail!("the export needs an S3 store");
-    };
+    let store = s3(args.object)?;
     let export = slatedb_etcd::state::export::export(&store, &args.cluster_id, &args.output);
-    let exported = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(export)?;
+    let exported = command_runtime()?.block_on(export)?;
     println!("{}", serde_json::to_string_pretty(&exported)?);
     Ok(())
+}
+
+fn retire(args: RetireArgs) -> Result<()> {
+    let store = s3(args.object)?;
+    let retire = slatedb_etcd::object::retired::retire(&store, &args.cluster_id);
+    if command_runtime()?.block_on(retire)? {
+        println!("The cluster is retired. Wait 30 s before you take its last backup.");
+    } else {
+        println!("The cluster was retired before.");
+    }
+    Ok(())
+}
+
+/// The object store of a command that starts no member.
+fn s3(args: slatedb_etcd::object::Args) -> Result<slatedb_etcd::object::S3> {
+    let slatedb_etcd::object::Config::S3(store) = args.config()? else {
+        anyhow::bail!("this command needs an S3 store");
+    };
+    Ok(store)
+}
+
+fn command_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
 }
 
 /// Linux derives this from `sched_getaffinity` and the cgroup CPU quota. Two remains the fallback.
