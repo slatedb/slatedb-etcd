@@ -207,8 +207,8 @@ See [compatibility results and limits](COMPATIBILITY.md) before you choose a wor
 
 Kubernetes is not a supported backend yet. The compose profile runs k3s on slatedb-etcd for
 evaluation. Full CI runs 108 original Kubernetes storage cases against both slatedb-etcd and
-etcd. On the one-node k3s demo, 422 of 424 conformance tests pass; the 2 failures need a second
-node. See [Kubernetes results](results/kubernetes/README.md) for the cases that pass and fail.
+etcd. On a two-node k3s cluster, all 424 Kubernetes v1.34.1 conformance tests pass. See
+[Kubernetes results](results/kubernetes/README.md) for the setup and the limits.
 
 ### Performance
 

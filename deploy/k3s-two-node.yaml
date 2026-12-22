@@ -1,0 +1,38 @@
+# A Compose override that runs k3s with one server and one agent on the three-member cluster.
+# `scripts/check-kubernetes-conformance.py` uses it with its own project name:
+#   docker compose -p k3s-two-node -f compose.yaml -f deploy/k3s-two-node.yaml \
+#     --profile kubernetes up -d
+#
+# The k3s server stays in the network namespace of `rustfs`, so it reaches the members over
+# loopback. The agent has its own network namespace. It reaches the server at `rustfs:6443`.
+
+services:
+  rustfs:
+    ports: !override
+      - 127.0.0.1:${K3S_API_PORT:-16443}:6443
+
+  k3s:
+    command:
+      - server
+      - --datastore-endpoint=http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383
+      - --disable=traefik
+      - --node-name=k3s-server
+      - --tls-san=rustfs
+
+  k3s-agent:
+    profiles: [kubernetes]
+    image: rancher/k3s:v1.34.1-k3s1
+    hostname: k3s-agent
+    privileged: true
+    restart: unless-stopped
+    depends_on: [k3s]
+    tmpfs: [/run, /var/run]
+    command: [agent, --node-name=k3s-agent]
+    environment:
+      K3S_URL: https://rustfs:6443
+      K3S_TOKEN: slatedb-demo
+    volumes:
+      - k3s-agent:/var/lib/rancher/k3s
+
+volumes:
+  k3s-agent:
