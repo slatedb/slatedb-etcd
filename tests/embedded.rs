@@ -743,7 +743,7 @@ async fn cli_serves_no_fault_controls_without_the_flag() {
 }
 
 #[tokio::test]
-async fn restore_precedes_autotls_and_preserves_the_nonempty_directory_guard() {
+async fn restore_precedes_autotls_and_a_restart_keeps_the_certificates() {
     use slatedb_etcd::proto::etcdserverpb::SnapshotRequest;
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 
@@ -804,8 +804,10 @@ async fn restore_precedes_autotls_and_preserves_the_nonempty_directory_guard() {
         .into_inner();
     assert_eq!(row.kvs[0].value, b"value");
     restored.shutdown().await.unwrap();
-    let error = Server::start(config).await.err().unwrap();
-    assert!(error.to_string().contains("new, empty data directory"));
+    // The same snapshot again is no restore, and the certificates stay.
+    let restarted = Server::start(config).await.unwrap();
+    ready(&restarted).await;
+    restarted.shutdown().await.unwrap();
     assert_eq!(std::fs::read(path).unwrap(), cert);
 }
 
@@ -2052,17 +2054,23 @@ async fn a_recovery_turns_old_leases_and_watches_away() {
     })
     .await
     .unwrap();
-    let mut snapshot = MaintenanceClient::connect(url)
-        .await
-        .unwrap()
-        .snapshot(SnapshotRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    let mut bytes = Vec::new();
-    while let Some(part) = snapshot.message().await.unwrap() {
-        bytes.extend(part.blob);
-    }
+    let save = async |name: &str| {
+        let mut snapshot = MaintenanceClient::connect(url.clone())
+            .await
+            .unwrap()
+            .snapshot(SnapshotRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let mut bytes = Vec::new();
+        while let Some(part) = snapshot.message().await.unwrap() {
+            bytes.extend(part.blob);
+        }
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        (path, hex::encode(&bytes[bytes.len() - 32..]))
+    };
+    let (backup, digest) = save("snapshot").await;
     let mut lost = 0;
     for n in 0..20 {
         lost = kv
@@ -2078,11 +2086,11 @@ async fn a_recovery_turns_old_leases_and_watches_away() {
             .unwrap()
             .revision;
     }
+    let (other, _) = save("other").await;
+    assert_eq!(source.restored_snapshot().await.unwrap(), None);
     source.shutdown().await.unwrap();
-    let backup = dir.path().join("snapshot");
-    std::fs::write(&backup, bytes).unwrap();
     let mut config = common::single_node(dir.path().join("target"));
-    config.restore_snapshot = Some(backup);
+    config.restore_snapshot = Some(backup.clone());
     config.recovery = Some(slatedb_etcd::state::recovery::Recovery {
         bump_revision: 1_000_000_000,
         drop_prefixes: vec![],
@@ -2153,8 +2161,21 @@ async fn a_recovery_turns_old_leases_and_watches_away() {
             .unwrap()
             .into_inner();
         assert!(put.header.unwrap().revision > compacted);
+        let restored = server.restored_snapshot().await.unwrap();
+        assert_eq!(restored.as_deref(), Some(digest.as_str()));
         server.shutdown().await.unwrap();
         config.restore_snapshot = None;
         config.recovery = None;
     }
+    // A supervisor can keep the flags of the first start, but not name another snapshot.
+    config.restore_snapshot = Some(backup.clone());
+    let server = Server::start(config.clone()).await.unwrap();
+    ready(&server).await;
+    server.shutdown().await.unwrap();
+    config.restore_snapshot = Some(other);
+    let error = Server::start(config).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("new, empty data directory"),
+        "{error:#}"
+    );
 }

@@ -475,11 +475,12 @@ impl Node {
         let empty_log = storage.last_index()? == 0;
         let empty_raft = empty_log && storage.snapshot_index() == 0;
         // A shared restore keeps its progress in the shared state. A member can start it again
-        // until its Raft log has an entry.
-        ensure!(
-            options.restore.is_none() || empty_raft,
-            "snapshot restore requires a new, empty data directory"
-        );
+        // until its Raft log has an entry. After that, the restore only checks that the cluster
+        // came from the same snapshot.
+        let mut restore = options.restore.clone();
+        if let Some(restore) = &mut restore {
+            restore.restarted = !empty_raft;
+        }
         let shared = crate::state::shared::Options {
             quota: options.effective_quota().max(0) as u64,
             voters: options.peers.keys().copied().collect(),
@@ -487,7 +488,7 @@ impl Node {
             empty_log,
             pin_max: options.view_pin_max,
             overlay_max_bytes: options.overlay_max_bytes,
-            restore: options.restore.clone(),
+            restore,
             record: crate::state::shared::Record::of(storage.recovery_snapshot())?,
             store_id: None,
         };
