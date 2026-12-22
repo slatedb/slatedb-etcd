@@ -87,6 +87,7 @@ The design depends on these rules. Later sections refer to them by number.
 ```text
 <prefix>/<sha256(cluster-id)>/
     shared/owner.json          cluster claim, quota, voters, and store ID, PutMode::Create
+    shared/retired.json        mark of a cluster that another one replaced
     shared/bootstrap.json      written once after the first checkpoint, PutMode::Create
     shared/bootstrap-op.json   the one bootstrap operation: empty, or a snapshot restore
     shared/restore-input.json  the snapshot digest, row count, membership, and writer of a restore

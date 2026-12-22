@@ -1413,3 +1413,85 @@ async fn a_cluster_without_disks_comes_back_from_the_object_store() {
     })
     .await;
 }
+
+/// The mark of a replaced cluster stops an idle cluster within its check interval, and no member
+/// campaigns again. A survivor that restarts after the mark still gives its backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_retired_cluster_never_leads_and_still_gives_a_backup() {
+    within(async {
+        use slatedb_etcd::proto::etcdserverpb::SnapshotRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let peers = addresses(3).await;
+        let mut servers = vec![];
+        for id in 1..=3 {
+            let server = Server::start(member_config(dir.path(), id, &peers)).await;
+            servers.push(Some(server.unwrap()));
+        }
+        for server in servers.iter().flatten() {
+            server.wait_ready(Duration::from_secs(15)).await.unwrap();
+        }
+        KvClient::new(channel(servers[0].as_ref().unwrap()).await)
+            .put(put("kept", "value"))
+            .await
+            .unwrap();
+        converge(&servers).await;
+        let retire = async |cluster: &str| {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_slatedb-etcd"));
+            command
+                .args(["retire", "--cluster-id", cluster])
+                .args(common::cli_args(dir.path()));
+            let result = tokio::task::spawn_blocking(move || command.output());
+            result.await.unwrap().unwrap()
+        };
+        let wrong = retire("another").await;
+        assert!(!wrong.status.success());
+        assert!(String::from_utf8_lossy(&wrong.stderr).contains("no cluster under"));
+        let done = retire("slatedb-raft-poc").await;
+        assert!(done.status.success(), "{done:?}");
+        let views = async || {
+            let mut views = vec![];
+            for server in servers.iter().flatten() {
+                let status = status(server).await;
+                let retired = status["retired"] == true;
+                views.push((retired, status["leader_id"].clone(), status["term"].clone()));
+            }
+            views
+        };
+        eventually("every member stops", async || {
+            views()
+                .await
+                .iter()
+                .all(|(retired, leader, _)| *retired && *leader == 0)
+        })
+        .await;
+        let before = views().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(views().await, before);
+
+        for server in &mut servers {
+            server.take().unwrap().shutdown().await.unwrap();
+        }
+        let survivor = Server::start(member_config(dir.path(), 2, &peers)).await;
+        let survivor = survivor.unwrap();
+        let mut snapshot = MaintenanceClient::new(channel(&survivor).await)
+            .snapshot(SnapshotRequest {})
+            .await
+            .expect("no backup of a retired cluster")
+            .into_inner();
+        let mut bytes = Vec::new();
+        while let Some(part) = snapshot.message().await.unwrap() {
+            bytes.extend(part.blob);
+        }
+        assert_eq!(status(&survivor).await["retired"], true);
+        survivor.shutdown().await.unwrap();
+        let backup = dir.path().join("snapshot");
+        std::fs::write(&backup, bytes).unwrap();
+        let mut restored = config(&dir.path().join("restored"), Duration::from_secs(1));
+        restored.restore_snapshot = Some(backup);
+        let (restored, channel) = start(restored).await;
+        let read = KvClient::new(channel).range(all()).await.unwrap();
+        assert_eq!(read.into_inner().kvs[0].value, b"value");
+        restored.shutdown().await.unwrap();
+    })
+    .await;
+}

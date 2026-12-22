@@ -25,6 +25,7 @@ it.
 ```text
 <prefix>/<sha256(cluster-id)>/
     shared/owner.json          the cluster claim: quota, initial voters, and store ID
+    shared/retired.json        the mark of a cluster that another one replaced
     shared/bootstrap.json      written once after the first checkpoint
     shared/bootstrap-op.json   the one bootstrap operation: empty, or a snapshot restore
     shared/restore-input.json  the snapshot digest, row count, membership, and writer of a restore

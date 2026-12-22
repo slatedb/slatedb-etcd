@@ -15,6 +15,7 @@ use slatedb::object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode,
 pub(crate) mod cluster_claim;
 #[cfg(test)]
 pub(crate) mod faults;
+pub mod retired;
 
 use cluster_claim::Claimed;
 

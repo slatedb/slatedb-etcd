@@ -765,12 +765,22 @@ impl Node {
         if self.raw.raft.prs().is_singleton()
             && self.raw.raft.promotable()
             && !self.installing()
+            && !self.retired()
             && !self.lone_voter_writing()
             && self.raw.store().has_control_room()
         {
             self.raw.campaign()?;
         }
         self.propose_term_start()
+    }
+
+    fn log_retired(&self) {
+        tracing::error!(
+            node = self.options.id,
+            "another cluster replaced this one, and the object store says so \
+             (shared/retired.json). This member never leads again and accepts no write. Take its \
+             backup if you need it, then stop it"
+        );
     }
 
     /// The identity that this member sends with its peer traffic. Peers must name the same one.
@@ -897,6 +907,12 @@ impl Node {
         self.campaign_alone()?;
         self.start_tick_advance();
         self.publish_raft_state();
+        let source = self.shared_source();
+        let retired = source.retire();
+        tokio::pin!(retired);
+        if self.retired() {
+            self.log_retired();
+        }
         loop {
             let mut step_responses = vec![];
             tokio::select! {
@@ -905,6 +921,10 @@ impl Node {
                 ), if self.compact_ready_at.is_some() => { self.compact_ready_at = None; }
                 _ = raft_ticks.tick() => self.tick_raft()?,
                 _ = ticks.tick() => self.tick()?,
+                () = &mut retired, if !self.retired() => {
+                    self.log_retired();
+                    self.stand_down();
+                }
                 persisted = self.log_worker.next() => { self.complete_log(persisted?)?; }
                 _ = self.compact_plan.changed() => {}
                 target = self.compaction.next(), if self.compaction.active() => {
@@ -1813,6 +1833,7 @@ impl Node {
             "raft_commit_index": self.raw.raft.raft_log.committed,
             "cached_last_log_index": self.raw.store().last_index()?,
             "log_memory": self.raw.store().stats(),
+            "retired": self.retired(),
             "revision": self.state.revision,
             "compact_revision": self.state.compact_revision,
         });

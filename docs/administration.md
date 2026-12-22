@@ -190,10 +190,18 @@ an older one, does not have the last writes that the cluster acknowledged. A pla
 not safe: clients can hold revisions that the new cluster gives to other writes, and an owner key
 can name a client that gave its ownership up in a lost write.
 
-1. Stop all members of the old cluster. The restore does not stop them.
+1. Mark the old cluster as replaced, and wait 30 s:
+
+   ```sh
+   slatedb-etcd retire --s3-bucket <bucket> --s3-prefix <prefix> --cluster-id <old cluster ID>
+   ```
+
+   Every member reads the mark when it starts and then every 10 s. A marked member never leads, so
+   the old cluster accepts no write, also when lost members come back later. The mark does not go
+   away. A member that cannot read the object store does not see it.
 2. Get a backup with the highest applied index that you can find:
    - Save one from each member that still answers, with `etcdctl snapshot save`. A member without
-     a quorum gives its own state. Endpoint status shows its applied index.
+     a quorum gives its own state, also after a restart. Endpoint status shows its applied index.
    - Export the newest checkpoint from the object store. This works when every data directory is
      lost. The checkpoint misses the writes after the last publication. While clients write, the
      leader publishes at least every `--view-max-age`, 10 s by default:
@@ -206,7 +214,8 @@ can name a client that gave its ownership up in a lost write.
      The command prints the `applied` index, the `revision`, and the time of the checkpoint. It
      changes no object, and it also works while the old cluster runs. `skipped` names newer
      checkpoints whose objects are gone, so the file misses more writes than usual.
-3. Start the members of the new cluster as for a restore, and add `--recovery-bump-revision
+3. Stop all members of the old cluster. A member that cannot read the mark can still serve.
+4. Start the members of the new cluster as for a restore, and add `--recovery-bump-revision
    1000000000` on each. The number must be higher than the count of writes that can be lost.
 
 The new cluster then differs from the backup in these points:
