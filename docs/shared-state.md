@@ -674,9 +674,21 @@ error also stops the member. See [Writer faults](#writer-faults).
 The member already has a view, so it changes nothing else. Leader transfer first flushes and
 publishes one checkpoint. This makes the overlays on all members smaller.
 
-The compactor and GC run inside the writer `Db`. The new writer's compactor takes a new
-compactor epoch, which fences the old compactor. GC has no epoch. The old process closes its GC
-when it closes the `Db`.
+The compactor runs inside the writer `Db`. The new writer's compactor takes a new compactor
+epoch, which fences the old compactor. GC has no epoch. SlateDB starts its embedded GC inside the
+open, before the WAL replay. An open that fails or is dropped after that point leaves the GC
+running with no `Db` to close. So the writer opens with the embedded GC off. It starts its own
+`Collector` (`state/shared/collector.rs`) with the same options when the `Db` exists, at the
+writer clock, with `GC_STORE_RETRIES` (3) retries of each call.
+
+The `WriterDb` owns the `Collector`. Its close stops the `Collector` first, then closes the `Db`,
+then waits for the `Collector`. A drop of the `WriterDb` also stops it. When SlateDB closes the
+`Db` after a failure, the `Collector` stops, as the embedded GC does. `Writer::stop` stops the
+`Collector` of each writer of the member, also of a task or a close that it aborts at its 5 s
+limit. A newer abandoned close stops the `Collector` of the close that it aborts. A stop takes
+effect when it returns: the `Collector` store then starts no list or delete and drops the calls
+in flight. A late delete is still safe: each GC pass decides from a fresh read of the manifests.
+The restore writer runs no GC. The GC of the next leader removes what the restore replaced.
 
 ## Clocks
 

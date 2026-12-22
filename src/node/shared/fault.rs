@@ -12,6 +12,7 @@
 //! once, and a fault of the whole backend moves it at most once per member.
 
 use super::*;
+use crate::state::shared::collector::GcStop;
 use serde::{Deserialize, Serialize};
 
 /// The first wait after a storage error or a clock refusal. It doubles up to `RETRY_CAP`. A
@@ -194,8 +195,10 @@ pub(in crate::node) struct Health(Arc<Shared>);
 
 struct Shared {
     record: Mutex<Record>,
-    /// The close of a failed writer. See `TaskHealth::abandon`.
-    close: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The close of a failed writer, and the stop of its collector. See `TaskHealth::abandon`.
+    close: Mutex<Option<(tokio::task::JoinHandle<()>, Option<GcStop>)>>,
+    /// The owner of the collectors of this member's writers. See `Health::stop_collectors`.
+    collectors: Mutex<GcStop>,
     /// Closes of failed writers that a newer one aborted.
     aborted_closes: std::sync::atomic::AtomicU64,
     /// The node asks the running attempt of the writer task to stop. See `TaskHealth::restart`.
@@ -207,6 +210,7 @@ impl Default for Health {
         Self(Arc::new(Shared {
             record: Mutex::default(),
             close: Mutex::default(),
+            collectors: Mutex::default(),
             aborted_closes: Default::default(),
             restart: tokio::sync::watch::channel(0).0,
         }))
@@ -379,7 +383,7 @@ impl Health {
         let close = self.0.close.lock().unwrap();
         close
             .as_ref()
-            .is_some_and(|close| !close.is_finished())
+            .is_some_and(|(close, _)| !close.is_finished())
             .into()
     }
 
@@ -391,7 +395,13 @@ impl Health {
 
     /// Take the pending close of a failed writer, for a shutdown.
     pub(super) fn take_close(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.close.lock().unwrap().take()
+        self.0.close.lock().unwrap().take().map(|(close, _)| close)
+    }
+
+    /// Stop the collector of every writer that this member opened, also of a writer whose task
+    /// or close a shutdown aborted. Writers opened later have a new owner.
+    pub(super) fn stop_collectors(&self) {
+        std::mem::take(&mut *self.0.collectors.lock().unwrap()).stop();
     }
 
     pub(super) fn consecutive(&self) -> u32 {
@@ -484,6 +494,11 @@ impl TaskHealth {
         delay.unwrap_or(RETRY_FIRST)
     }
 
+    /// The owner of the collectors of the writers that this task opens.
+    pub(super) fn collectors(&self) -> GcStop {
+        self.health.0.collectors.lock().unwrap().clone()
+    }
+
     /// The writer opened. The publisher ends the due work after its first reads.
     pub(super) fn opened(&self) {
         self.update(|record| record.running = Some(Instant::now()));
@@ -496,6 +511,7 @@ impl TaskHealth {
     /// At most one such close is pending. A newer one aborts the older close, whose writer
     /// later epochs fenced. `Writer::stop` waits for the pending close within its limit.
     pub(super) fn abandon(&self, db: Arc<crate::state::shared::WriterDb>) {
+        let collector = db.collector();
         let close = tokio::spawn(async move {
             let options = slatedb::config::CloseOptions { flush_type: None };
             let close = db.close_with_options(options);
@@ -511,10 +527,20 @@ impl TaskHealth {
                 tracing::info!(%error, "a failed shared writer closed with an error");
             }
         });
-        let older = self.health.0.close.lock().unwrap().replace(close);
-        if let Some(older) = older.filter(|older| !older.is_finished()) {
+        let older = self
+            .health
+            .0
+            .close
+            .lock()
+            .unwrap()
+            .replace((close, collector));
+        if let Some((older, collector)) = older.filter(|(older, _)| !older.is_finished()) {
             tracing::warn!("abort the close of an older failed shared writer");
             older.abort();
+            // The aborted close may not have stopped the collector yet.
+            if let Some(collector) = collector {
+                collector.stop();
+            }
             self.health
                 .0
                 .aborted_closes

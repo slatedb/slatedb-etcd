@@ -29,6 +29,11 @@ pub(crate) struct FaultStore {
     wal_held: Arc<tokio::sync::watch::Sender<bool>>,
     /// The puts that `HOLD_WAL_PUT` started and that have not landed yet.
     wal_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Lists of the compacted SSTs and deletes in the shared database, as each starts: the
+    /// requests of a garbage collector.
+    pub collected: Arc<std::sync::atomic::AtomicUsize>,
+    /// True in `HOLD_COMPACTED_LIST`.
+    list_held: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 pub(crate) const FAIL_PUT: u8 = 1;
@@ -93,6 +98,20 @@ pub(crate) const STATE_OUTAGE: u8 = 27;
 /// that is already on its way to the store: the put lands also when its caller stops waiting.
 /// Each held put adds an `entered` permit. `wal_in_flight` counts the puts not landed yet.
 pub(crate) const HOLD_WAL_PUT: u8 = 28;
+/// Fail every read of a WAL SST of the shared database, as the WAL replay of an open reads
+/// them, with an error that does not retry.
+pub(crate) const FAIL_WAL_GET: u8 = 29;
+/// Hold every read of a WAL SST of the shared database until the mode changes. Each held read
+/// adds an `entered` permit.
+pub(crate) const HOLD_WAL_GET: u8 = 30;
+/// Pass the reads of WAL SSTs until the open puts its fence WAL SST, then `FAIL_WAL_GET`: the
+/// open fences, then fails in its WAL replay.
+pub(crate) const FAIL_WAL_GET_AFTER_FENCE: u8 = 31;
+/// The same with `HOLD_WAL_GET`: the open fences, then waits in its WAL replay.
+pub(crate) const HOLD_WAL_GET_AFTER_FENCE: u8 = 32;
+/// Hold each list of the compacted SSTs until the mode changes, as a collector's pass that
+/// runs. `collected` counts it when it starts.
+pub(crate) const HOLD_COMPACTED_LIST: u8 = 33;
 
 impl FaultStore {
     /// True for a list in the shared database during `STATE_OUTAGE`.
@@ -114,12 +133,19 @@ impl FaultStore {
             detached: Default::default(),
             wal_held: Arc::new(tokio::sync::watch::channel(false).0),
             wal_in_flight: Default::default(),
+            collected: Default::default(),
+            list_held: Arc::new(tokio::sync::watch::channel(false).0),
         }
     }
 
     /// The puts of `HOLD_WAL_PUT` that have not landed yet.
     pub fn wal_in_flight(&self) -> usize {
         self.wal_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// The requests of a garbage collector so far. See `collected`.
+    pub fn collected(&self) -> usize {
+        self.collected.load(Ordering::SeqCst)
     }
 
     /// Write the put that `DETACH_STATE_PUT` kept.
@@ -132,6 +158,7 @@ impl FaultStore {
     pub fn set(&self, mode: u8) {
         self.mode.store(mode, Ordering::SeqCst);
         self.wal_held.send_replace(mode == HOLD_WAL_PUT);
+        self.list_held.send_replace(mode == HOLD_COMPACTED_LIST);
         self.resumed.notify_waiters();
     }
 
@@ -175,6 +202,16 @@ impl FaultStore {
 /// Return true for an object of the shared database.
 fn state(path: &Path) -> bool {
     path.as_ref().contains("shared/state/")
+}
+
+/// Return true for a WAL SST of the shared database.
+fn wal_sst(path: &Path) -> bool {
+    path.as_ref().contains("shared/state/wal/") && path.as_ref().ends_with(".sst")
+}
+
+/// Return true for a list of the compacted SSTs of the shared database.
+fn compacted(prefix: Option<&Path>) -> bool {
+    prefix.is_some_and(|prefix| prefix.as_ref().contains("shared/state/compacted"))
 }
 
 /// A retryable error, as for a 503 reply of S3.
@@ -263,6 +300,19 @@ impl ObjectStore for FaultStore {
                 source: std::io::Error::new(std::io::ErrorKind::TimedOut, "lost reply").into(),
             });
         }
+        if wal_sst(path) {
+            let order = Ordering::SeqCst;
+            for (armed, then) in [
+                (FAIL_WAL_GET_AFTER_FENCE, FAIL_WAL_GET),
+                (HOLD_WAL_GET_AFTER_FENCE, HOLD_WAL_GET),
+            ] {
+                if self.mode.load(order) == armed {
+                    let put = self.inner.put_opts(path, payload, options).await;
+                    let _ = self.mode.compare_exchange(armed, then, order, order);
+                    return put;
+                }
+            }
+        }
         if path.as_ref().ends_with(".sst") {
             match self.mode.load(Ordering::SeqCst) {
                 FAIL_PUT => {
@@ -305,6 +355,19 @@ impl ObjectStore for FaultStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         self.read.lock().unwrap().insert(path.to_string());
         self.lag(path).await;
+        if wal_sst(path) {
+            match self.mode.load(Ordering::SeqCst) {
+                FAIL_WAL_GET => {
+                    self.entered.add_permits(1);
+                    return Err(error());
+                }
+                HOLD_WAL_GET => {
+                    self.entered.add_permits(1);
+                    self.hold(HOLD_WAL_GET).await;
+                }
+                _ => {}
+            }
+        }
         if self.mode.load(Ordering::SeqCst) == STATE_OUTAGE && state(path) {
             return Err(outage());
         }
@@ -378,6 +441,15 @@ impl ObjectStore for FaultStore {
         &self,
         paths: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
+        use futures::StreamExt;
+        let collected = self.collected.clone();
+        let paths = paths
+            .inspect(move |path| {
+                if path.as_ref().is_ok_and(state) {
+                    collected.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .boxed();
         let mode = self.mode.load(Ordering::SeqCst);
         let faulty = [
             FAIL_STATE_DELETE,
@@ -388,7 +460,6 @@ impl ObjectStore for FaultStore {
         if !faulty.contains(&mode) {
             return self.inner.delete_stream(paths);
         }
-        use futures::StreamExt;
         let inner = self.inner.clone();
         paths
             .then(move |path| {
@@ -417,12 +488,27 @@ impl ObjectStore for FaultStore {
         if self.outage(prefix) {
             return Box::pin(futures::stream::once(async { Err(outage()) }));
         }
-        self.inner.list(prefix)
+        if !compacted(prefix) {
+            return self.inner.list(prefix);
+        }
+        // Count and hold the list when it starts, at the first poll, as a request would.
+        use futures::StreamExt;
+        let (inner, prefix) = (self.inner.clone(), prefix.cloned());
+        let (collected, mut held) = (self.collected.clone(), self.list_held.subscribe());
+        let started = async move {
+            collected.fetch_add(1, Ordering::SeqCst);
+            let _ = held.wait_for(|held| !*held).await;
+            inner.list(prefix.as_ref())
+        };
+        futures::stream::once(started).flatten().boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         if self.outage(prefix) {
             return Err(outage());
+        }
+        if compacted(prefix) {
+            self.collected.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.list_with_delimiter(prefix).await
     }

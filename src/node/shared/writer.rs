@@ -290,6 +290,9 @@ impl Writer {
                 failed.abort();
             }
         }
+        // An aborted task or close may not have stopped its writer's collector. After this, no
+        // collector of this member lists or deletes.
+        self.health.stop_collectors();
     }
 
     /// Request the publication for a manual checkpoint through `index` once apply reaches it.

@@ -2637,3 +2637,117 @@ async fn a_stop_during_the_writer_open_leaves_no_write_in_flight() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(list().await, stopped, "a write landed after the stop");
 }
+
+/// A step-down closes the writer, and the close stops its collector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_down_stops_the_collector() {
+    use crate::state::shared::collector::tests::{collecting, quick, quiet};
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock()).await;
+    *leader.handles.source.gc_options.lock().unwrap() = Some(quick());
+    leader.lead(2);
+    collecting(&faults).await;
+    let events = leader.events.clone();
+    leader.writer().sync(false, 2, &events);
+    let writer = &leader.writer;
+    eventually("the close of the writer", async || writer.open().is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    quiet(&faults, "the step-down").await;
+    leader.close().await;
+}
+
+/// The writer task waits past the limit of the shutdown, which aborts it. Its writer stays in
+/// the `Open` slot, unclosed. The shutdown still stops its collector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_that_aborts_the_writer_task_stops_the_collector() {
+    use crate::state::shared::collector::tests::{collecting, quick, quiet};
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock()).await;
+    *leader.handles.source.gc_options.lock().unwrap() = Some(quick());
+    let (reached, resume) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    leader.writer().hold_open(Some((reached.clone(), resume)));
+    leader.lead(2);
+    reached.notified().await;
+    collecting(&faults).await;
+    let started = Instant::now();
+    leader.writer().stop().await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "the shutdown did not abort the task: {:?}",
+        started.elapsed()
+    );
+    assert!(leader.writer.open().is_some(), "the writer was closed");
+    quiet(&faults, "the shutdown").await;
+    leader.close().await;
+}
+
+/// Stop the member while the open of its writer waits in the WAL replay, after the fence. The
+/// replay goes on after `held`. Return the time that the stop took.
+async fn stop_during_the_replay(faults: &Arc<FaultStore>, held: Duration) -> (Leader, Duration) {
+    use crate::object::faults::HOLD_WAL_GET_AFTER_FENCE;
+    use crate::state::shared::collector::tests::{collecting, quick, quiet};
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock()).await;
+    *leader.handles.source.gc_options.lock().unwrap() = Some(quick());
+    // A first writer, so the next open has a WAL to replay.
+    leader.lead(2);
+    collecting(faults).await;
+    let events = leader.events.clone();
+    leader.writer().sync(false, 2, &events);
+    let writer = &leader.writer;
+    eventually("the close of the writer", async || writer.open().is_none()).await;
+    quiet(faults, "the step-down").await;
+    while let Ok(entered) = faults.entered.try_acquire() {
+        entered.forget();
+    }
+    faults.set(HOLD_WAL_GET_AFTER_FENCE);
+    leader.lead(3);
+    let entered = tokio::time::timeout(Duration::from_secs(10), faults.entered.acquire());
+    entered.await.expect("no WAL replay").unwrap().forget();
+    let started = Instant::now();
+    let release = async {
+        tokio::time::sleep(held).await;
+        faults.set(0);
+    };
+    let stop = async {
+        leader.writer().stop().await;
+        started.elapsed()
+    };
+    let (stopped, ()) = tokio::join!(stop, release);
+    (leader, stopped)
+}
+
+/// The member stops during the open of its writer, and the open ends during the stop. The stop
+/// closes the writer, so its collector does not run on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_ends_during_a_stop_leaves_no_collector() {
+    use crate::state::shared::collector::tests::quiet;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let held = Duration::from_millis(500);
+    let (leader, stopped) = stop_during_the_replay(&faults, held).await;
+    assert!(stopped >= held, "the stop dropped the open: {stopped:?}");
+    assert!(
+        stopped < Duration::from_secs(4),
+        "the stop aborted the open: {stopped:?}"
+    );
+    quiet(&faults, "the stop").await;
+    leader.close().await;
+}
+
+/// The open of the writer waits past the limit of the stop, which aborts it. SlateDB's embedded
+/// collector would run on: the open is past its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_a_stop_aborts_leaves_no_collector() {
+    use crate::state::shared::collector::tests::quiet;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let held = Duration::from_secs(6);
+    let (leader, stopped) = stop_during_the_replay(&faults, held).await;
+    assert!(
+        stopped >= Duration::from_secs(4) && stopped < held,
+        "the stop did not abort the open: {stopped:?}"
+    );
+    quiet(&faults, "the stop").await;
+    leader.close().await;
+}

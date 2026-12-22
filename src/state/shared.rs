@@ -24,6 +24,7 @@ use super::*;
 use crate::object::cluster_claim;
 
 mod adopt;
+pub(crate) mod collector;
 mod restore;
 mod writer_db;
 pub(crate) use writer_db::WriterDb;
@@ -93,6 +94,9 @@ pub(crate) struct Source {
     /// Tests: the retries of each store call of the writer, in place of `WRITER_STORE_RETRIES`.
     #[cfg(test)]
     pub(crate) writer_retries: Mutex<Option<u32>>,
+    /// Tests: the options of the leader writer's collector, in place of those of its settings.
+    #[cfg(test)]
+    pub(crate) gc_options: Mutex<Option<slatedb::config::GarbageCollectorOptions>>,
     /// Tests: the next this many base opens fail with a storage error, as in a store outage.
     #[cfg(test)]
     pub(crate) unavailable_opens: std::sync::atomic::AtomicU32,
@@ -356,20 +360,46 @@ impl Source {
     }
 
     /// Open the writable shared database. Opening it fences an older writer.
+    ///
+    /// This writer runs no garbage collector: a restore uses it for a short time, and the
+    /// collector of the next leader removes what it replaced. See `collector`.
     pub async fn open_writer(&self) -> Result<Db> {
-        self.build_writer(slatedb_settings(), None).await
+        let mut settings = slatedb_settings();
+        settings.garbage_collector_options = None;
+        self.build_writer(settings, None).await
     }
 
     /// Open the writer of a leader with `clock` as its SlateDB clock. See
-    /// `node::shared::clock::Gate`.
+    /// `node::shared::clock::Gate`. Its collector starts once the `Db` exists, and a stop of
+    /// `owner` stops it too.
     pub(crate) async fn open_writer_on(
         &self,
         clock: Arc<dyn slatedb_common::clock::SystemClock>,
+        owner: collector::GcStop,
     ) -> Result<WriterDb> {
-        let db = self
-            .build_writer(leader_writer_settings(), Some(clock))
-            .await?;
-        Ok(WriterDb::new(db))
+        let mut settings = leader_writer_settings();
+        #[allow(unused_mut)]
+        let mut options = collector::options(&settings);
+        #[cfg(test)]
+        if let Some(test) = self.gc_options.lock().unwrap().clone() {
+            options = Some(test);
+        }
+        settings.garbage_collector_options = None;
+        let db = self.build_writer(settings, Some(clock.clone())).await?;
+        // No await from the build to here: a dropped open leaves either no `Db` or a
+        // `WriterDb`, whose drop stops the collector.
+        let collector = options.map(|options| {
+            collector::Collector::start(
+                self.state(),
+                self.store.clone(),
+                options,
+                Some(clock),
+                self.metrics.clone(),
+                owner,
+                db.subscribe(),
+            )
+        });
+        Ok(WriterDb::new(db, collector))
     }
 
     async fn build_writer(
@@ -712,6 +742,8 @@ pub(crate) fn offline_source(
         manual_compaction: Default::default(),
         #[cfg(test)]
         writer_retries: Default::default(),
+        #[cfg(test)]
+        gc_options: Default::default(),
         #[cfg(test)]
         unavailable_opens: Default::default(),
         #[cfg(test)]
@@ -1344,6 +1376,8 @@ impl StateMachine {
             manual_compaction: Default::default(),
             #[cfg(test)]
             writer_retries: Default::default(),
+            #[cfg(test)]
+            gc_options: Default::default(),
             #[cfg(test)]
             unavailable_opens: Default::default(),
             #[cfg(test)]
