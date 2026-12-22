@@ -211,6 +211,8 @@ The new cluster then differs from the backup in these points:
 - The revision is higher by that number, and the cluster is compacted through it. A read or a
   watch from an older revision gets "required revision has been compacted" and must start again.
 - It has no lease and no key that had one. Clients see an expired lease and create a new one.
+  This follows the lease of each key in the backup. A key that lost its lease in a lost write is
+  also gone.
 - It has no key with a prefix that `--recovery-drop-prefix` names. Repeat the flag for more
   prefixes, with the same list on each member.
 
