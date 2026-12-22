@@ -279,6 +279,8 @@ impl StateMachine {
 
 /// The wait of a Status for the shared manifest. After it, Status uses the last known size.
 const SIZE_WAIT: Duration = Duration::from_millis(250);
+/// The limit of one manifest read. A slow store still gives its size to the next Status.
+const SIZE_READ: Duration = Duration::from_secs(5);
 
 /// The size of the SSTs in the shared manifest, for the `db_size` of Status.
 #[derive(Default)]
@@ -286,12 +288,16 @@ pub(crate) struct PhysicalSize {
     /// The size at the last complete read. Zero until then.
     last: std::sync::atomic::AtomicU64,
     /// One read runs at a time. SlateDB retries a manifest read until the store answers.
-    reading: tokio::sync::Mutex<()>,
+    reading: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PhysicalSize {
     /// Raise `db_size` of a Status reply from the logical size to the size of the SSTs.
-    pub(crate) async fn raise(&self, admin: &slatedb::admin::Admin, status: &mut Value) {
+    pub(crate) async fn raise(
+        self: &std::sync::Arc<Self>,
+        admin: &std::sync::Arc<slatedb::admin::Admin>,
+        status: &mut Value,
+    ) {
         let physical = self.read(admin).await.min(i64::MAX as u64) as i64;
         if status["db_size"]
             .as_i64()
@@ -301,23 +307,26 @@ impl PhysicalSize {
         }
     }
 
-    async fn read(&self, admin: &slatedb::admin::Admin) -> u64 {
+    async fn read(
+        self: &std::sync::Arc<Self>,
+        admin: &std::sync::Arc<slatedb::admin::Admin>,
+    ) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
-        let read = async {
-            let Ok(_reading) = self.reading.try_lock() else {
-                // The read that runs now also serves this call.
-                drop(self.reading.lock().await);
-                return Ok(());
-            };
-            let size = StateMachine::manifest_size(admin).await?;
-            self.last.store(size, Relaxed);
-            anyhow::Ok(())
-        };
-        match tokio::time::timeout(SIZE_WAIT, read).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "Status uses the last known database size"),
-            Err(_) => tracing::warn!("the store is slow: Status uses the last known database size"),
+        // A read that runs already also serves this call. The read goes on after the wait.
+        if let Ok(reading) = self.reading.clone().try_lock_owned() {
+            let (size, admin) = (self.clone(), admin.clone());
+            tokio::spawn(async move {
+                let _reading = reading;
+                match tokio::time::timeout(SIZE_READ, StateMachine::manifest_size(&admin)).await {
+                    Ok(Ok(read)) => size.last.store(read, Relaxed),
+                    Ok(Err(error)) => tracing::warn!(%error, "cannot read the database size"),
+                    Err(_) => {
+                        tracing::warn!("the store did not answer the read of the database size")
+                    }
+                }
+            });
         }
+        let _ = tokio::time::timeout(SIZE_WAIT, self.reading.lock()).await;
         self.last.load(Relaxed)
     }
 }
