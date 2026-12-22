@@ -24,6 +24,10 @@ const RETIRED: &str = "shared/retired.json";
 /// for it and does not know the flags of the old cluster.
 const CHECK: Duration = Duration::from_secs(10);
 
+/// The limit of one read. A read that hangs must not hide the mark for longer than the operator
+/// waits.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
 fn path(root: &str) -> Path {
     if root.is_empty() {
         Path::from(RETIRED)
@@ -72,13 +76,14 @@ pub(crate) async fn found(store: &dyn ObjectStore, root: &str) {
     let mut wait = CHECK;
     loop {
         tokio::time::sleep(wait).await;
-        wait = match marked(store, root).await {
-            Ok(true) => return,
-            Ok(false) => CHECK,
-            Err(error) => {
+        wait = match tokio::time::timeout(READ_LIMIT, marked(store, root)).await {
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => CHECK,
+            Ok(Err(error)) => {
                 tracing::debug!(error = format!("{error:#}"), "read the retired mark again");
                 Duration::from_secs(1)
             }
+            Err(_) => Duration::from_secs(1),
         };
     }
 }
