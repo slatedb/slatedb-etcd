@@ -323,6 +323,8 @@ impl Simulation {
         .await
         .unwrap();
         node.set_clock(self.skews.clock(id));
+        // The steps are simulated and the clock is real: a slow machine must not expire a proposal.
+        node.request_timeout = Duration::from_secs(3600);
         // The compactor runs only on request, so GC removes the same SSTs on every replay.
         let compaction = &node.writer.source().manual_compaction;
         compaction.store(true, std::sync::atomic::Ordering::Relaxed);
