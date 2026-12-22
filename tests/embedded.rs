@@ -2019,3 +2019,142 @@ async fn a_leader_stops_serving_clients_and_still_transfers() {
     put(&server, b"still", b"served").await;
     server.shutdown().await.unwrap();
 }
+
+/// Clients of the lost cluster: an old lease is gone, its key too, and a watch from a lost revision
+/// is canceled as compacted, also after a restart without the recovery flags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_turns_old_leases_and_watches_away() {
+    use slatedb_etcd::proto::etcdserverpb::SnapshotRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let source = Server::start(common::single_node(dir.path().join("source")))
+        .await
+        .unwrap();
+    ready(&source).await;
+    let url = source.client_url();
+    let mut lease = LeaseClient::connect(url.clone()).await.unwrap();
+    lease
+        .lease_grant(LeaseGrantRequest { id: 77, ttl: 60 })
+        .await
+        .unwrap();
+    let mut kv = KvClient::connect(url.clone()).await.unwrap();
+    kv.put(PutRequest {
+        key: b"owner".to_vec(),
+        value: b"a".to_vec(),
+        lease: 77,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    kv.put(PutRequest {
+        key: b"plain".to_vec(),
+        value: b"p".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut snapshot = MaintenanceClient::connect(url)
+        .await
+        .unwrap()
+        .snapshot(SnapshotRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let mut bytes = Vec::new();
+    while let Some(part) = snapshot.message().await.unwrap() {
+        bytes.extend(part.blob);
+    }
+    let mut lost = 0;
+    for n in 0..20 {
+        lost = kv
+            .put(PutRequest {
+                key: b"plain".to_vec(),
+                value: vec![n],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .header
+            .unwrap()
+            .revision;
+    }
+    source.shutdown().await.unwrap();
+    let backup = dir.path().join("snapshot");
+    std::fs::write(&backup, bytes).unwrap();
+    let mut config = common::single_node(dir.path().join("target"));
+    config.restore_snapshot = Some(backup);
+    config.recovery = Some(slatedb_etcd::state::recovery::Recovery {
+        bump_revision: 1_000_000_000,
+        drop_prefixes: vec![],
+    });
+    for _ in 0..2 {
+        let server = Server::start(config.clone()).await.unwrap();
+        ready(&server).await;
+        let url = server.client_url();
+        let mut lease = LeaseClient::connect(url.clone()).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(LeaseKeepAliveRequest { id: 77 }).await.unwrap();
+        let mut alive = lease
+            .lease_keep_alive(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let reply: LeaseKeepAliveResponse = alive.message().await.unwrap().unwrap();
+        assert_eq!(reply.ttl, 0);
+        let mut kv = KvClient::connect(url.clone()).await.unwrap();
+        let owner = kv
+            .range(RangeRequest {
+                key: b"owner".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(owner.kvs.is_empty());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(WatchRequest {
+            request_union: Some(watch_request::RequestUnion::CreateRequest(
+                WatchCreateRequest {
+                    key: b"plain".to_vec(),
+                    start_revision: lost + 1,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut watch = WatchClient::connect(url)
+            .await
+            .unwrap()
+            .watch(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut compacted = 0;
+        for _ in 0..3 {
+            let r = tokio::time::timeout(Duration::from_secs(5), watch.message())
+                .await
+                .expect("watch hangs")
+                .unwrap()
+                .unwrap();
+            if r.canceled {
+                compacted = r.compact_revision;
+                break;
+            }
+        }
+        assert!(compacted > 1_000_000_000, "{compacted}");
+        let put = kv
+            .put(PutRequest {
+                key: b"plain".to_vec(),
+                value: b"n".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(put.header.unwrap().revision > compacted);
+        server.shutdown().await.unwrap();
+        config.restore_snapshot = None;
+        config.recovery = None;
+    }
+}

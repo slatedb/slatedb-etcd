@@ -270,3 +270,93 @@ fn a_recovery_has_a_valid_bump() {
         assert!(bad.validate().is_err());
     }
 }
+
+/// A backup from the middle of a physical compaction, with two boundaries pending, recovers to one
+/// version of each live key.
+#[tokio::test]
+async fn a_recovery_finishes_a_partial_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    for steps in [1usize, 2, 3, 4, 6] {
+        let path = dir.path().join(format!("snapshot-{steps}"));
+        let mut state = open_shared(store()).await;
+        let grant = LeaseCommand::Grant { id: 7, ttl: 60 };
+        state.apply_lease(state.applied + 1, &grant).await.unwrap();
+        for n in 0..900 {
+            apply(
+                &mut state,
+                &put(&format!("k/{:03}", n % 300), &format!("{n}")),
+            )
+            .await;
+            if n % 3 == 0 {
+                apply(&mut state, &leased(&format!("l/{:03}", n % 90), "x", 7)).await;
+            }
+            if n % 7 == 0 {
+                apply(&mut state, &put(&format!("region/{:03}", n % 90), "r")).await;
+            }
+        }
+        for back in [400, 10] {
+            let request = CompactionRequest {
+                revision: state.revision - back,
+                physical: false,
+            };
+            state
+                .apply_compaction(state.applied + 1, &request)
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        }
+        for _ in 0..steps {
+            state
+                .apply_compaction_step(state.applied + 1)
+                .await
+                .unwrap();
+        }
+        assert!(state.compaction_pending());
+        let mut stream = state.backup().await.unwrap();
+        let mut image = vec![];
+        while let Some(chunk) = stream.recv().await {
+            image.extend(chunk.unwrap().blob);
+        }
+        std::fs::write(&path, image).unwrap();
+        let mut kept = read(&state, 0).await.unwrap();
+        kept.retain(|kv| kv.lease == 0 && !kv.key.starts_with(b"region/"));
+        state.close().await.unwrap();
+        let store = store();
+        let restore = recovering(&path, Some(rules()), Hooks::default());
+        member(store.clone()).restore(&restore).await.unwrap();
+        let mut state = open_shared(store).await;
+        let mut n = 0;
+        while state.compaction_pending() {
+            state
+                .apply_compaction_step(state.applied + 1)
+                .await
+                .unwrap();
+            n += 1;
+            assert!(n < 100);
+        }
+        assert_eq!(read(&state, 0).await.unwrap(), kept);
+        let mut expected: Vec<_> = kept
+            .iter()
+            .map(|kv| history_key(&kv.key, kv.mod_revision))
+            .collect();
+        expected.sort();
+        let history: Vec<_> = rows(&state, mvcc::HISTORY)
+            .await
+            .iter()
+            .map(|r| r.key.to_vec())
+            .collect();
+        assert_eq!(history, expected, "steps {steps}");
+        assert_eq!(
+            rows(&state, crate::maintenance::HASH).await.len(),
+            kept.len()
+        );
+        assert_eq!(
+            state.logical_usage(),
+            maintenance::count_logical_usage(state.applied_state())
+                .await
+                .unwrap()
+        );
+        state.close().await.unwrap();
+    }
+}

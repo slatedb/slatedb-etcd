@@ -1315,3 +1315,101 @@ async fn a_learner_joins_while_a_voter_is_down() {
         server.shutdown().await.unwrap();
     }
 }
+
+/// Every member loses its data directory. The export reads the newest checkpoint from the object
+/// store, and a recovery from that file gives a new cluster with the rows and a higher revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cluster_without_disks_comes_back_from_the_object_store() {
+    within(async {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let peers = addresses(3).await;
+        let mut servers = vec![];
+        for id in 1..=3 {
+            servers.push(Some(
+                Server::start(member_config(&old, id, &peers))
+                    .await
+                    .unwrap(),
+            ));
+        }
+        for server in servers.iter().flatten() {
+            server.wait_ready(Duration::from_secs(15)).await.unwrap();
+        }
+        let lead = leader(servers[0].as_ref().unwrap()).await;
+        let mut kv = KvClient::new(channel(servers[lead as usize - 1].as_ref().unwrap()).await);
+        let revision = kv
+            .put(put("kept", "value"))
+            .await
+            .unwrap()
+            .into_inner()
+            .header
+            .unwrap()
+            .revision;
+        converge(&servers).await;
+        let export = async |name: &str| {
+            let output = dir.path().join(name);
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_slatedb-etcd"));
+            command
+                .args(["export", "--cluster-id", "slatedb-raft-poc", "--output"])
+                .arg(&output)
+                .args(common::cli_args(&old));
+            let result = tokio::task::spawn_blocking(move || command.output());
+            let result = result.await.unwrap().unwrap();
+            let error = String::from_utf8_lossy(&result.stderr).into_owned();
+            if !result.status.success() {
+                return Err(error);
+            }
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            Ok((output, report))
+        };
+        // The leader publishes a checkpoint with the row soon. The first one can still be missing.
+        let mut n = 0;
+        eventually("a checkpoint with the row", async || {
+            n += 1;
+            match export(&format!("poll-{n}")).await {
+                Ok((_, report)) => report["revision"] == revision,
+                Err(error) => {
+                    assert!(error.contains("no checkpoint under"), "{error}");
+                    false
+                }
+            }
+        })
+        .await;
+        for server in servers.into_iter().flatten() {
+            server.shutdown().await.unwrap();
+        }
+        std::fs::remove_dir_all(&old).unwrap();
+        let (backup, report) = export("snapshot").await.unwrap();
+        assert_eq!(report["revision"], revision, "{report}");
+
+        let new = dir.path().join("new");
+        let peers = addresses(3).await;
+        let mut servers = vec![];
+        for id in 1..=3 {
+            let mut config = member_config(&new, id, &peers);
+            config.restore_snapshot = Some(backup.clone());
+            config.recovery = Some(slatedb_etcd::state::recovery::Recovery {
+                bump_revision: 1000,
+                drop_prefixes: vec![],
+            });
+            servers.push(Some(Server::start(config).await.unwrap()));
+        }
+        for server in servers.iter().flatten() {
+            server.wait_ready(Duration::from_secs(15)).await.unwrap();
+        }
+        let lead = leader(servers[0].as_ref().unwrap()).await;
+        let mut kv = KvClient::new(channel(servers[lead as usize - 1].as_ref().unwrap()).await);
+        let request = RangeRequest {
+            key: b"kept".to_vec(),
+            ..Default::default()
+        };
+        let read = kv.range(request).await.unwrap().into_inner();
+        assert_eq!(read.kvs[0].value, b"value");
+        assert_eq!(read.kvs[0].mod_revision, revision);
+        assert_eq!(read.header.unwrap().revision, revision + 1000);
+        for server in servers.into_iter().flatten() {
+            server.shutdown().await.unwrap();
+        }
+    })
+    .await;
+}

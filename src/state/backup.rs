@@ -24,7 +24,7 @@ mod view_tests;
 /// The bytes of one Snapshot response message.
 const CHUNK_BYTES: usize = 64 * 1024;
 /// The messages buffered ahead of a slow client.
-const CHUNKS_AHEAD: usize = 16;
+pub(super) const CHUNKS_AHEAD: usize = 16;
 /// `etcdctl snapshot save` accepts a file of a multiple of this size plus the digest.
 const ALIGN: u64 = 512;
 const DIGEST: u64 = 32;
@@ -163,12 +163,12 @@ impl StateMachine {
 }
 
 /// The parts of an image that do not come from the stored rows.
-struct Rows {
-    applied: u64,
+pub(super) struct Rows {
+    pub(super) applied: u64,
     /// The membership JSON in memory. The image writes it as its last row.
-    members: Vec<u8>,
+    pub(super) members: Vec<u8>,
     /// Return true for a stored row that the image leaves out.
-    omit: fn(&[u8]) -> bool,
+    pub(super) omit: fn(&[u8]) -> bool,
 }
 
 impl Rows {
@@ -176,7 +176,7 @@ impl Rows {
     /// pass counts them and checks their sizes before the first chunk. The caller pins `state`,
     /// so it does not change. With `idle`, the stream ends when a chunk waits that long for the
     /// client.
-    async fn copy(
+    pub(super) async fn copy(
         &self,
         state: &impl StateRead,
         tx: &mpsc::Sender<Chunk>,
@@ -242,7 +242,7 @@ async fn rows_of(state: &impl StateRead) -> Result<impl StateScan + '_> {
 
 /// Return true for the rows that the image leaves out. The membership row is written last, and
 /// format 4 readers reject the derived meta rows. See `derived_key`.
-fn omitted(key: &[u8]) -> bool {
+pub(super) fn omitted(key: &[u8]) -> bool {
     key == crate::cluster::KEY || derived_key(key)
 }
 
