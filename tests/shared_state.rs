@@ -1298,22 +1298,30 @@ async fn a_cluster_without_disks_comes_back_from_the_object_store() {
             let result = tokio::task::spawn_blocking(move || command.output());
             let result = result.await.unwrap().unwrap();
             let error = String::from_utf8_lossy(&result.stderr).into_owned();
-            assert!(result.status.success(), "{error}");
+            if !result.status.success() {
+                return Err(error);
+            }
             let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-            (output, report)
+            Ok((output, report))
         };
-        // The leader publishes a checkpoint with the row soon.
+        // The leader publishes a checkpoint with the row soon. The first one can still be missing.
         let mut n = 0;
         eventually("a checkpoint with the row", async || {
             n += 1;
-            export(&format!("poll-{n}")).await.1["revision"] == revision
+            match export(&format!("poll-{n}")).await {
+                Ok((_, report)) => report["revision"] == revision,
+                Err(error) => {
+                    assert!(error.contains("no checkpoint under"), "{error}");
+                    false
+                }
+            }
         })
         .await;
         for server in servers.into_iter().flatten() {
             server.shutdown().await.unwrap();
         }
         std::fs::remove_dir_all(&old).unwrap();
-        let (backup, report) = export("snapshot").await;
+        let (backup, report) = export("snapshot").await.unwrap();
         assert_eq!(report["revision"], revision, "{report}");
 
         let new = dir.path().join("new");
