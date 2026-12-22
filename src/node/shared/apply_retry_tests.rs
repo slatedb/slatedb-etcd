@@ -919,3 +919,99 @@ async fn a_failed_open_does_not_hold_the_next_manual_job() {
     assert_eq!(worker.state().base_checkpoint(), Some(valid));
     worker.shutdown().await.unwrap();
 }
+
+fn submit(worker: &Worker, job: Job) {
+    let (header, delay) = (HEADER, Duration::ZERO);
+    worker.submit(Work { job, header, delay }).unwrap();
+}
+
+/// Submit a Status, and return the wait for its reply.
+fn status(worker: &Worker) -> impl std::future::Future<Output = StatusResponse> {
+    let (response, reply) = tokio::sync::oneshot::channel();
+    submit(
+        worker,
+        Job::Query(Query::Maintenance(
+            crate::maintenance::Command::Status,
+            Default::default(),
+            Default::default(),
+            response,
+        )),
+    );
+    async {
+        let reply = tokio::time::timeout(Duration::from_secs(5), reply).await;
+        let value = reply.expect("no Status reply").unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<Value> = serde_json::from_value(value).unwrap();
+        serde_json::from_value(outcome.result.unwrap()).unwrap()
+    }
+}
+
+/// A Status in a store outage does not hold up the entries behind it, whose apply reads nothing
+/// from the store. It replies with the database size of the Status before the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_in_an_outage_does_not_block_apply() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let state = cold(faults.clone()).await;
+    let admin = state.admin.clone();
+    let (events, _events) = mpsc::channel(8);
+    let mut worker = Worker::start(state, events, false, None);
+    let entry = |index: u64| Entry {
+        index,
+        term: 1,
+        data: RaftCommand::Etcd {
+            id: index.to_string(),
+            origin: 1,
+            etcd: put("new"),
+        }
+        .encode()
+        .unwrap(),
+        ..Default::default()
+    };
+    let before = status(&worker).await;
+    worker.next().await.unwrap();
+    let physical = StateMachine::manifest_size(&admin).await.unwrap();
+    assert_eq!(
+        before.db_size as u64,
+        physical.max(before.db_size_in_use as u64)
+    );
+    faults.set(crate::object::faults::STATE_OUTAGE);
+    // The control: entries alone apply in the outage.
+    submit(&worker, Job::Entries(vec![entry(5)]));
+    let alone = tokio::time::timeout(Duration::from_secs(5), worker.next()).await;
+    assert_eq!(alone.expect("the control waited").unwrap().applied, 5);
+    let (first, second) = (status(&worker), status(&worker));
+    submit(&worker, Job::Entries(vec![entry(6)]));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.next().await.unwrap().applied < 6 {}
+    })
+    .await
+    .expect("the Status blocked apply");
+    for reply in [first.await, second.await] {
+        assert_eq!(reply.raft_applied_index, 5);
+        assert_eq!(reply.db_size, before.db_size.max(reply.db_size_in_use));
+    }
+    worker.shutdown().await.unwrap();
+}
+
+/// A manifest read that takes longer than a Status waits goes on, so a later Status has the size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_store_gives_its_size_to_a_later_status() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let state = cold(faults.clone()).await;
+    let physical = StateMachine::manifest_size(&state.admin).await.unwrap() as i64;
+    let (events, _events) = mpsc::channel(8);
+    let mut worker = Worker::start(state, events, false, None);
+    faults.set_delay(Duration::from_millis(300));
+    faults.set(crate::object::faults::DELAY_SHARED);
+    let first = status(&worker).await;
+    worker.next().await.unwrap();
+    assert!(physical > first.db_size_in_use, "the sizes do not differ");
+    assert_eq!(first.db_size, first.db_size_in_use);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while status(&worker).await.db_size != physical {
+            worker.next().await.unwrap();
+        }
+    })
+    .await
+    .expect("no Status has the size");
+    worker.shutdown().await.unwrap();
+}

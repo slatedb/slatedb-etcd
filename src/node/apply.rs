@@ -304,6 +304,8 @@ struct Executor {
     state: StateMachine,
     events: mpsc::Sender<Event>,
     snapshot_task: Option<tokio::task::JoinHandle<()>>,
+    /// Read outside the worker, so that a store outage does not hold up apply.
+    physical_size: std::sync::Arc<crate::state::PhysicalSize>,
     inline_checkpoints: bool,
     /// Shared mode: the durable log that a rebase replays.
     log: Option<crate::storage::LogReader>,
@@ -335,6 +337,19 @@ impl Executor {
     async fn execute(&mut self, work: Work) -> Result<Completion> {
         // Box the inner jobs. Their futures are large, and DST runs them on a test stack.
         Box::pin(self.execute_once(work)).await
+    }
+
+    /// Read the size of the shared database in a task of its own, then send the Status reply.
+    /// SlateDB retries that read until the store answers, and apply must not wait for it.
+    fn reply_status(&self, mut outcome: Outcome<Value>, response: Response) {
+        let (admin, size) = (self.state.admin.clone(), self.physical_size.clone());
+        tokio::spawn(async move {
+            if let Ok(status) = &mut outcome.result {
+                size.raise(&admin, status).await;
+            }
+            let value = serde_json::to_value(outcome).expect("a Status reply is valid JSON");
+            let _ = response.send(Ok(value));
+        });
     }
 
     /// Rebuild the state from the newest checkpoint at or below `applied`, and replay the local
@@ -483,10 +498,16 @@ impl Executor {
                         Err(error) => return Err(error),
                     };
                     fill_value_header(work.header, &mut outcome)?;
-                    Output::Query {
-                        response,
-                        value: Ok(serde_json::to_value(outcome)?),
-                        require_leader: false,
+                    if matches!(command, crate::maintenance::Command::Status) {
+                        self.reply_status(outcome, response);
+                        // The reply goes out later, so the node has nothing to finish.
+                        Output::Reads(Vec::new())
+                    } else {
+                        Output::Query {
+                            response,
+                            value: Ok(serde_json::to_value(outcome)?),
+                            require_leader: false,
+                        }
                     }
                 }
                 Query::Snapshot(credentials, response) => {
@@ -663,6 +684,7 @@ impl Worker {
             state,
             events,
             snapshot_task: None,
+            physical_size: Default::default(),
             inline_checkpoints: manual,
             log,
             signals,
