@@ -21,7 +21,7 @@ use slatedb_common::metrics::MetricsRecorder;
 use super::overlay::Overlay;
 use super::view::{Base, SharedView, StateView};
 use super::*;
-use crate::object::cluster_claim;
+use crate::object::{cluster_claim, retired};
 
 mod adopt;
 pub(crate) mod collector;
@@ -69,6 +69,8 @@ pub(crate) struct Source {
     pub store: Arc<dyn ObjectStore>,
     /// `<prefix>/<sha256(cluster)>`, or empty for a store that holds one cluster.
     root: String,
+    /// The cluster has the mark of `object::retired`. It never turns false.
+    retired: std::sync::atomic::AtomicBool,
     pub cache: Arc<dyn slatedb::db_cache::DbCache>,
     /// The SlateDB recorder of the writer and of the bases of this member.
     pub metrics: Arc<dyn MetricsRecorder>,
@@ -191,6 +193,18 @@ impl Drop for Opening<'_> {
 }
 
 impl Source {
+    /// Return true once this member read that another cluster replaced this one.
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Return when the cluster gets the mark of `object::retired`, and remember it.
+    pub(crate) async fn retire(&self) {
+        retired::found(self.store.as_ref(), &self.root).await;
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The path of the shared SlateDB.
     pub fn state(&self) -> String {
         join(&self.root, STATE)
@@ -748,6 +762,7 @@ pub(crate) fn offline_source(
     Ok(Arc::new(Source {
         store,
         root: root.to_owned(),
+        retired: Default::default(),
         cache: cache.build(),
         metrics: Arc::new(slatedb_common::metrics::NoopMetricsRecorder),
         pins: Mutex::default(),
@@ -1377,11 +1392,13 @@ impl StateMachine {
                 .await?
             }
         };
+        let retired = retired::marked(store.as_ref(), root).await?;
         let location = transfer::Location::new(&join(root, STATE));
         let state_root = location.root();
         let source = Arc::new(Source {
             store: store.clone(),
             root: root.to_owned(),
+            retired: retired.into(),
             cache: cache.build(),
             metrics: crate::metrics::SlateDbMetrics::register(&registry, MEMBER_DB)?,
             pins: Mutex::default(),

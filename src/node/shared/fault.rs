@@ -850,6 +850,10 @@ pub(super) fn handoff_due(health: &Health, paused: Option<&super::apply::Paused>
 mod tests;
 
 #[cfg(test)]
+#[path = "retired_tests.rs"]
+mod retired_tests;
+
+#[cfg(test)]
 #[path = "hold_handoff_tests.rs"]
 mod hold_tests;
 

@@ -12,7 +12,8 @@ impl Node {
     /// and Raft stops the process. The install is local, so the member waits for it.
     pub(super) fn tick_raft(&mut self) -> Result<()> {
         self.check_replica()?;
-        if self.installing() {
+        self.stand_down();
+        if self.installing() || self.retired() {
             self.hold_campaign();
         }
         if self.raw.raft.state == StateRole::Leader {
@@ -157,13 +158,35 @@ impl Node {
         Ok(())
     }
 
+    /// Another cluster replaced this one. See `object::retired`.
+    pub(super) fn retired(&self) -> bool {
+        self.writer.source().retired()
+    }
+
+    /// Give up the lead of a retired cluster for good. A follower that holds its campaign would
+    /// also name its last leader forever, so it forgets a leader that went silent.
+    pub(super) fn stand_down(&mut self) {
+        if !self.retired() {
+            return;
+        }
+        let raft = &mut self.raw.raft;
+        let silent =
+            raft.leader_id != raft::INVALID_ID && raft.election_elapsed >= raft.election_timeout();
+        if raft.state != StateRole::Follower || silent {
+            raft.become_follower(raft.term, raft::INVALID_ID);
+        }
+    }
+
     /// Step a peer message. A member that waits for a snapshot install ignores a leadership
-    /// transfer.
+    /// transfer, and so does a member of a retired cluster.
     pub(super) fn step_peer(&mut self, message: Message) -> raft::Result<()> {
-        if message.get_msg_type() == MessageType::MsgTimeoutNow && self.installing() {
+        if message.get_msg_type() == MessageType::MsgTimeoutNow
+            && (self.installing() || self.retired())
+        {
             tracing::info!(
                 from = message.from,
-                "ignore a leadership transfer before a snapshot"
+                retired = self.retired(),
+                "ignore a leadership transfer"
             );
             return Ok(());
         }
