@@ -191,7 +191,21 @@ not safe: clients can hold revisions that the new cluster gives to other writes,
 can name a client that gave its ownership up in a lost write.
 
 1. Stop all members of the old cluster. The restore does not stop them.
-2. Save a backup from the member with the highest applied index.
+2. Get a backup with the highest applied index that you can find:
+   - Save one from each member that still answers, with `etcdctl snapshot save`. A member without
+     a quorum gives its own state. Endpoint status shows its applied index.
+   - Export the newest checkpoint from the object store. This works when every data directory is
+     lost. The checkpoint misses the writes after the last publication. While clients write, the
+     leader publishes at least every `--view-max-age`, 10 s by default:
+
+     ```sh
+     slatedb-etcd export --s3-bucket <bucket> --s3-prefix <prefix> --cluster-id <old cluster ID> \
+       --output old-cluster.snapshot
+     ```
+
+     The command prints the `applied` index, the `revision`, and the time of the checkpoint. It
+     changes no object, and it also works while the old cluster runs. `skipped` names newer
+     checkpoints whose objects are gone, so the file misses more writes than usual.
 3. Start the members of the new cluster as for a restore, and add `--recovery-bump-revision
    1000000000` on each. The number must be higher than the count of writes that can be lost.
 
@@ -200,6 +214,8 @@ The new cluster then differs from the backup in these points:
 - The revision is higher by that number, and the cluster is compacted through it. A read or a
   watch from an older revision gets "required revision has been compacted" and must start again.
 - It has no lease and no key that had one. Clients see an expired lease and create a new one.
+  This follows the lease of each key in the backup. A key that lost its lease in a lost write is
+  also gone.
 - It has no key with a prefix that `--recovery-drop-prefix` names. Repeat the flag for more
   prefixes, with the same list on each member.
 

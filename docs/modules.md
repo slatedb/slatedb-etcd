@@ -69,6 +69,7 @@ The table gives the responsibility of each module. A module is not always the ow
 | `status` | Read the Raft snapshot record of a stopped member for `shared-status` |
 | `state/auth` and `state/lease` | Apply their domain changes |
 | `state/backup` and `state/shared/restore` | Export and restore complete state |
+| `state/export` | Write the newest checkpoint to a native snapshot file without a member |
 | `state/maintenance` | Execute hashes, alarms, and physical storage work |
 | `state/diagnostic` | Execute the separate diagnostic keyspace API |
 | `mvcc` and `watch` | Define revision, transaction, history, and event semantics |

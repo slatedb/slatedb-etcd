@@ -257,12 +257,36 @@ struct StatusArgs {
     dir: PathBuf,
 }
 
+/// Write the newest checkpoint of a cluster from the object store to a native snapshot file.
+///
+/// It needs no member, so it works after all members lost their data directories. It changes
+/// nothing in the object store.
+#[derive(Parser)]
+#[command(name = "slatedb-etcd export")]
+struct ExportArgs {
+    #[command(flatten)]
+    object: slatedb_etcd::object::Args,
+    /// Cluster identity of the cluster to export.
+    #[arg(long)]
+    cluster_id: String,
+    /// The new file for the snapshot. An existing file stays, and the command fails.
+    #[arg(long)]
+    output: PathBuf,
+}
+
 fn main() -> Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("shared-status")) {
-        let args = StatusArgs::parse_from(std::env::args_os().skip(1));
-        let record = slatedb_etcd::status::member_record(&args.dir)?;
-        println!("{}", serde_json::to_string_pretty(&record)?);
-        return Ok(());
+    let command = std::env::args_os().nth(1);
+    match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("shared-status") => {
+            let args = StatusArgs::parse_from(std::env::args_os().skip(1));
+            let record = slatedb_etcd::status::member_record(&args.dir)?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+            return Ok(());
+        }
+        Some("export") => {
+            return export(ExportArgs::parse_from(std::env::args_os().skip(1)));
+        }
+        _ => {}
     }
     let args = Args::parse();
     tokio::runtime::Builder::new_multi_thread()
@@ -270,6 +294,25 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(run(args))
+}
+
+fn export(args: ExportArgs) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let slatedb_etcd::object::Config::S3(store) = args.object.config()? else {
+        anyhow::bail!("the export needs an S3 store");
+    };
+    let export = slatedb_etcd::state::export::export(&store, &args.cluster_id, &args.output);
+    let exported = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(export)?;
+    println!("{}", serde_json::to_string_pretty(&exported)?);
+    Ok(())
 }
 
 /// Linux derives this from `sched_getaffinity` and the cgroup CPU quota. Two remains the fallback.
