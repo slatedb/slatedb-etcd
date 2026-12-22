@@ -157,6 +157,9 @@ Remove `--restore-snapshot` when restarting the restored cluster. Existing direc
 replaced. A damaged checksum stops restoration before any data directory is created.
 The member pins its applied view and streams the image from it. It creates no checkpoint.
 Writes continue while the stream runs and do not reach the image.
+The image holds every write that the cluster acknowledged before the call. When no quorum confirms
+this within 3 s, the member logs a warning and streams the state that it applied, as etcd does. So
+the last member of a lost majority can still give a backup.
 The server holds a few 64 KiB messages, not the image, so the image has no size limit.
 Restore decodes one row at a time, so one encoded row can have at most 64 MiB.
 The auth row holds all users and roles and is the row that can grow this large.

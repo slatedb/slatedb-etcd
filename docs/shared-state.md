@@ -393,13 +393,15 @@ deletes no checkpoint, so storage grows until a manual cleanup.
 
 A native backup (`Maintenance.Snapshot`) streams the image of one view. It creates no checkpoint.
 
-1. Apply pins the view at the covered index: the base and the overlay segments. It reads the
+1. The member waits up to 3 s for a quorum to confirm its applied index. Without one it goes on
+   with the state that it applied.
+2. Apply pins the view at the covered index: the base and the overlay segments. It reads the
    revision and the membership in memory. It then returns the stream at once.
-2. A task reads the view twice. The first pass counts the rows and checks that each row has at
+3. A task reads the view twice. The first pass counts the rows and checks that each row has at
    most 64 MiB, before the first message. The second pass sends the rows in 64 KiB messages.
-3. The task reads the base through a reader of its own, without the member cache and with the
+4. The task reads the base through a reader of its own, without the member cache and with the
    bounded retries of the member's database. A missing SST ends the stream with Unavailable.
-4. The pinned base keeps its checkpoint in `ViewAck`, so retention keeps it.
+5. The pinned base keeps its checkpoint in `ViewAck`, so retention keeps it.
 
 The image holds the same bytes as the image of the pinned view in memory, plus its digest. It
 leaves out the derived rows and the cluster quota row, and it ends with the padded membership row.
