@@ -5,6 +5,9 @@ use tokio_stream::StreamExt;
 
 /// How often a Defragment asks again while the new leader's writer opens.
 const WRITER_RETRY: Duration = Duration::from_millis(100);
+/// The wait of a native backup for a quorum. After it, the backup holds the state that this
+/// member applied.
+const SNAPSHOT_BARRIER: Duration = Duration::from_secs(3);
 
 impl Service {
     async fn maintenance_call<T, R>(
@@ -145,7 +148,15 @@ impl maintenance_server::Maintenance for Service {
         request: Request<SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
         let credentials = credentials(&request);
-        self.local_barrier().await?;
+        // etcd streams the state of the member and asks no quorum, so the last member of a lost
+        // majority can still give a backup.
+        let barrier = tokio::time::timeout(SNAPSHOT_BARRIER, self.local_barrier()).await;
+        if !matches!(barrier, Ok(Ok(()))) {
+            tracing::warn!(
+                "no quorum confirmed the applied index; the native backup holds the state that \
+                 this member applied"
+            );
+        }
         let (tx, rx) = oneshot::channel();
         self.events
             .send(Event::Authenticated(

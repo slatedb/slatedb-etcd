@@ -1207,6 +1207,64 @@ async fn a_new_shared_cluster_restores_a_snapshot() {
     .await;
 }
 
+/// The last voter of a lost majority still streams a native backup, as etcd does, and a new
+/// cluster starts from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_member_without_a_quorum_gives_a_backup() {
+    within(async {
+        use slatedb_etcd::proto::etcdserverpb::SnapshotRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let peers = addresses(3).await;
+        let mut servers = vec![];
+        for id in 1..=3 {
+            servers.push(
+                Server::start(member_config(dir.path(), id, &peers))
+                    .await
+                    .unwrap(),
+            );
+        }
+        for server in &servers {
+            server.wait_ready(Duration::from_secs(15)).await.unwrap();
+        }
+        let has_row = async |server: &Server| {
+            let range = RangeRequest {
+                key: b"kept".to_vec(),
+                serializable: true,
+                ..Default::default()
+            };
+            let reply = KvClient::new(channel(server).await).range(range).await;
+            reply.is_ok_and(|reply| reply.into_inner().count == 1)
+        };
+        KvClient::new(channel(&servers[0]).await)
+            .put(put("kept", "value"))
+            .await
+            .unwrap();
+        let survivor = servers.pop().unwrap();
+        eventually("the row on the survivor", async || has_row(&survivor).await).await;
+        for server in servers {
+            server.shutdown().await.unwrap();
+        }
+        let mut snapshot = MaintenanceClient::new(channel(&survivor).await)
+            .snapshot(SnapshotRequest {})
+            .await
+            .expect("no backup without a quorum")
+            .into_inner();
+        let mut bytes = Vec::new();
+        while let Some(part) = snapshot.message().await.unwrap() {
+            bytes.extend(part.blob);
+        }
+        survivor.shutdown().await.unwrap();
+        let backup = dir.path().join("snapshot");
+        std::fs::write(&backup, bytes).unwrap();
+        let mut restored = config(&dir.path().join("restored"), Duration::from_secs(1));
+        restored.restore_snapshot = Some(backup);
+        let (restored, _) = start(restored).await;
+        assert!(has_row(&restored).await);
+        restored.shutdown().await.unwrap();
+    })
+    .await;
+}
+
 /// #109: a voter is down a few entries behind when a learner joins. The membership checkpoint
 /// must not wait for the down voter, so the learner installs a snapshot and applies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
