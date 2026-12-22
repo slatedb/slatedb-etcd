@@ -383,6 +383,7 @@ pub struct Server {
     closed: watch::Receiver<usize>,
     client_loops: usize,
     raft_state: watch::Receiver<RaftState>,
+    shared: std::sync::Arc<crate::state::shared::Source>,
     task: Option<JoinHandle<Result<()>>>,
     /// Tests: the switch that holds apply. See `Node::apply_hold`.
     #[cfg(test)]
@@ -654,6 +655,7 @@ impl Server {
         #[cfg(test)]
         let apply_hold = node.apply_hold();
         let raft_state = node.raft_state();
+        let shared = node.shared_source();
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
@@ -661,7 +663,7 @@ impl Server {
             refusals: std::sync::Arc::new(crate::api::Refusals::new(
                 node.metrics.refused_peer_stores.clone(),
             )),
-            shared: node.shared_source(),
+            shared: shared.clone(),
             prober: node.write_prober(),
             replica: config.replica,
             fault_controls: config.fault_controls,
@@ -780,6 +782,7 @@ impl Server {
             closed: closed_count,
             client_loops,
             raft_state,
+            shared,
             task: Some(task),
             #[cfg(test)]
             apply_hold,
@@ -860,6 +863,18 @@ impl Server {
     /// leader work on `RaftState::leader_term`. The sender closes when the member stops.
     pub fn raft_state(&self) -> watch::Receiver<RaftState> {
         self.raft_state.clone()
+    }
+
+    /// The SHA-256 of the snapshot that this cluster was restored from, in hexadecimal. `None` when
+    /// it started empty, or when no checkpoint exists yet.
+    ///
+    /// It reads one object. The answer never changes once it is `Some`. A host can use it to do
+    /// its own work after a restore exactly once: it writes the digest with that work.
+    pub async fn restored_snapshot(&self) -> Result<Option<String>> {
+        if !self.shared.bootstrapped().await? {
+            return Ok(None);
+        }
+        self.shared.restored_snapshot().await
     }
 
     /// Transfer the leadership of this member to the voter `target`, like etcd's Maintenance

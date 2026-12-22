@@ -199,10 +199,20 @@ func TestNativeSnapshotRestore(t *testing.T) {
 	value, err = root.Get(ctx, "restore")
 	require.NoError(t, err)
 	require.Equal(t, "saved", string(value.Kvs[0].Value))
+	_, err = root.Put(ctx, "restore", "later")
+	require.NoError(t, err)
+	stream, err = root.Snapshot(ctx)
+	require.NoError(t, err)
+	later, err := io.ReadAll(stream)
+	stream.Close()
+	require.NoError(t, err)
+	another := filepath.Join(t.TempDir(), "another.snapshot")
+	require.NoError(t, os.WriteFile(another, later, 0600))
 	// A running member locks its Raft log. A restore opens that log first, so the member stops.
 	restored.stop(1)
 	for _, test := range []struct{ name, path, dir, errorText string }{
-		{"existing-directory", file, filepath.Join(restored.root, "node-1"), "empty data directory"},
+		// A member with data keeps the flag only for the snapshot that its cluster came from.
+		{"existing-directory", another, filepath.Join(restored.root, "node-1"), "empty data directory"},
 		{"bad-checksum", filepath.Join(t.TempDir(), "bad.snapshot"), filepath.Join(t.TempDir(), "fresh"), "checksum mismatch"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
