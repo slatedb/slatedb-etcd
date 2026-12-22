@@ -155,6 +155,10 @@ let objects = slatedb_etcd::object::Config::S3Client { s3, store: store.clone() 
 ```
 
 The member sends every request through that client and uses `s3` for its namespace and binding.
+Share a client only when the host and the member use the same Tokio runtime. The runtime that opens
+a connection also drives it. So when the member has a runtime of its own (`ServerConfig::runtime`),
+a blocked host runtime stalls the member's requests, and a request of the host can fail when the
+member's runtime ends. In that case, give the member its own client.
 
 Start all initial members before waiting for readiness.
 A three-voter group needs two available voters.

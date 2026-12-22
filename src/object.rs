@@ -24,9 +24,11 @@ pub enum Config {
     /// A client that `S3::store` makes, with the default `Pool`.
     S3(S3),
     /// The S3 layout on a client that the host made, for example with `S3::store_with` and a
-    /// pool of its own. The host can share the client with its own requests, so the process has
-    /// one pool of connections. The member uses `S3` for its namespace and its binding, and
-    /// sends every request through `store`, so `store` must reach the bucket that `S3` names.
+    /// pool of its own. A host on the same Tokio runtime can share the client with its own
+    /// requests, so the process has one pool of connections. With separate runtimes, use separate
+    /// clients: a connection stalls or ends with the runtime that opened it.
+    /// The member uses `S3` for its namespace and its binding, and sends every request through
+    /// `store`, so `store` must reach the bucket that `S3` names.
     S3Client { s3: S3, store: Arc<dyn ObjectStore> },
     #[cfg(test)]
     Test(Arc<dyn ObjectStore>, String),
