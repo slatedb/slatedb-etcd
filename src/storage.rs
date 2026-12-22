@@ -5,12 +5,14 @@ use anyhow::{ensure, Context, Result};
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use raft_engine::{
-    Command as EngineCommand, Config, Engine, LogBatch, MessageExt, ProstCodec, ReadableSize,
+    Command as EngineCommand, Config, LogBatch, MessageExt, ProstCodec, ReadableSize,
 };
 use serde::Serialize;
 
 mod checkpoint;
 pub use checkpoint::PreparedCheckpoint;
+mod engine;
+use engine::LogEngine;
 mod filesystem;
 use filesystem::LogFileSystem;
 
@@ -31,7 +33,7 @@ impl MessageExt<ProstCodec> for EntryCodec {
 
 /// Stores Raft metadata, log entries, and a full recovery snapshot on local disk.
 pub struct RaftStorage {
-    engine: Arc<Engine<LogFileSystem>>,
+    engine: Arc<LogEngine>,
     pub(crate) wal_metrics: crate::metrics::Wal,
     hard_state: HardState,
     snapshot: Snapshot,
@@ -83,7 +85,7 @@ fn identity_record(
 /// Reads durable log entries outside the log worker. Shared-mode rebase replays them.
 #[derive(Clone)]
 pub struct LogReader {
-    engine: Arc<Engine<LogFileSystem>>,
+    engine: Arc<LogEngine>,
 }
 
 impl LogReader {
@@ -148,7 +150,7 @@ impl RaftStorage {
             enable_log_recycle: false,
             ..Config::default()
         };
-        let engine = Engine::open(config)?;
+        let engine = raft_engine::Engine::open(config)?;
         let stored = engine
             .get(GROUP, IDENTITY)
             .context("the log has no identity")?;
@@ -203,7 +205,7 @@ impl RaftStorage {
             ..Config::default()
         };
         let wal_metrics = crate::metrics::Wal::new()?;
-        let engine = Arc::new(Engine::open_with_file_system(
+        let engine = Arc::new(LogEngine::open(
             config,
             std::sync::Arc::new(LogFileSystem(wal_metrics.clone())),
         )?);

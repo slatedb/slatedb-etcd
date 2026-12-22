@@ -33,6 +33,9 @@ impl Handle for LogHandle {
     fn sync(&self) -> io::Result<()> {
         let started = SystemTime::now();
         let start = Instant::now();
+        #[cfg(test)]
+        let result = failing::sync().and_then(|()| self.sync_file());
+        #[cfg(not(test))]
         let result = self.sync_file();
         let took = start.elapsed();
         self.metrics.fsync.observe(took.as_secs_f64());
@@ -173,6 +176,46 @@ impl WriteExt for LogWriter {
             at += written;
         }
         Ok(())
+    }
+}
+
+/// Log file syncs that fail, for the tests of one thread.
+#[cfg(test)]
+pub(super) mod failing {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static FAILED: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// While this lives, each sync that this thread asks for fails with EIO.
+    pub(in crate::storage) struct FailSyncs(());
+
+    impl FailSyncs {
+        pub(in crate::storage) fn begin() -> Self {
+            FAILED.set(Some(0));
+            Self(())
+        }
+
+        /// The syncs that failed so far.
+        pub(in crate::storage) fn failed(&self) -> usize {
+            FAILED.get().unwrap()
+        }
+    }
+
+    impl Drop for FailSyncs {
+        fn drop(&mut self) {
+            FAILED.set(None);
+        }
+    }
+
+    pub(super) fn sync() -> io::Result<()> {
+        let Some(failed) = FAILED.get() else {
+            return Ok(());
+        };
+        FAILED.set(Some(failed + 1));
+        Err(io::Error::from_raw_os_error(libc::EIO))
     }
 }
 

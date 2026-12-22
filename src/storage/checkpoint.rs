@@ -2,7 +2,7 @@
 
 mod encoding;
 
-use super::{Engine, LogBatch, LogFileSystem, ProstCodec, Snapshot, GROUP, SNAPSHOT};
+use super::{LogBatch, LogEngine, ProstCodec, Snapshot, GROUP, SNAPSHOT};
 use anyhow::{ensure, Context, Result};
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -132,7 +132,7 @@ fn staged_name(name: &str) -> bool {
 
 pub(super) fn load(
     dir: &Path,
-    engine: &Engine<LogFileSystem>,
+    engine: &LogEngine,
     snapshot: &mut Snapshot,
 ) -> Result<Option<FileId>> {
     if let Some(reference) = engine.get(GROUP, REFERENCE) {
