@@ -815,6 +815,8 @@ The plaintext local mode retains trusted diagnostics. It is not a hostile multi-
 
 Status and serializable member lists read local applied metadata during quorum loss.
 HashKV and linearizable member lists use a ReadIndex barrier.
+HashKV, Hash, and `/debug/value` read a pinned view of the applied state outside the apply worker.
+One hash runs at a time, and it stops when its client leaves.
 HashKV follows etcd revision encoding, compaction filtering, and retained compaction hash semantics.
 Databases from older binaries without Watch journals or HashKV revision records are unsupported.
 Quota checks use logical stored bytes. Replicated alarms stop writes until an administrator clears

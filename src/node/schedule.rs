@@ -394,6 +394,7 @@ impl Node {
                 };
                 let _ = response.send(result);
             }
+            Output::Detached(installed) => drop(installed),
             Output::Read { response, outcome } => response.kv(outcome)?,
             Output::Linear { id, outcome } => self.reads.finish(id, outcome)?,
             // Raft took the ConfState of a snapshot that it accepted above the adopted base.

@@ -276,6 +276,9 @@ pub(super) enum Output {
         value: std::result::Result<Value, ApiError>,
         require_leader: bool,
     },
+    /// A read runs outside the worker. It replies after the node drops this sender. The node
+    /// then has the state of each earlier job, so no later read of the client is older.
+    Detached(tokio::sync::oneshot::Sender<()>),
     /// A test worker returns its checkpoint result inline to keep schedules deterministic.
     Checkpoint(Option<Built>),
 }
@@ -300,12 +303,62 @@ pub(super) struct Completion {
     pub early: bool,
 }
 
+/// Reads of a pinned view that run outside the worker, so that a long scan or a store outage
+/// does not hold up apply.
+pub(super) struct DetachedReads {
+    tasks: tokio::task::JoinSet<()>,
+    /// One hash scans at a time.
+    hash: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for DetachedReads {
+    fn default() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            hash: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+impl DetachedReads {
+    /// Run `read` in a task and send its result. The read stops when the client leaves.
+    fn start(
+        &mut self,
+        mut response: Response,
+        read: impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static,
+    ) -> Output {
+        while self.tasks.try_join_next().is_some() {}
+        if self.tasks.len() >= MAX_QUERIES {
+            return Output::Query {
+                response,
+                value: Err(ApiError {
+                    error: "too many queued state reads".to_owned(),
+                    leader_id: 0,
+                }),
+                require_leader: false,
+            };
+        }
+        let (sender, installed) = tokio::sync::oneshot::channel();
+        self.tasks.spawn(async move {
+            let value = tokio::select! {
+                value = read => value,
+                () = response.closed() => return,
+            };
+            let _ = installed.await;
+            let _ = response.send(value);
+        });
+        Output::Detached(sender)
+    }
+}
+
 struct Executor {
     state: StateMachine,
     events: mpsc::Sender<Event>,
     snapshot_task: Option<tokio::task::JoinHandle<()>>,
     /// Read outside the worker, so that a store outage does not hold up apply.
     physical_size: std::sync::Arc<crate::state::PhysicalSize>,
+    detached: DetachedReads,
+    /// Tests: build checkpoints and run detached reads inside the job.
     inline_checkpoints: bool,
     /// Shared mode: the durable log that a rebase replays.
     log: Option<crate::storage::LogReader>,
@@ -350,6 +403,61 @@ impl Executor {
             let value = serde_json::to_value(outcome).expect("a Status reply is valid JSON");
             let _ = response.send(Ok(value));
         });
+    }
+
+    /// Hash the applied state outside the worker.
+    async fn reply_hash(
+        &mut self,
+        command: crate::maintenance::Command,
+        header: Header,
+        response: Response,
+    ) -> Output {
+        let (view, turn) = (self.state.hash_view(), self.detached.hash.clone());
+        let read = async move {
+            let _turn = turn.acquire_owned().await;
+            let mut outcome = view.read(&command).await.unwrap_or_else(failed_read);
+            fill_value_header(header, &mut outcome)
+                .and_then(|()| Ok(serde_json::to_value(outcome)?))
+                .map_err(|error| ApiError {
+                    error: error.to_string(),
+                    leader_id: 0,
+                })
+        };
+        self.detach(response, read).await
+    }
+
+    /// Read the diagnostic value of `key` outside the worker.
+    async fn reply_local(&mut self, key: String, response: Response) -> Output {
+        let (view, applied) = (self.state.diagnostic_view(), self.state.applied);
+        let read = async move {
+            // A storage error of this diagnostic read fails only its request.
+            match crate::state::read_value(&view, &key).await {
+                Ok(value) => Ok(json!({"value": value, "applied_index": applied})),
+                Err(error) => {
+                    tracing::warn!(%error, "a local value read failed");
+                    Err(ApiError {
+                        error: crate::mvcc::KvError::read_failure(error).message,
+                        leader_id: 0,
+                    })
+                }
+            }
+        };
+        self.detach(response, read).await
+    }
+
+    async fn detach(
+        &mut self,
+        response: Response,
+        read: impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static,
+    ) -> Output {
+        if self.inline_checkpoints {
+            return Output::Query {
+                response,
+                value: Box::pin(read).await,
+                require_leader: false,
+            };
+        }
+        self.detached.start(response, read)
     }
 
     /// Rebuild the state from the newest checkpoint at or below `applied`, and replay the local
@@ -478,6 +586,11 @@ impl Executor {
                 }
             },
             Job::Query(query) => match query {
+                Query::Maintenance(command, credentials, _, response)
+                    if command.is_hash() && self.state.auth.admin(&credentials).is_ok() =>
+                {
+                    self.reply_hash(command, work.header, response).await
+                }
                 Query::Maintenance(command, credentials, status, response) => {
                     let result = self
                         .state
@@ -490,10 +603,7 @@ impl Executor {
                         Err(error)
                             if !matches!(command, crate::maintenance::Command::Defragment) =>
                         {
-                            tracing::warn!(%error, "a maintenance read failed");
-                            crate::mvcc::Outcome {
-                                result: Err(crate::mvcc::KvError::read_failure(error)),
-                            }
+                            failed_read(error)
                         }
                         Err(error) => return Err(error),
                     };
@@ -536,25 +646,7 @@ impl Executor {
                 Query::Linear(..) | Query::Read(..) => {
                     anyhow::bail!("read reached the apply worker")
                 }
-                Query::Local(key, response) => {
-                    // A storage error of this diagnostic read fails only its request.
-                    let value = match self.state.local_value(&key).await {
-                        Ok(value) => Ok(json!({"value": value,
-                            "applied_index": self.state.applied})),
-                        Err(error) => {
-                            tracing::warn!(%error, "a local value read failed");
-                            Err(ApiError {
-                                error: crate::mvcc::KvError::read_failure(error).message,
-                                leader_id: 0,
-                            })
-                        }
-                    };
-                    Output::Query {
-                        response,
-                        value,
-                        require_leader: false,
-                    }
-                }
+                Query::Local(key, response) => self.reply_local(key, response).await,
             },
             Job::Checkpoint { delay, dir } => {
                 // The node decides if the error stops it. See `Node::checkpoint_built`.
@@ -685,6 +777,7 @@ impl Worker {
             events,
             snapshot_task: None,
             physical_size: Default::default(),
+            detached: Default::default(),
             inline_checkpoints: manual,
             log,
             signals,
@@ -722,6 +815,7 @@ impl Worker {
                 task.abort();
                 let _ = task.await;
             }
+            executor.detached.tasks.shutdown().await;
             executor.state.close().await
         };
         #[cfg(feature = "write-profile")]
@@ -1049,6 +1143,14 @@ pub(super) async fn recover(
         apply_entries(state, entries, header).await?;
     }
     Ok(())
+}
+
+/// The reply of a maintenance read that a storage error ended.
+fn failed_read(error: anyhow::Error) -> Outcome<Value> {
+    tracing::warn!(%error, "a maintenance read failed");
+    Outcome {
+        result: Err(crate::mvcc::KvError::read_failure(error)),
+    }
 }
 
 fn fill_value_header(header: Header, outcome: &mut Outcome<Value>) -> Result<()> {

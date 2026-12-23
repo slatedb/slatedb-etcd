@@ -28,7 +28,7 @@ impl StateMachine {
                         // read leaves the entry unapplied.
                         let value = match overlay.get(key) {
                             Some(value) => value.clone(),
-                            None => self.read_value(key).await?,
+                            None => self.local_value(key).await?,
                         };
                         values.push(value);
                     }
@@ -43,25 +43,30 @@ impl StateMachine {
     }
 
     pub async fn local_value(&self, key: &str) -> Result<Option<String>> {
-        self.read_value(key).await
+        read_value(self.applied_state(), key).await
     }
 
-    /// Read the diagnostic value of `key`. A storage error keeps its class, and a value that
-    /// is not UTF-8 is corrupt stored data.
-    async fn read_value(&self, key: &str) -> Result<Option<String>> {
-        let value = self
-            .applied_state()
-            .get(&data_key(key))
-            .await
-            .map_err(crate::storage_fault::read)?;
-        value
-            .map(|value| {
-                String::from_utf8(value.to_vec()).map_err(|error| {
-                    crate::storage_fault::stored(format!(
-                        "the diagnostic value of {key:?} is not UTF-8: {error}"
-                    ))
-                })
-            })
-            .transpose()
+    /// The pinned state for a diagnostic read outside the apply worker.
+    pub(crate) fn diagnostic_view(&self) -> StateView {
+        let deadline = std::time::Instant::now() + self.shared.pin_max;
+        self.pinned_state().until(Some(deadline))
     }
+}
+
+/// Read the diagnostic value of `key`. A storage error keeps its class, and a value that is not
+/// UTF-8 is corrupt stored data.
+pub(crate) async fn read_value(state: &impl StateRead, key: &str) -> Result<Option<String>> {
+    let value = state
+        .get(&data_key(key))
+        .await
+        .map_err(crate::storage_fault::read)?;
+    value
+        .map(|value| {
+            String::from_utf8(value.to_vec()).map_err(|error| {
+                crate::storage_fault::stored(format!(
+                    "the diagnostic value of {key:?} is not UTF-8: {error}"
+                ))
+            })
+        })
+        .transpose()
 }
