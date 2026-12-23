@@ -290,9 +290,9 @@ impl Writer {
                 failed.abort();
             }
         }
-        // An aborted task or close may not have stopped its writer's collector. After this, no
-        // collector of this member lists or deletes.
-        self.health.stop_collectors();
+        // An aborted task or close leaves its writer open: SlateDB's tasks and the collector would
+        // run on. After this, no writer of this member sends a request.
+        self.health.stop_writers();
     }
 
     /// Request the publication for a manual checkpoint through `index` once apply reaches it.

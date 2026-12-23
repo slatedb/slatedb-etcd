@@ -32,6 +32,9 @@ pub(crate) struct FaultStore {
     /// Lists of the compacted SSTs and deletes in the shared database, as each starts: the
     /// requests of a garbage collector.
     pub collected: Arc<std::sync::atomic::AtomicUsize>,
+    /// Reads, puts, and lists in the shared database, as each starts. An open writer polls its
+    /// manifest, so its tasks add to it all the time.
+    pub state_requests: Arc<std::sync::atomic::AtomicUsize>,
     /// True in `HOLD_COMPACTED_LIST`.
     list_held: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -140,6 +143,7 @@ impl FaultStore {
             wal_held: Arc::new(tokio::sync::watch::channel(false).0),
             wal_in_flight: Default::default(),
             collected: Default::default(),
+            state_requests: Default::default(),
             list_held: Arc::new(tokio::sync::watch::channel(false).0),
         }
     }
@@ -152,6 +156,11 @@ impl FaultStore {
     /// The requests of a garbage collector so far. See `collected`.
     pub fn collected(&self) -> usize {
         self.collected.load(Ordering::SeqCst)
+    }
+
+    fn count(&self, path: &Path) {
+        let one = usize::from(state(path));
+        self.state_requests.fetch_add(one, Ordering::SeqCst);
     }
 
     /// Write the put that `DETACH_STATE_PUT` kept.
@@ -249,6 +258,7 @@ impl ObjectStore for FaultStore {
         options: PutOptions,
     ) -> Result<PutResult> {
         self.written.lock().unwrap().insert(path.to_string());
+        self.count(path);
         if self.mode.load(Ordering::SeqCst) == HOLD_WAL_PUT
             && path.as_ref().contains("shared/state/wal/")
         {
@@ -359,6 +369,7 @@ impl ObjectStore for FaultStore {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
+        self.count(path);
         self.read.lock().unwrap().insert(path.to_string());
         self.lag(path).await;
         if wal_sst(path) {
@@ -501,6 +512,9 @@ impl ObjectStore for FaultStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        if let Some(prefix) = prefix {
+            self.count(prefix);
+        }
         if self.outage(prefix) {
             return Box::pin(futures::stream::once(async { Err(outage()) }));
         }

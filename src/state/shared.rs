@@ -25,6 +25,7 @@ use crate::object::{cluster_claim, retired};
 
 mod adopt;
 pub(crate) mod collector;
+pub(crate) mod gated;
 mod restore;
 mod writer_db;
 pub(crate) use writer_db::WriterDb;
@@ -380,7 +381,11 @@ impl Source {
     pub async fn open_writer(&self) -> Result<Db> {
         let mut settings = slatedb_settings();
         settings.garbage_collector_options = None;
-        self.build_writer(settings, None).await
+        let (db, open) = self
+            .build_writer(settings, None, gated::Stop::default())
+            .await?;
+        open.keep();
+        Ok(db)
     }
 
     /// Open the writer of a leader with `clock` as its SlateDB clock. See
@@ -389,7 +394,7 @@ impl Source {
     pub(crate) async fn open_writer_on(
         &self,
         clock: Arc<dyn slatedb_common::clock::SystemClock>,
-        owner: collector::GcStop,
+        owner: gated::Stop,
     ) -> Result<WriterDb> {
         let mut settings = leader_writer_settings();
         #[allow(unused_mut)]
@@ -399,7 +404,9 @@ impl Source {
             options = Some(test);
         }
         settings.garbage_collector_options = None;
-        let db = self.build_writer(settings, Some(clock.clone())).await?;
+        let (db, open) = self
+            .build_writer(settings, Some(clock.clone()), owner.clone())
+            .await?;
         // No await from the build to here: a dropped open leaves either no `Db` or a
         // `WriterDb`, whose drop stops the collector.
         let collector = options.map(|options| {
@@ -413,14 +420,18 @@ impl Source {
                 db.subscribe(),
             )
         });
-        Ok(WriterDb::new(db, collector))
+        Ok(WriterDb::new(db, open, collector))
     }
 
+    /// Build a writer `Db`. SlateDB starts tasks before the open ends, so an open that fails or is
+    /// dropped cuts them off from the store, and they end. So do a drop of the returned guard and
+    /// a stop of `owner`.
     async fn build_writer(
         &self,
         settings: Settings,
         clock: Option<Arc<dyn slatedb_common::clock::SystemClock>>,
-    ) -> Result<Db> {
+        owner: gated::Stop,
+    ) -> Result<(Db, gated::StopOnDrop)> {
         #[cfg(test)]
         if let Some(error) = self.fail_writer.lock().unwrap().take() {
             return Err(error);
@@ -450,7 +461,13 @@ impl Source {
             settings.l0_max_ssts = 256;
             settings.l0_max_ssts_per_key = 256;
         }
-        let mut builder = Db::builder(self.state(), self.store.clone())
+        let stops = gated::Stops {
+            own: gated::Stop::default(),
+            owner,
+        };
+        let open = gated::StopOnDrop::new(stops.own.clone());
+        let store = gated::Gated::new(self.store.clone(), stops, "the shared writer stopped");
+        let mut builder = Db::builder(self.state(), store)
             .with_db_cache(self.cache.clone(), 0)
             .with_settings(settings)
             .with_block_cache_policy(block_cache_policy())
@@ -458,7 +475,7 @@ impl Source {
         if let Some(clock) = clock {
             builder = builder.with_system_clock(clock);
         }
-        Ok(builder.build().await?)
+        Ok((builder.build().await?, open))
     }
 
     /// Return true after the first checkpoint was published.
