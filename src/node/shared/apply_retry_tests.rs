@@ -992,6 +992,122 @@ async fn a_status_in_an_outage_does_not_block_apply() {
     worker.shutdown().await.unwrap();
 }
 
+/// HashKV, Hash, and the diagnostic read of a value do not hold up the entries behind them. Each
+/// one replies with the state before those entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hash_on_a_slow_store_does_not_block_apply() {
+    use crate::maintenance::Command;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut twin = cold(Arc::new(InMemory::new())).await;
+    let expected = hash(&mut twin).await;
+    twin.close().await.unwrap();
+    let state = cold(faults.clone()).await;
+    let (events, _events) = mpsc::channel(8);
+    let mut worker = Worker::start(state, events, false, None);
+    let entry = Entry {
+        index: 5,
+        term: 1,
+        data: RaftCommand::Etcd {
+            id: "5".into(),
+            origin: 1,
+            etcd: put("new"),
+        }
+        .encode()
+        .unwrap(),
+        ..Default::default()
+    };
+    // Each read of the store takes this long, and the entry reads nothing from the store.
+    faults.set_delay(Duration::from_secs(2));
+    faults.set(crate::object::faults::DELAY_SHARED);
+    let mut replies = vec![];
+    for command in [Command::Hash(0), Command::HashAll] {
+        let (response, reply) = tokio::sync::oneshot::channel();
+        let query = Query::Maintenance(command, Default::default(), Default::default(), response);
+        submit(&worker, Job::Query(query));
+        replies.push(reply);
+    }
+    let (response, mut local) = tokio::sync::oneshot::channel();
+    submit(&worker, Job::Query(Query::Local("absent".into(), response)));
+    submit(&worker, Job::Entries(vec![entry]));
+    // Keep the outputs, so that a reply of the worker is not lost here.
+    let mut outputs = vec![];
+    loop {
+        let completion = worker.next().await.unwrap();
+        if completion.applied == 5 {
+            break;
+        }
+        outputs.push(completion.output);
+    }
+    let detached = |output: &Output| matches!(output, Output::Detached(_));
+    assert!(outputs.iter().all(detached), "the worker ran a read");
+    drop(outputs);
+    let pending = Err(tokio::sync::oneshot::error::TryRecvError::Empty);
+    for reply in replies.iter_mut().chain([&mut local]) {
+        assert_eq!(reply.try_recv().map(drop), pending, "a read ended first");
+    }
+    faults.set(0);
+    let mut hashes = vec![];
+    for reply in replies {
+        let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
+        let value = reply.expect("no hash reply").unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<Value> = serde_json::from_value(value).unwrap();
+        hashes.push(outcome.result.unwrap());
+    }
+    for field in ["hash", "hash_revision", "compact_revision"] {
+        assert_eq!(hashes[0][field], expected[field], "{field}");
+    }
+    for value in &hashes {
+        assert_eq!(value["header"]["revision"], expected["header"]["revision"]);
+        assert_eq!(value["header"]["member_id"], HEADER.member);
+    }
+    let local = local.await.unwrap().unwrap();
+    assert_eq!(local["applied_index"], 4);
+    worker.shutdown().await.unwrap();
+}
+
+/// A detached read ends when its client leaves, replies after the node has the earlier states,
+/// and counts against a limit.
+#[tokio::test]
+async fn detached_reads_end_with_their_client_and_are_bounded() {
+    let mut reads = DetachedReads::default();
+    let held = Arc::new(());
+    let mut clients = vec![];
+    for _ in 0..MAX_QUERIES {
+        let (response, reply) = tokio::sync::oneshot::channel();
+        let held = held.clone();
+        let output = reads.start(response, async move {
+            std::future::pending::<()>().await;
+            drop(held);
+            Ok(Value::Null)
+        });
+        assert!(matches!(output, Output::Detached(_)));
+        clients.push(reply);
+    }
+    let (response, _reply) = tokio::sync::oneshot::channel();
+    let Output::Query { value, .. } = reads.start(response, async { Ok(Value::Null) }) else {
+        panic!("a read passed the limit");
+    };
+    assert!(value.unwrap_err().error.contains("too many"));
+    drop(clients);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&held) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a read goes on without its client");
+
+    let (response, mut reply) = tokio::sync::oneshot::channel();
+    let output = reads.start(response, async { Ok(json!(1)) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        reply.try_recv().is_err(),
+        "the reply came before the states"
+    );
+    drop(output);
+    assert_eq!(reply.await.unwrap().unwrap(), 1);
+}
+
 /// A manifest read that takes longer than a Status waits goes on, so a later Status has the size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_store_gives_its_size_to_a_later_status() {

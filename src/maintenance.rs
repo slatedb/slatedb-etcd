@@ -16,6 +16,13 @@ pub enum Command {
     Downgrade(DowngradeRequest),
 }
 
+impl Command {
+    /// The command scans the state for a hash. See `HashView`.
+    pub(crate) fn is_hash(&self) -> bool {
+        matches!(self, Self::Hash(_) | Self::HashAll)
+    }
+}
+
 pub fn has_put(request: &RequestOp) -> bool {
     use request_op::Request as Op;
     match &request.request {

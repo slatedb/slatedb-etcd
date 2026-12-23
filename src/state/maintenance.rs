@@ -51,20 +51,9 @@ impl StateMachine {
                 status.errors = self.alarms.iter().map(alarm_text).collect();
                 Ok(serde_json::to_value(status)?)
             }
-            Command::Hash(revision) => self.hash_kv(*revision).await,
-            Command::HashAll => {
-                let _timer = self.metrics.hash.start_timer();
-                let mut hash = 0;
-                let mut rows = self
-                    .applied_state()
-                    .scan_under(b"etcd/", &Default::default())
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    hash = crc32c::crc32c_append(hash, &row.key);
-                    hash = crc32c::crc32c_append(hash, &row.value);
-                }
-                Ok(json!({"header": mvcc::header(self.revision), "hash": hash}))
-            }
+            // The node runs these two outside the apply worker. See `HashView`.
+            Command::Hash(revision) => self.hash_view().hash_kv(*revision).await,
+            Command::HashAll => Ok(self.hash_view().hash_all().await?),
             // The shared database belongs to the leader writer. The node runs Defragment there.
             Command::Defragment => Err(KvError::new(
                 Code::Unimplemented,
@@ -158,11 +147,27 @@ impl StateMachine {
         Ok(Outcome { result })
     }
 
-    pub(super) async fn hash_cache(&self) -> Result<Vec<Value>> {
-        match self.applied_state().get(b"etcd/hash-cache").await? {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            None => Ok(vec![]),
+    /// Pin the applied state for a hash. The read must end within the pin limit, which starts
+    /// now.
+    pub(crate) fn hash_view(&self) -> HashView {
+        let deadline = std::time::Instant::now() + self.shared.pin_max;
+        HashView {
+            metrics: self.metrics.clone(),
+            state: self.pinned_state().until(Some(deadline)),
+            revision: self.revision,
+            compact_revision: self.compact_revision,
+            compacting: self.compaction.is_some(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hash_cache(&self) -> Result<Vec<Value>> {
+        self.hash_view().hash_cache().await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hash_kv(&self, revision: i64) -> std::result::Result<Value, KvError> {
+        self.hash_view().hash_kv(revision).await
     }
 
     pub(crate) async fn manifest_size(admin: &slatedb::admin::Admin) -> Result<u64> {
@@ -175,8 +180,49 @@ impl StateMachine {
             .map(|v| v.sst.estimate_size())
             .sum())
     }
+}
 
-    pub(super) async fn hash_kv(&self, revision: i64) -> std::result::Result<Value, KvError> {
+/// The state of one applied boundary, for HashKV and Hash. A hash scans many rows, so it runs
+/// on this view and not on the apply worker.
+pub(crate) struct HashView {
+    metrics: Arc<crate::metrics::StateMeters>,
+    state: StateView,
+    revision: i64,
+    compact_revision: i64,
+    /// A physical compaction pass is pending.
+    compacting: bool,
+}
+
+impl HashView {
+    /// The result of `command`, which is a hash.
+    pub(crate) async fn read(&self, command: &Command) -> Result<Outcome<Value>> {
+        let result = match command {
+            Command::Hash(revision) => self.hash_kv(*revision).await,
+            Command::HashAll => Ok(self.hash_all().await?),
+            _ => anyhow::bail!("this maintenance command is not a hash"),
+        };
+        Ok(Outcome { result })
+    }
+
+    async fn hash_all(&self) -> Result<Value> {
+        let _timer = self.metrics.hash.start_timer();
+        let mut hash = 0;
+        let mut rows = self.state.scan_under(b"etcd/", &Default::default()).await?;
+        while let Some(row) = rows.next().await? {
+            hash = crc32c::crc32c_append(hash, &row.key);
+            hash = crc32c::crc32c_append(hash, &row.value);
+        }
+        Ok(json!({"header": mvcc::header(self.revision), "hash": hash}))
+    }
+
+    async fn hash_cache(&self) -> Result<Vec<Value>> {
+        match self.state.get(b"etcd/hash-cache").await? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(vec![]),
+        }
+    }
+
+    async fn hash_kv(&self, revision: i64) -> std::result::Result<Value, KvError> {
         let _timer = self.metrics.hash_rev.start_timer();
         if revision > 0 {
             for mut cached in self.hash_cache().await.map_err(KvError::storage)? {
@@ -205,11 +251,11 @@ impl StateMachine {
         }
         let compact = self.compact_revision;
         // A pending physical pass leaves rows that it removes later. Hash the rows that remain.
-        let pending = self.compaction.is_some();
+        let pending = self.compacting;
         let mut latest = std::collections::HashMap::new();
         let mut survivors = std::collections::HashMap::new();
         if compact >= 0 {
-            let mut scan = hash_rows(self.applied_state(), revision).await?;
+            let mut scan = hash_rows(&self.state, revision).await?;
             while let Some(row) = scan.next().await.map_err(KvError::storage)? {
                 let user_key = hash_record_key(&row.value).map_err(KvError::storage)?;
                 let main = hash_main(&row.key)?;
@@ -248,7 +294,7 @@ impl StateMachine {
         let mut hash = crc32c::crc32c(b"key");
         // etcd includes obsolete records when the retention set is empty.
         let mut empty_hash = Some(hash).filter(|_| self.compact_revision >= 0);
-        let mut rows = hash_rows(self.applied_state(), revision).await?;
+        let mut rows = hash_rows(&self.state, revision).await?;
         while let Some(row) = rows.next().await.map_err(KvError::storage)? {
             // A short record key is corrupt data. It fails this request and keeps the member.
             let main = hash_main(&row.key)?;

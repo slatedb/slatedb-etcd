@@ -49,6 +49,7 @@ mod key_index_tests;
 #[cfg(test)]
 mod lease_index_tests;
 pub(crate) mod maintenance;
+pub(crate) use diagnostic::read_value;
 pub(crate) use maintenance::PhysicalSize;
 #[cfg(test)]
 mod quota_tests;

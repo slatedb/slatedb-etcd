@@ -59,6 +59,7 @@ async fn reference_compaction(state: &mut StateMachine, request: &CompactionRequ
     }
     // The upstream apply path hashes the rows that the deletion batch retains.
     let hash = state
+        .hash_view()
         .hash_retained(
             request.revision,
             |row| batch.get(row).is_none(),

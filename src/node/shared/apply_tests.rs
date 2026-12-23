@@ -391,6 +391,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         events,
         snapshot_task: None,
         physical_size: Default::default(),
+        detached: Default::default(),
         inline_checkpoints: true,
         log: Some(storage.reader()),
         signals,
