@@ -93,7 +93,9 @@ pub(crate) async fn drive<C: Future>(
     let wakes = Arc::new(TurnWaker::default());
     let waker = Waker::from(wakes.clone());
     let mut streams = FuturesUnordered::new();
-    tokio::pin!(connection);
+    // Dropped as soon as it completes. h2 returns a failed write without a word to its streams:
+    // only the drop of the connection ends them, and closes the socket for the peer.
+    let mut connection = Box::pin(connection);
     let output = std::future::poll_fn(|cx| {
         wakes.task.register(cx.waker());
         wakes.state.store(POLLING, Ordering::Release);
@@ -128,6 +130,7 @@ pub(crate) async fn drive<C: Future>(
         }
     })
     .await;
+    drop(connection);
     // hyper can still own a stream after the connection future returns. The connection no
     // longer writes, so nothing is held from here.
     receiver.close();
@@ -143,8 +146,9 @@ mod tests {
     use super::super::coalesce::Coalesce;
     use super::*;
     use hyper::rt::Executor;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
-    use tokio::io::AsyncWrite;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     /// Records each write that reaches the socket.
     #[derive(Clone, Default)]
@@ -238,6 +242,121 @@ mod tests {
     #[tokio::test]
     async fn held_bytes_leave_at_the_end_of_the_turn_without_a_reply() {
         assert_eq!(writes_after_one_turn(false).await, vec![b"ack".to_vec()]);
+    }
+
+    /// A transport whose writes fail once `failed` is set, as with macOS's ENOBUFS. Its reads
+    /// go on.
+    struct Failing {
+        inner: tokio::io::DuplexStream,
+        failed: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.failed.load(Ordering::Relaxed) {
+                return Poll::Ready(Err(std::io::Error::other("no buffer space")));
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A long reply is open and waits for its next message when a write fails. The connection
+    /// ends, and with it the reply on both sides.
+    async fn a_failed_write_ends_an_open_reply(wrapped: bool) {
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let failed = Arc::new(AtomicBool::new(false));
+        let (messages, body) = mpsc::unbounded_channel::<std::io::Result<bytes::Bytes>>();
+        let body = Arc::new(Mutex::new(Some(body)));
+        let service = hyper::service::service_fn(move |_: hyper::Request<_>| {
+            let mut body = body.lock().unwrap().take().expect("one request");
+            let stream = futures::stream::poll_fn(move |cx| body.poll_recv(cx));
+            async move {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                    axum::body::Body::from_stream(stream),
+                ))
+            }
+        });
+        let (local, receiver) = executor();
+        let builder = super::super::connection_builder(local);
+        let turn = Arc::new(Turn::default());
+        let transport = Failing {
+            inner: server,
+            failed: failed.clone(),
+        };
+        let driver = {
+            let turn = turn.clone();
+            tokio::spawn(async move {
+                let connection = builder.serve_connection_with_upgrades(
+                    TokioIo::new(Coalesce::new(transport, turn.clone())),
+                    service,
+                );
+                if wrapped {
+                    let (_closing, closing) = tokio::sync::watch::channel(false);
+                    let connection = super::super::graceful(connection, closing);
+                    drive(connection, receiver, turn).await.is_err()
+                } else {
+                    drive(connection, receiver, turn).await.is_err()
+                }
+            })
+        };
+
+        let (mut requests, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let request = hyper::Request::new(axum::body::Body::empty());
+        let reply = requests.send_request(request).await.unwrap().into_body();
+        let mut reply = axum::body::Body::new(reply).into_data_stream();
+        messages.send(Ok("first".into())).unwrap();
+        assert_eq!(reply.next().await.unwrap().unwrap(), "first");
+
+        failed.store(true, Ordering::Relaxed);
+        messages.send(Ok("second".into())).unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        let end = tokio::time::timeout(limit, reply.next()).await;
+        let end = end.expect("the client still waits for the reply");
+        assert!(!matches!(end, Some(Ok(_))), "{end:?}");
+        let ended = tokio::time::timeout(limit, driver).await;
+        assert!(ended.expect("the server still holds the reply").unwrap());
+        assert!(messages.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_ends_an_open_reply_of_the_connection() {
+        a_failed_write_ends_an_open_reply(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_ends_an_open_reply_of_the_graceful_connection() {
+        a_failed_write_ends_an_open_reply(true).await;
     }
 
     #[tokio::test]
