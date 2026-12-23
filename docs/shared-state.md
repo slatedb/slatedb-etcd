@@ -694,6 +694,15 @@ effect when it returns: the `Collector` store then starts no list or delete and 
 in flight. A late delete is still safe: each GC pass decides from a fresh read of the manifests.
 The restore writer runs no GC. The GC of the next leader removes what the restore replaced.
 
+SlateDB also starts the compactor and the memtable flusher inside the open, before the WAL replay.
+An open that fails or is dropped after that point leaves them running with no `Db` to close, and so
+does a `Db` that is dropped without a close. The writer `Db` therefore uses a `Gated` store
+(`state/shared/gated.rs`). Three events cut it off: an open that ends without a `Db`, a drop of the
+`WriterDb`, and `Writer::stop`, after its close or its 5 s limit. From then on the store starts no
+request, drops the requests in flight, and returns an error that SlateDB does not retry. The next
+request of a SlateDB task ends that task, and SlateDB then ends the others. A put in flight can
+still land in the object store, as after a process kill, and the epochs fence it.
+
 ## Clocks
 
 Shared state makes SlateDB use clocks from several hosts. SlateDB reads the writer clock in

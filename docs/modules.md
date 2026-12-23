@@ -63,6 +63,7 @@ The table gives the responsibility of each module. A module is not always the ow
 | `state/view` | Read a shared base and its overlay |
 | `state/overlay` | Keep the batches above the base for views and the materializer |
 | `state/shared` | Open the claimed shared state, and switch, adopt, and rebase checkpoint bases |
+| `state/shared/gated` | Cut the tasks of a writer `Db` and of its collector off from the store |
 | `state/shared/collector` | Run and stop the GC of the leader's writer `Db` beside the `Db` |
 | `node/shared` | Run the materializer and publisher with fence and clock checks |
 | `node/shared/writer` | Own the writer task state, the apply pause, base switches, and proofs |

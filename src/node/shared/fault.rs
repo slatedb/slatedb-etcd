@@ -12,7 +12,7 @@
 //! once, and a fault of the whole backend moves it at most once per member.
 
 use super::*;
-use crate::state::shared::collector::GcStop;
+use crate::state::shared::gated::Stop;
 use serde::{Deserialize, Serialize};
 
 /// The first wait after a storage error or a clock refusal. It doubles up to `RETRY_CAP`. A
@@ -196,9 +196,9 @@ pub(in crate::node) struct Health(Arc<Shared>);
 struct Shared {
     record: Mutex<Record>,
     /// The close of a failed writer, and the stop of its collector. See `TaskHealth::abandon`.
-    close: Mutex<Option<(tokio::task::JoinHandle<()>, Option<GcStop>)>>,
-    /// The owner of the collectors of this member's writers. See `Health::stop_collectors`.
-    collectors: Mutex<GcStop>,
+    close: Mutex<Option<(tokio::task::JoinHandle<()>, Option<Stop>)>>,
+    /// The owner of this member's writers and their collectors. See `Health::stop_writers`.
+    writers: Mutex<Stop>,
     /// Closes of failed writers that a newer one aborted.
     aborted_closes: std::sync::atomic::AtomicU64,
     /// The node asks the running attempt of the writer task to stop. See `TaskHealth::restart`.
@@ -210,7 +210,7 @@ impl Default for Health {
         Self(Arc::new(Shared {
             record: Mutex::default(),
             close: Mutex::default(),
-            collectors: Mutex::default(),
+            writers: Mutex::default(),
             aborted_closes: Default::default(),
             restart: tokio::sync::watch::channel(0).0,
         }))
@@ -398,10 +398,10 @@ impl Health {
         self.0.close.lock().unwrap().take().map(|(close, _)| close)
     }
 
-    /// Stop the collector of every writer that this member opened, also of a writer whose task
-    /// or close a shutdown aborted. Writers opened later have a new owner.
-    pub(super) fn stop_collectors(&self) {
-        std::mem::take(&mut *self.0.collectors.lock().unwrap()).stop();
+    /// Cut every writer that this member opened off from the store, and its collector, also a
+    /// writer whose task or close a shutdown aborted. Writers opened later have a new owner.
+    pub(super) fn stop_writers(&self) {
+        std::mem::take(&mut *self.0.writers.lock().unwrap()).stop();
     }
 
     pub(super) fn consecutive(&self) -> u32 {
@@ -494,9 +494,9 @@ impl TaskHealth {
         delay.unwrap_or(RETRY_FIRST)
     }
 
-    /// The owner of the collectors of the writers that this task opens.
-    pub(super) fn collectors(&self) -> GcStop {
-        self.health.0.collectors.lock().unwrap().clone()
+    /// The owner of the writers that this task opens.
+    pub(super) fn writers(&self) -> Stop {
+        self.health.0.writers.lock().unwrap().clone()
     }
 
     /// The writer opened. The publisher ends the due work after its first reads.

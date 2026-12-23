@@ -62,7 +62,7 @@ fn source(faults: &Arc<FaultStore>) -> Arc<Source> {
     source
 }
 
-async fn open(source: &Source, owner: &GcStop) -> anyhow::Result<WriterDb> {
+async fn open(source: &Source, owner: &Stop) -> anyhow::Result<WriterDb> {
     let clock = Arc::new(slatedb_common::clock::DefaultSystemClock::new());
     source.open_writer_on(clock, owner.clone()).await
 }
@@ -86,7 +86,7 @@ const UNFLUSHED: CloseOptions = CloseOptions { flush_type: None };
 /// A first writer creates the database and runs its collector until its close.
 async fn created(faults: &Arc<FaultStore>) -> Arc<Source> {
     let source = source(faults);
-    let db = open(&source, &GcStop::default()).await.unwrap();
+    let db = open(&source, &Stop::default()).await.unwrap();
     collecting(faults).await;
     db.close_with_options(UNFLUSHED).await.unwrap();
     quiet(faults, "the close").await;
@@ -100,7 +100,7 @@ async fn an_open_that_fails_in_its_replay_starts_no_collector() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let source = created(&faults).await;
     faults.set(FAIL_WAL_GET_AFTER_FENCE);
-    let failed = open(&source, &GcStop::default()).await;
+    let failed = open(&source, &Stop::default()).await;
     assert!(failed.is_err(), "the open did not fail");
     assert!(
         faults.entered.try_acquire().is_ok(),
@@ -125,7 +125,7 @@ async fn an_open_dropped_in_its_replay_starts_no_collector() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let source = created(&faults).await;
     faults.set(HOLD_WAL_GET_AFTER_FENCE);
-    let owner = GcStop::default();
+    let owner = Stop::default();
     let mut opening = Box::pin(open(&source, &owner));
     tokio::select! {
         _ = &mut opening => panic!("the open did not read the WAL"),
@@ -157,7 +157,7 @@ async fn an_open_dropped_in_its_replay_starts_no_collector() {
 async fn a_close_that_does_not_finish_stops_the_collector() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let source = created(&faults).await;
-    let db = open(&source, &GcStop::default()).await.unwrap();
+    let db = open(&source, &Stop::default()).await.unwrap();
     faults.set(HOLD_COMPACTED_LIST);
     collecting(&faults).await;
     // The first poll of the close stops the collector.
@@ -174,22 +174,19 @@ async fn a_close_that_does_not_finish_stops_the_collector() {
 async fn a_drop_or_a_stop_of_the_owner_stops_the_collector() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let source = created(&faults).await;
-    let db = open(&source, &GcStop::default()).await.unwrap();
+    let db = open(&source, &Stop::default()).await.unwrap();
     collecting(&faults).await;
     drop(db);
     quiet(&faults, "the drop").await;
-    let owner = GcStop::default();
+    let owner = Stop::default();
     let db = open(&source, &owner).await.unwrap();
     collecting(&faults).await;
     owner.stop();
     quiet(&faults, "the stop of the owner").await;
-    // An owner that stopped before the open stops the new collector at once.
-    let db = {
-        drop(db);
-        open(&source, &owner).await.unwrap()
-    };
+    // An owner that stopped before the open refuses it.
+    drop(db);
+    assert!(open(&source, &owner).await.is_err(), "a stopped owner");
     quiet(&faults, "an open under a stopped owner").await;
-    db.close_with_options(UNFLUSHED).await.unwrap();
 }
 
 /// A newer writer fences the writer. Its next flush fails, and SlateDB closes its `Db`. That stops
@@ -198,12 +195,10 @@ async fn a_drop_or_a_stop_of_the_owner_stops_the_collector() {
 async fn a_db_that_slatedb_closes_stops_the_collector() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let source = created(&faults).await;
-    let db = open(&source, &GcStop::default()).await.unwrap();
+    let db = open(&source, &Stop::default()).await.unwrap();
     collecting(&faults).await;
-    // The newer writer's collector does not run.
-    let stopped = GcStop::default();
-    stopped.stop();
-    let newer = open(&source, &stopped).await.unwrap();
+    // This writer runs no collector.
+    let newer = source.open_writer().await.unwrap();
     let mut batch = slatedb::WriteBatch::new();
     batch.put(b"key", b"value");
     let options = slatedb::config::WriteOptions::default();

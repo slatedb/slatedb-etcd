@@ -9,27 +9,32 @@
 //! keeps SlateDB's default lifetime.
 //!
 //! The `Db` runs no embedded garbage collector. Its `Collector` runs beside it, and the close stops
-//! the collector first. See `collector`.
+//! the collector first. See `collector`. A `WriterDb` dropped without a close, as by an aborted
+//! task, cuts its `Db` off from the store, which ends SlateDB's tasks. See `gated`.
 
 use std::sync::Arc;
 
 use slatedb::config::{CheckpointOptions, CheckpointScope, CloseOptions, WriteOptions};
 use slatedb::{CheckpointCreateResult, Db, DbStatus, VersionedManifest, WriteBatch, WriteHandle};
 
-use super::collector::{Collector, GcStop};
+use super::collector::Collector;
+use super::gated::{Stop, StopOnDrop};
 
 pub(crate) struct WriterDb {
     db: Arc<Db>,
     /// `None` for settings that collect nothing, and in tests that share the `Db`. Its drop
     /// stops it.
     collector: Option<Collector>,
+    /// Its drop cuts the `Db` off from the store, for a `Db` that was not closed.
+    _open: Option<StopOnDrop>,
 }
 
 impl WriterDb {
-    pub(super) fn new(db: Db, collector: Option<Collector>) -> Self {
+    pub(super) fn new(db: Db, open: StopOnDrop, collector: Option<Collector>) -> Self {
         Self {
             db: Arc::new(db),
             collector,
+            _open: Some(open),
         }
     }
 
@@ -39,11 +44,12 @@ impl WriterDb {
         Arc::new(Self {
             db,
             collector: None,
+            _open: None,
         })
     }
 
     /// The stop of this writer's collector, for a close that may not finish.
-    pub(crate) fn collector(&self) -> Option<GcStop> {
+    pub(crate) fn collector(&self) -> Option<Stop> {
         self.collector.as_ref().map(Collector::stop_handle)
     }
 

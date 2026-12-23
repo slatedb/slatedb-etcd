@@ -354,11 +354,8 @@ async fn open_writer(
     // The gate starts at the floor of the stored state, so the compactor and the flushes of
     // the new `Db` take no ID time below it. See `clock::stored_floor`.
     let stored = clock::raise_to_stored(&publisher.admin, gate).await?;
-    let collectors = publisher.health.collectors();
-    let db = publisher
-        .source
-        .open_writer_on(gate.clone(), collectors)
-        .await?;
+    let owner = publisher.health.writers();
+    let db = publisher.source.open_writer_on(gate.clone(), owner).await?;
     Ok((db, stored))
 }
 
