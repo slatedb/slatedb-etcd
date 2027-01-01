@@ -345,3 +345,72 @@ func TestDifferentialRandomAuth(t *testing.T) {
 		}
 	}
 }
+
+// Auth refuses one watch and not its stream, and a watch does not end with the token.
+func TestDifferentialWatchAuth(t *testing.T) {
+	p := newAuthPair(t)
+	p.userAdd("", "root", "root", nil)
+	p.userGrant("", "root", "root")
+	p.userAdd("", "u", "p", nil)
+	p.roleAdd("", "r")
+	p.roleGrant("", "r", &authpb.Permission{Key: []byte("a"), RangeEnd: []byte("c")})
+	p.userGrant("", "u", "r")
+	p.enable("")
+	p.login("root", "root")
+	p.login("u", "p")
+	open := func(user string) [2]pb.Watch_WatchClient {
+		var streams [2]pb.Watch_WatchClient
+		for i, conn := range p.conns {
+			ctx := p.ctx
+			if token := p.tokens[i][user]; token != "" {
+				ctx = metadata.AppendToOutgoingContext(ctx, "token", token)
+			}
+			stream, err := pb.NewWatchClient(conn).Watch(ctx)
+			require.NoError(t, err)
+			streams[i] = stream
+		}
+		return streams
+	}
+	next := func(name string, streams [2]pb.Watch_WatchClient) *pb.WatchResponse {
+		t.Helper()
+		var responses [2]*pb.WatchResponse
+		for i, stream := range streams {
+			response, err := stream.Recv()
+			require.NoError(t, err, "%s from server %d", name, i)
+			response.Header = &pb.ResponseHeader{Revision: response.Header.Revision}
+			responses[i] = response
+		}
+		require.True(t, proto.Equal(responses[1], responses[0]), "%s\nservice: %v\netcd:    %v", name, responses[0], responses[1])
+		return responses[1]
+	}
+	create := func(streams [2]pb.Watch_WatchClient, id int64, key, end string) *pb.WatchResponse {
+		t.Helper()
+		for _, stream := range streams {
+			require.NoError(t, stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{
+				CreateRequest: &pb.WatchCreateRequest{WatchId: id, Key: []byte(key), RangeEnd: []byte(end)}}}))
+		}
+		return next("create "+key+" "+end, streams)
+	}
+	for _, user := range []string{"", "bogus"} {
+		streams := open(user)
+		require.True(t, create(streams, 0, "a", "").Canceled)
+		require.True(t, create(streams, 7, "a", "").Canceled)
+	}
+	streams := open("u")
+	require.True(t, create(streams, 0, "x", "").Canceled)
+	require.False(t, create(streams, 0, "a", "").Canceled)
+	require.True(t, create(streams, 0, "a", "d").Canceled)
+	require.True(t, create(streams, 9, "x", "").Canceled)
+	// The refusal comes before the other faults of a request.
+	require.True(t, create(streams, 0, "y", "x").Canceled)
+	require.True(t, create(streams, 0, "b", "a").Canceled)
+	require.False(t, create(streams, 0, "a", "c").Canceled)
+	// The token ends here, and other users change the Auth store.
+	p.userPassword("root", "u", "q")
+	p.get("u", "a", "")
+	p.roleAdd("root", "s")
+	p.login("root", "root")
+	p.put("root", "b", false)
+	require.Len(t, next("event", streams).Events, 1)
+	require.True(t, create(streams, 0, "a", "").Canceled)
+}

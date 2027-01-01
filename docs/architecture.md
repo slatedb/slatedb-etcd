@@ -792,8 +792,9 @@ A secured proposal carries a token or a verified certificate identity.
 Apply checks permissions after all earlier changes. A queued write cannot use a revoked grant.
 Transactions require permission for comparisons and both branches. Lease operations check attached
 keys.
-Watch streams recheck identity and range permission on auth changes, before event delivery, and
-every second. Token expiry and auth changes cancel stale streams.
+A watch belongs to the user that created it, and does not end with the token. Watch streams recheck
+the range permission of each watch on auth changes, before event delivery. A watch whose user lost
+the permission is canceled, and the other watches of its stream go on. etcd keeps such a watch.
 Password checks use blocking workers. Raft carries bcrypt hashes and issued tokens, never passwords.
 
 Membership changes use Raft configuration entries. Only one configuration change can remain pending.

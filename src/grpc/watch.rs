@@ -7,7 +7,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use watch_request::RequestUnion;
 use watch_server::Watch;
 
-/// Longest interval between token expiry checks. Events do not use it.
+/// Longest interval between checks for due progress replies. Events do not use it.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Creates that wait behind a progress reply or an apply barrier. One more ends the stream with
 /// a retryable error, and the client resumes each watch on a new stream. The stream reads every
@@ -26,6 +26,9 @@ struct Watcher {
     request: WatchCreateRequest,
     /// The start revision that the client asked for. Zero means the next revision.
     requested: i64,
+    /// The user that made the watcher, without the token. As in etcd, the watcher does not end
+    /// with the token. With Auth off, these are the credentials of the stream.
+    credentials: crate::auth::Credentials,
     /// The next revision that this watcher can receive.
     /// `None` means `position + 1` of the stream: the watcher follows the feed.
     start: Option<i64>,
@@ -46,6 +49,8 @@ fn compact_revision(view: &crate::state::ReadView) -> i64 {
 struct Create {
     request: WatchCreateRequest,
     reason: &'static str,
+    /// The server picked the ID.
+    picked: bool,
 }
 
 /// A request that waits behind a progress reply. A Cancel does not wait. See `Stream::cancel`.
@@ -196,13 +201,6 @@ impl Stream {
         Ok(state)
     }
 
-    fn credentials(&self) -> crate::auth::Credentials {
-        crate::auth::Credentials {
-            time: now(),
-            ..self.credentials.clone()
-        }
-    }
-
     /// Return the next revision that `watcher` can receive.
     fn start(&self, watcher: &Watcher) -> i64 {
         watcher.start.unwrap_or(self.position + 1)
@@ -293,35 +291,41 @@ impl Stream {
         ids.dedup();
     }
 
-    /// Recheck identity and range permission for every watcher.
-    fn check_all(&mut self, state: &FeedState) -> Result<(), Status> {
-        let auth = &state.view.auth;
-        self.checked_auth = auth.clone();
-        if !auth.enabled {
-            return Ok(());
+    /// Return the newest state after `Stream::current`, once its Auth store permits every
+    /// watcher. Cancel each watcher whose user lost the permission. etcd keeps such a watcher.
+    async fn permitted(&mut self, idle: bool) -> Result<FeedState, Status> {
+        loop {
+            let state = self.current(idle)?;
+            let auth = state.view.auth.clone();
+            if Arc::ptr_eq(&auth, &self.checked_auth) {
+                return Ok(state);
+            }
+            let denied: Vec<_> = self
+                .watchers
+                .iter()
+                .filter_map(|(&id, w)| Some((id, refusal(&auth, &w.credentials, &w.request)?)))
+                .collect();
+            self.checked_auth = auth;
+            let header = state.header(self.position);
+            // Release the state before any send. A slow client cannot hold the view.
+            drop(state);
+            for (id, cancel_reason) in denied {
+                self.remove(id);
+                let response = WatchResponse {
+                    header,
+                    watch_id: id,
+                    canceled: true,
+                    cancel_reason,
+                    ..Default::default()
+                };
+                send(&self.tx, response).await?;
+            }
         }
-        let credentials = self.credentials();
-        for watcher in self.watchers.values() {
-            permit(auth, &credentials, &watcher.request)?;
-        }
-        Ok(())
-    }
-
-    /// Check the leader and any auth change after the node publishes a new state.
-    fn state_changed(&mut self) -> Result<(), Status> {
-        let state = self.current(true)?;
-        if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
-            self.check_all(&state)?;
-        }
-        Ok(())
     }
 
     /// Deliver one feed batch to the synced watchers that it covers.
     async fn batch(&mut self, batch: &Batch) -> Result<(), Status> {
-        let state = self.current(true)?;
-        if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
-            self.check_all(&state)?;
-        }
+        let state = self.permitted(true).await?;
         let journals = batch.journals();
         // Following watchers start at `position + 1`. If this batch does not deliver that
         // revision, they must keep it as a pinned start and catch up from storage.
@@ -332,7 +336,6 @@ impl Stream {
         }
         // A missing or incomplete batch leaves the covered watchers for storage catch-up.
         if let Some(journals) = journals {
-            let credentials = self.credentials();
             let reads = state.view.read_state();
             // Read every response of the batch on the view first.
             let mut ids = vec![];
@@ -347,9 +350,7 @@ impl Stream {
                     let watcher = &self.watchers[id];
                     let start = self.start(watcher);
                     if start > batch.previous && start <= *revision {
-                        let response =
-                            prepare(&state, &reads, &credentials, watcher, *revision, journal)
-                                .await;
+                        let response = prepare(&state, &reads, watcher, *revision, journal).await;
                         match response {
                             Ok(Some(response)) => {
                                 // A full batch stops before this response, and the watcher resumes
@@ -459,7 +460,7 @@ impl Stream {
     }
 
     async fn catch_up_page(&mut self, through: Option<i64>) -> Result<bool, Status> {
-        let state = self.current(through.is_none())?;
+        let state = self.permitted(through.is_none()).await?;
         let view = state.view.clone();
         let limit = through.map_or(view.revision, |t| t.min(view.revision));
         let bound = match through {
@@ -510,10 +511,6 @@ impl Stream {
         let Some(from) = pending.iter().map(|&(_, start)| start).min() else {
             return Ok(false);
         };
-        let credentials = self.credentials();
-        for (id, _) in &pending {
-            permit(&view.auth, &credentials, &self.watchers[id].request)?;
-        }
         // Each page is one read with its own pin deadline. An expired page resumes on a new
         // view after the last revision that each watcher received. A failed page delivers
         // nothing, so the watchers resume at their own starts and skip no revision.
@@ -540,6 +537,10 @@ impl Stream {
             hook();
         }
         let state = self.current(through.is_none())?;
+        // The next page checks the watchers after an Auth change.
+        if !Arc::ptr_eq(&state.view.auth, &self.checked_auth) {
+            return Ok(true);
+        }
         // A compaction between the scan and this view can remove the history of a pending
         // watcher. The next page then cancels that watcher with the compact revision, as etcd
         // does, and serves the others. No history read runs below the compact revision.
@@ -565,8 +566,7 @@ impl Stream {
                 let watcher = &self.watchers[id];
                 let start = watcher.start.unwrap_or(i64::MAX);
                 if start <= bound && start <= *revision {
-                    let response =
-                        prepare(&state, &reads, &credentials, watcher, *revision, journal).await;
+                    let response = prepare(&state, &reads, watcher, *revision, journal).await;
                     match response {
                         Ok(Some(response)) => {
                             // A full batch stops before this response, and the watcher resumes
@@ -705,7 +705,8 @@ impl Stream {
         } else {
             ""
         };
-        if reason.is_empty() && request.watch_id == 0 {
+        let picked = reason.is_empty() && request.watch_id == 0;
+        if picked {
             while taken(self.next_id) {
                 self.next_id += 1;
             }
@@ -716,7 +717,11 @@ impl Stream {
             self.held_ids.insert(request.watch_id);
         }
         self.waiting_bytes += request.encoded_len();
-        Create { request, reason }
+        Create {
+            request,
+            reason,
+            picked,
+        }
     }
 
     /// Forget a decided create that leaves the queue or its barrier.
@@ -811,10 +816,9 @@ impl Stream {
         }
     }
 
-    /// Send automatic progress and recheck expiring tokens.
+    /// Send automatic progress.
     async fn check(&mut self) -> Result<(), Status> {
-        let state = self.current(true)?;
-        self.check_all(&state)?;
+        let state = self.permitted(true).await?;
         let header = state.header(self.position);
         // Release the state before any send. A slow client cannot hold the view.
         drop(state);
@@ -858,18 +862,36 @@ impl Stream {
         let Create {
             mut request,
             reason,
+            picked,
         } = create;
         let state = self.current(false)?;
-        state
-            .view
-            .auth
-            .authenticated(&self.credentials())
-            .map_err(|e| e.status())?;
         // A create runs only when no progress request waits, so the stream follows the feed.
         let created = self.position;
         let header = state.header(created);
         let auth = state.view.auth.clone();
         let compacted = compact_revision(&state.view);
+        let mut credentials = crate::auth::Credentials {
+            time: now(),
+            ..self.credentials.clone()
+        };
+        // Like etcd, a refusal ends only this watcher, and it comes before any other reason.
+        let reason = match refusal(&auth, &credentials, &request) {
+            Some(refused) => {
+                // A refused create takes no ID.
+                if picked && self.next_id == request.watch_id + 1 {
+                    self.next_id = request.watch_id;
+                }
+                refused
+            }
+            None => reason.to_owned(),
+        };
+        if reason.is_empty() && auth.enabled {
+            let user = auth.identity(&credentials).map_err(|e| e.status())?;
+            credentials = crate::auth::Credentials {
+                user: Some(user.to_owned()),
+                ..Default::default()
+            };
+        }
         // Release the state before the send. The Auth store does not pin the view.
         drop(state);
         send(
@@ -883,7 +905,7 @@ impl Stream {
                 },
                 created: true,
                 canceled: !reason.is_empty(),
-                cancel_reason: reason.into(),
+                cancel_reason: reason.clone(),
                 ..Default::default()
             },
         )
@@ -896,7 +918,6 @@ impl Stream {
         if requested == 0 || requested == -1 && compacted == -1 {
             request.start_revision = created + 1;
         }
-        permit(&auth, &self.credentials(), &request)?;
         let watcher = Watcher {
             _active: self
                 .meters
@@ -905,6 +926,7 @@ impl Stream {
             start: None,
             request,
             requested,
+            credentials,
             progress: tokio::time::Instant::now(),
         };
         // A historical watcher is unsynced. The stream loop reads its pages one at a time.
@@ -918,14 +940,6 @@ impl Stream {
         // reply goes out at once. A client matches a cancel reply by its ID. The live watcher
         // with the ID goes first. Otherwise a waiting create that took the ID ends.
         let held = |create: &Create| create.reason.is_empty() && create.request.watch_id == id;
-        if !self.watchers.contains_key(&id) && self.held_ids.contains(&id) {
-            // A create is acknowledged only for valid credentials, and so is its Cancel.
-            self.current(false)?
-                .view
-                .auth
-                .authenticated(&self.credentials())
-                .map_err(|e| e.status())?;
-        }
         let canceled = match self.watchers.contains_key(&id) {
             true => self.remove(id).is_some(),
             false => match self.barrier.iter().position(held) {
@@ -1020,14 +1034,19 @@ impl Stream {
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn permit(
+/// The cancel reason, as etcd writes it, when `auth` refuses the range of `request`.
+fn refusal(
     auth: &crate::auth::Store,
     credentials: &crate::auth::Credentials,
     request: &WatchCreateRequest,
-) -> Result<(), Status> {
-    auth.range(credentials, &request.key, &request.range_end, false)
-        .map_err(|e| e.status())
+) -> Option<String> {
+    let denied = auth.range(credentials, &request.key, &request.range_end, false);
+    let status = denied.err()?.status();
+    Some(format!(
+        "rpc error: code = {:?} desc = {}",
+        status.code(),
+        status.message()
+    ))
 }
 
 /// The bytes of the responses that one page or batch holds before it sends them. A full batch
@@ -1066,7 +1085,6 @@ struct Prepared {
 async fn prepare(
     state: &FeedState,
     reads: &crate::state::view::StateView,
-    credentials: &crate::auth::Credentials,
     watcher: &Watcher,
     revision: i64,
     journal: &crate::proto::state::Journal,
@@ -1083,7 +1101,6 @@ async fn prepare(
     if events.is_empty() {
         return Ok(None);
     }
-    permit(&state.view.auth, credentials, &watcher.request)?;
     Ok(Some(Prepared {
         events: events.len(),
         response: WatchResponse {
@@ -1181,7 +1198,7 @@ impl Service {
             changes.clone(),
             self.watch_progress_interval,
         );
-        // Automatic progress uses the configured interval. Token expiry needs at least 1 s.
+        // Automatic progress uses the configured interval.
         let mut checks = tokio::time::interval(self.watch_progress_interval.min(CHECK_INTERVAL));
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Creates wait here for the apply barrier, including a slot in the node queue. The
@@ -1231,7 +1248,7 @@ impl Service {
                 received = events.recv(), if !progress => stream.receive(received).await?,
                 changed = changes.changed() => {
                     changed.map_err(|_| unavailable())?;
-                    stream.state_changed()?;
+                    stream.permitted(true).await?;
                 }
                 _ = checks.tick() => stream.check().await?,
                 _ = tokio::time::sleep_until(stream.retry_at), if progress => {
@@ -2218,7 +2235,7 @@ mod tests {
         state.leader = 0;
         f.feed.send_replace(state);
         // An idle stream has no watcher to fail.
-        f.stream.state_changed().unwrap();
+        f.stream.permitted(true).await.unwrap();
         let error = f.stream.create(request(1, "k", 0)).await.unwrap_err();
         assert!(error.message().contains("no leader"));
         f.close().await;
@@ -2595,41 +2612,129 @@ mod tests {
         f.close().await;
     }
 
-    /// A Cancel of a create that waits for its barrier checks the stream credentials, as the
-    /// Created reply would.
-    #[tokio::test]
-    async fn a_cancel_of_a_waiting_create_checks_the_credentials() {
-        use crate::proto::etcdserverpb::{
-            AuthEnableRequest, AuthUserAddRequest, AuthUserGrantRoleRequest,
-        };
-        let mut f = Fixture::new().await;
-        let create = f.stream.decide(request(1, "k", 0));
-        f.stream.batch_creates(create);
-        let commands = [
-            crate::auth::Command::UserAdd(AuthUserAddRequest {
-                name: "root".into(),
-                options: Some(crate::proto::authpb::UserAddOptions { no_password: true }),
-                ..Default::default()
-            }),
-            crate::auth::Command::UserGrantRole(AuthUserGrantRoleRequest {
-                user: "root".into(),
-                role: "root".into(),
-            }),
-            crate::auth::Command::Enable(AuthEnableRequest {}),
-        ];
+    /// Apply Auth commands and publish the state.
+    async fn auth(f: &mut Fixture, commands: impl IntoIterator<Item = crate::auth::Command>) {
         for command in commands {
             let index = f.state.applied + 1;
             f.state
-                .apply_auth(index, &Default::default(), &command)
+                .apply_auth(index, &root(), &command)
                 .await
                 .unwrap()
                 .result
                 .unwrap();
         }
         f.feed.send_replace(feed_state(&f.state));
-        // The stream has no token.
-        assert!(f.stream.cancel(1).await.is_err());
-        assert!(f.responses().is_empty());
+    }
+
+    fn root() -> crate::auth::Credentials {
+        crate::auth::Credentials {
+            user: Some("root".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Auth refuses a create and cancels a watcher whose user loses the permission. The stream
+    /// and its other watchers go on, also when the token of the stream ends.
+    #[tokio::test]
+    async fn auth_ends_one_watcher_and_not_the_stream() {
+        use crate::auth::Command as A;
+        use crate::proto::authpb::{Permission, UserAddOptions};
+        use crate::proto::etcdserverpb::*;
+        let mut f = Fixture::new().await;
+        let user = |name: &str, no_password| {
+            A::UserAdd(AuthUserAddRequest {
+                name: name.into(),
+                hashed_password: "hash".into(),
+                options: Some(UserAddOptions { no_password }),
+                ..Default::default()
+            })
+        };
+        let role = |user: &str, role: &str| {
+            A::UserGrantRole(AuthUserGrantRoleRequest {
+                user: user.into(),
+                role: role.into(),
+            })
+        };
+        let add = |name: &str| A::RoleAdd(AuthRoleAddRequest { name: name.into() });
+        let grant = |name: &str, key: &str| {
+            A::RoleGrantPermission(AuthRoleGrantPermissionRequest {
+                name: name.into(),
+                perm: Some(Permission {
+                    perm_type: 0,
+                    key: key.into(),
+                    range_end: vec![],
+                }),
+            })
+        };
+        let setup = [
+            user("root", true),
+            role("root", "root"),
+            user("u", false),
+            add("a"),
+            grant("a", "a"),
+            role("u", "a"),
+            add("b"),
+            grant("b", "b"),
+            role("u", "b"),
+            A::Enable(AuthEnableRequest {}),
+            A::IssueToken {
+                name: "u".into(),
+                password: "hash".into(),
+                token: "token".into(),
+                expires: now() + 1000,
+            },
+        ];
+        auth(&mut f, setup).await;
+        let refused = |code: &str, text: &str| {
+            vec![(
+                -1,
+                true,
+                format!("rpc error: code = {code} desc = etcdserver: {text}"),
+            )]
+        };
+        let replies = |f: &mut Fixture| -> Vec<_> {
+            let responses = f.responses().into_iter();
+            responses
+                .map(|r| (r.watch_id, r.canceled, r.cancel_reason))
+                .collect()
+        };
+        f.stream.create(request(0, "a", 0)).await.unwrap();
+        assert_eq!(
+            replies(&mut f),
+            refused("InvalidArgument", "user name is empty")
+        );
+        f.stream.credentials.token = "other".into();
+        f.stream.create(request(0, "a", 0)).await.unwrap();
+        assert_eq!(
+            replies(&mut f),
+            refused("Unauthenticated", "invalid auth token")
+        );
+        f.stream.credentials.token = "token".into();
+        f.stream.create(request(0, "c", 0)).await.unwrap();
+        assert_eq!(
+            replies(&mut f),
+            refused("PermissionDenied", "permission denied")
+        );
+        // No refused create took an ID.
+        for (id, key) in ["a", "b"].into_iter().enumerate() {
+            f.stream.create(request(0, key, 0)).await.unwrap();
+            assert_eq!(replies(&mut f), [(id as i64, false, String::new())]);
+        }
+        // A new password ends the token, and then a role goes.
+        let password = A::UserChangePassword(AuthUserChangePasswordRequest {
+            name: "u".into(),
+            ..Default::default()
+        });
+        let delete = A::RoleDelete(AuthRoleDeleteRequest { role: "b".into() });
+        auth(&mut f, [password, delete]).await;
+        f.stream.permitted(true).await.unwrap();
+        let text = "rpc error: code = PermissionDenied desc = etcdserver: permission denied";
+        assert_eq!(replies(&mut f), [(1, true, text.to_owned())]);
+        for key in ["a", "b"] {
+            let batch = f.put(key, "v").await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        assert_eq!(f.events(), [(0, 2, 0)]);
         f.close().await;
     }
 
