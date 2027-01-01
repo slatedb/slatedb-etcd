@@ -49,15 +49,20 @@ impl StateMachine {
         match command {
             crate::RaftCommand::Etcd { etcd, .. } => self.authorize_kv(auth, etcd).await,
             crate::RaftCommand::Lease { lease, .. } => {
-                self.auth.authenticated(auth)?;
+                // As in etcd, only a request that deletes or shows the keys of a lease needs a
+                // user. Each other request can come from any client.
                 let (id, write) = match lease {
-                    L::KeepAlive { id } | L::Revoke { id } => (*id, true),
+                    L::Revoke { id } => (*id, true),
                     L::TimeToLive { id, keys: true } => (*id, false),
-                    L::TimeToLive { keys: false, .. } => return Ok(()),
-                    L::Grant { .. } | L::List => return Ok(()),
+                    L::Grant { .. } => return self.auth.known(auth, false),
+                    L::KeepAlive { .. } | L::TimeToLive { keys: false, .. } | L::List => {
+                        return Ok(())
+                    }
                     L::Expire { .. } => return Err(crate::auth::denied()),
                 };
-                if self.auth.enabled {
+                // A lease without keys is free to revoke. An administrator can revoke any lease.
+                self.auth.known(auth, !write)?;
+                if self.auth.enabled && !(write && self.auth.admin(auth).is_ok()) {
                     for key in self.key_index.lease_keys_unordered(id) {
                         self.auth.range(auth, key, &[], write)?;
                     }

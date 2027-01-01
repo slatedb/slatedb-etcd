@@ -55,7 +55,9 @@ HashKV tests compare exact CRC32C values before and after writes, deletes, trans
 compaction.
 
 Auth covers users, roles, permission ranges, bcrypt passwords, simple tokens, RS256 JWT, and expiry.
-Lease attachment checks deny access to a lease that contains keys outside the caller's grants.
+Lease attachment checks deny a Put or a Revoke on a lease that contains keys outside the caller's
+grants. As in etcd, a client needs no user to grant, renew, or list leases, or to revoke one without
+keys.
 DST pauses apply after a revocation enters the log. A later queued write must fail authorization.
 Restart and snapshot checks retain permission changes and reject stale tokens.
 

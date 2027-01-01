@@ -28,7 +28,8 @@ pub(in crate::node) struct LeaseClock {
     promoted: Option<Instant>,
 }
 
-/// A lease entry that apply accepted: a Grant, or a KeepAlive that went through the log.
+/// A lease entry that apply accepted: a Grant, or a KeepAlive in the log of an earlier
+/// release, which wrote one when Auth was on.
 pub(in crate::node) struct Refresh {
     pub(in crate::node) id: i64,
     /// The index of the entry, which becomes the lease generation.

@@ -2,7 +2,9 @@ package compat
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -493,4 +495,98 @@ func TestDifferentialTokenTTL(t *testing.T) {
 	// The last use was the check.
 	time.Sleep(7 * time.Second)
 	each(func(user, _ string) { require.True(t, refused(user), user) })
+}
+
+// Auth asks for a user only where a lease request deletes or shows keys.
+func TestDifferentialLeaseAuth(t *testing.T) {
+	p := newAuthPair(t)
+	p.userAdd("", "root", "root", nil)
+	p.userGrant("", "root", "root")
+	p.roleAdd("", "r")
+	p.roleGrant("", "r", &authpb.Permission{Key: []byte("a"), RangeEnd: []byte("c")})
+	p.roleGrant("", "r", &authpb.Permission{PermType: authpb.READWRITE, Key: []byte("w")})
+	for _, name := range []string{"u", "stranger"} {
+		p.userAdd("", name, "p", nil)
+	}
+	p.userGrant("", "u", "r")
+	p.enable("")
+	p.login("root", "root")
+	p.login("u", "p")
+	p.login("stranger", "p")
+	lease := func(user, name string, request func(ctx context.Context, api pb.LeaseClient) (headed, error)) {
+		t.Helper()
+		p.same(user, name, func(ctx context.Context, conn *grpc.ClientConn) (headed, error) {
+			return request(ctx, pb.NewLeaseClient(conn))
+		})
+	}
+	grant := func(user string, id int64) {
+		t.Helper()
+		lease(user, fmt.Sprint("grant ", id), func(ctx context.Context, api pb.LeaseClient) (headed, error) {
+			return api.LeaseGrant(ctx, &pb.LeaseGrantRequest{ID: id, TTL: 600})
+		})
+	}
+	revoke := func(user string, id int64) {
+		t.Helper()
+		lease(user, fmt.Sprint("revoke ", id), func(ctx context.Context, api pb.LeaseClient) (headed, error) {
+			return api.LeaseRevoke(ctx, &pb.LeaseRevokeRequest{ID: id})
+		})
+	}
+	put := func(user, key string, id int64) {
+		t.Helper()
+		p.same(user, fmt.Sprint("put ", key, " on ", id), func(ctx context.Context, conn *grpc.ClientConn) (headed, error) {
+			return pb.NewKVClient(conn).Put(ctx, &pb.PutRequest{Key: []byte(key), Lease: id})
+		})
+	}
+	// Lease 1 has no key, 2 a key that u can write, 3 one that u can read, and 4 another one.
+	// No lease has the ID 5.
+	all := func() {
+		t.Helper()
+		for id := int64(1); id <= 4; id++ {
+			grant("root", id)
+		}
+		put("root", "w", 2)
+		put("root", "a", 3)
+		put("root", "x", 4)
+	}
+	all()
+	for _, user := range []string{"", "bogus", "stranger", "u", "root"} {
+		for id := int64(1); id <= 5; id++ {
+			for _, keys := range []bool{false, true} {
+				lease(user, fmt.Sprint("time to live ", id, keys), func(ctx context.Context, api pb.LeaseClient) (headed, error) {
+					r, err := api.LeaseTimeToLive(ctx, &pb.LeaseTimeToLiveRequest{ID: id, Keys: keys})
+					if r != nil && r.TTL > 0 {
+						r.TTL = 1
+					}
+					return r, err
+				})
+			}
+			lease(user, fmt.Sprint("keep alive ", id), func(ctx context.Context, api pb.LeaseClient) (headed, error) {
+				stream, err := api.LeaseKeepAlive(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if err = stream.Send(&pb.LeaseKeepAliveRequest{ID: id}); err != nil {
+					return nil, err
+				}
+				return stream.Recv()
+			})
+		}
+		lease(user, "leases", func(ctx context.Context, api pb.LeaseClient) (headed, error) {
+			r, err := api.LeaseLeases(ctx, &pb.LeaseLeasesRequest{})
+			if r != nil {
+				sort.Slice(r.Leases, func(i, j int) bool { return r.Leases[i].ID < r.Leases[j].ID })
+			}
+			return r, err
+		})
+		grant(user, 6)
+		put(user, "w", 4)
+		for id := int64(1); id <= 6; id++ {
+			revoke(user, id)
+		}
+		// Start again with the same leases for the next user.
+		for id := int64(1); id <= 6; id++ {
+			revoke("root", id)
+		}
+		all()
+	}
 }

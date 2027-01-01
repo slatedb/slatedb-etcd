@@ -100,10 +100,9 @@ pub enum Event {
     ReadBarrier(Response),
     EtcdCompact(CompactionRequest, Response),
     Lease(LeaseCommand, Response),
-    /// One KeepAlive from a gRPC stream, with the caller's credentials.
+    /// One KeepAlive from a gRPC stream.
     KeepAlive {
         id: i64,
-        credentials: crate::auth::Credentials,
         response: LeaseResponse,
     },
     Step(Message, Response),
@@ -1224,14 +1223,10 @@ impl Node {
                 )?;
             }
             Event::Lease(LeaseCommand::KeepAlive { id }, response) => {
-                self.keep_alive(id, credentials, response)?;
+                self.keep_alive(id, response);
             }
-            Event::KeepAlive {
-                id,
-                credentials,
-                response,
-            } => {
-                self.keep_alive(id, Some(credentials), ClientResponse::Lease(response))?;
+            Event::KeepAlive { id, response } => {
+                self.keep_alive(id, ClientResponse::Lease(response));
             }
             Event::Lease(mut lease, response) => {
                 self.expire_leases()?;
