@@ -20,12 +20,14 @@ The [inventory] records names, Prometheus types, label keys, and histogram bucke
 It combines real macOS member scrapes after KV, Lease, Status, and a peer failure.
 Basic mode exposed 122 families in the first workload.
 Extensive mode and a failed peer added four families. The combined workload found 126.
+The help text of each exported family is etcd's too.
+The tables below say what this service measures.
 Other platforms and operations can expose additional families.
 
 | Inventory class | Families | Behavior |
 | --- | ---: | --- |
-| Exported | 55 | The service measures the corresponding operations or state. |
-| Pending | 28 | The service omits these families. |
+| Exported | 63 | The service measures the corresponding operations or state. |
+| Pending | 20 | The service omits these families. |
 | Go runtime and Go version | 30 | The service runs as a native Rust process. |
 | V2 store or gRPC proxy | 10 | The service implements the v3 member API. |
 | bbolt internals | 3 | SlateDB uses a different storage engine. |
@@ -38,14 +40,15 @@ Use the inventory to check dashboards before deployment. An absent series repres
 | --- | --- |
 | Leadership | Current leader, local role, learner state, and observed leader changes |
 | Raft progress | Committed index, applied index, outstanding proposals, and proposal failures |
-| ReadIndex | Failed pending read proofs |
+| ReadIndex | Read proofs lost to a leader change, and read proofs that timed out |
 | WAL | Actual file write bytes, file write latency, and sync latency |
 | Backend | Logical bytes, size, quota, explicit state flushes, backups, hashes, and defrag |
-| MVCC | Current and compacted revisions, applied puts, deleted ranges, and Put bytes |
+| MVCC | Revisions, current keys, puts, deletes, ranges, transactions, and Put bytes |
 | Watch | Open streams, active watchers, and events sent |
-| Lease | Grants, successful renewals on the serving leader, revocations, and granted TTL |
+| Lease | Grants, renewals and expiries on the leader, revocations, and granted TTL |
 | gRPC | Calls, messages, status, payload bytes, client version, and optional handling time |
 | Peers | Peer state, disconnects, failed sends, payload bytes, and sampled round trips |
+| Members | Learner promotions on the leader, and the results of `/health` |
 
 Monitoring can use the same queries as etcd for these signals.
 

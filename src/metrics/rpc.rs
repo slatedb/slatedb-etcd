@@ -181,21 +181,29 @@ impl Observer {
         };
         let labels = ["grpc_type", "grpc_service", "grpc_method"];
         let meters = Meters {
-            started: vector("grpc_server_started_total", "Started RPCs.", &labels)?,
-            received: vector(
-                "grpc_server_msg_received_total",
-                "Received RPC messages.",
+            started: vector(
+                "grpc_server_started_total",
+                "Total number of RPCs started on the server.",
                 &labels,
             )?,
-            sent: vector("grpc_server_msg_sent_total", "Sent RPC messages.", &labels)?,
+            received: vector(
+                "grpc_server_msg_received_total",
+                "Total number of RPC stream messages received on the server.",
+                &labels,
+            )?,
+            sent: vector(
+                "grpc_server_msg_sent_total",
+                "Total number of gRPC stream messages sent by the server.",
+                &labels,
+            )?,
             handled: vector(
                 "grpc_server_handled_total",
-                "Finished RPCs by status.",
+                "Total number of RPCs completed on the server, regardless of success or failure.",
                 &["grpc_type", "grpc_service", "grpc_method", "grpc_code"],
             )?,
             requests: vector(
                 "etcd_server_client_requests_total",
-                "Requests by client API version.",
+                "The total number of client requests per client version.",
                 &["type", "client_api_version"],
             )?,
             duration: match level {
@@ -205,7 +213,8 @@ impl Observer {
                     prometheus::HistogramVec::new(
                         prometheus::HistogramOpts::new(
                             "grpc_server_handling_seconds",
-                            "Duration of complete gRPC requests in seconds.",
+                            "Histogram of response latency (seconds) of gRPC that had been \
+                             application-level handled by the server.",
                         ),
                         &labels,
                     )?,
@@ -214,12 +223,12 @@ impl Observer {
             received_bytes: super::counter(
                 registry,
                 "etcd_network_client_grpc_received_bytes_total",
-                "Received protobuf payload bytes.",
+                "The total number of bytes received from grpc clients.",
             )?,
             sent_bytes: super::counter(
                 registry,
                 "etcd_network_client_grpc_sent_bytes_total",
-                "Sent protobuf payload bytes.",
+                "The total number of bytes sent to grpc clients.",
             )?,
         };
         let descriptors = prost_types::FileDescriptorSet::decode(

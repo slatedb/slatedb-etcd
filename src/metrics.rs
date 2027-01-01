@@ -89,17 +89,33 @@ impl Wal {
         Ok(Self {
             fsync: histogram(
                 "etcd_disk_wal_fsync_duration_seconds",
-                "Time in WAL file sync calls.",
+                "The latency distributions of fsync called by WAL.",
             )?,
             write: histogram(
                 "etcd_disk_wal_write_duration_seconds",
-                "Time in WAL file writes.",
+                "The latency distributions of write called by WAL.",
             )?,
             bytes: IntGauge::new(
                 "etcd_disk_wal_write_bytes_total",
-                "Bytes written to WAL files.",
+                "Total number of bytes written in WAL.",
             )?,
         })
+    }
+}
+
+/// The results of etcd's `/health` check.
+#[derive(Clone)]
+pub(crate) struct Health {
+    success: IntCounter,
+    failures: IntCounter,
+}
+
+impl Health {
+    pub fn count(&self, healthy: bool) {
+        match healthy {
+            true => self.success.inc(),
+            false => self.failures.inc(),
+        }
     }
 }
 
@@ -115,6 +131,11 @@ pub(crate) struct Member {
     pub leader_changes: IntCounter,
     pub failed_proposals: IntCounter,
     pub failed_read_indexes: IntCounter,
+    pub slow_read_indexes: IntCounter,
+    pub expired_leases: IntCounter,
+    pub promoted_learners: IntCounter,
+    /// The results of `/health`.
+    pub health: Health,
     pub renewed_leases: IntCounter,
     /// Leader-local lease renewals cancelled because they would finish more than one election
     /// timeout after their proof request.
@@ -144,6 +165,7 @@ pub struct Sample {
     /// The members row differed from the row of the leader at the last check.
     pub(crate) members_mismatch: bool,
     pub(crate) revision: i64,
+    pub(crate) keys: usize,
     pub(crate) compact: i64,
     pub(crate) auth_revision: u64,
     pub(crate) peers: Vec<(u64, bool)>,
@@ -170,14 +192,14 @@ impl Member {
         let scraping = gauge(
             &registry,
             "promhttp_metric_handler_requests_in_flight",
-            "Scrapes in progress.",
+            "Current number of scrapes being served.",
         )?;
         let scrapes = register(
             &registry,
             prometheus::IntCounterVec::new(
                 Opts::new(
                     "promhttp_metric_handler_requests_total",
-                    "Completed scrapes by HTTP status.",
+                    "Total number of scrapes by HTTP status code.",
                 ),
                 &["code"],
             )?,
@@ -187,22 +209,50 @@ impl Member {
             leader_changes: counter(
                 &registry,
                 "etcd_server_leader_changes_seen_total",
-                "Leader changes seen.",
+                "The number of leader changes seen.",
             )?,
             failed_proposals: counter(
                 &registry,
                 "etcd_server_proposals_failed_total",
-                "Failed consensus proposals.",
+                "The total number of failed proposals seen.",
             )?,
             failed_read_indexes: counter(
                 &registry,
                 "etcd_server_read_indexes_failed_total",
-                "Failed Raft read proofs.",
+                "The total number of failed read indexes seen.",
             )?,
+            slow_read_indexes: counter(
+                &registry,
+                "etcd_server_slow_read_indexes_total",
+                "The total number of pending read indexes not in sync with leader's or timed out \
+                 read index requests.",
+            )?,
+            expired_leases: counter(
+                &registry,
+                "etcd_debugging_server_lease_expired_total",
+                "The total number of expired leases.",
+            )?,
+            promoted_learners: counter(
+                &registry,
+                "etcd_server_learner_promote_successes",
+                "The total number of successful learner promotions while this member is leader.",
+            )?,
+            health: Health {
+                success: counter(
+                    &registry,
+                    "etcd_server_health_success",
+                    "The total number of successful health checks",
+                )?,
+                failures: counter(
+                    &registry,
+                    "etcd_server_health_failures",
+                    "The total number of failed health checks",
+                )?,
+            },
             renewed_leases: counter(
                 &registry,
                 "etcd_debugging_lease_renewed_total",
-                "Successful lease renewals.",
+                "The number of renewed leases seen by the leader.",
             )?,
             late_renewals: counter(
                 &registry,

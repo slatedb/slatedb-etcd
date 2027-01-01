@@ -119,9 +119,12 @@ impl Node {
 
     pub(super) fn expire_reads(&mut self) {
         let raft = &self.raw.raft;
-        let failed = self.reads.expire(raft.term, raft.leader_id, raft.state);
-        if failed > 0 {
-            self.metrics.failed_read_indexes.inc_by(failed as u64);
+        let lost = self.reads.expire(raft.term, raft.leader_id, raft.state);
+        if lost.failed > 0 {
+            self.metrics.failed_read_indexes.inc_by(lost.failed);
+        }
+        if lost.slow > 0 {
+            self.metrics.slow_read_indexes.inc_by(lost.slow);
         }
     }
 }

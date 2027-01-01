@@ -210,7 +210,7 @@
   "etcd_debugging_mvcc_keys_total": {
     "type": "gauge",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_debugging_mvcc_pending_events_total": {
     "type": "gauge",
@@ -240,7 +240,7 @@
   "etcd_debugging_server_lease_expired_total": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_debugging_snap_save_marshalling_duration_seconds": {
     "type": "histogram",
@@ -527,12 +527,12 @@
   "etcd_mvcc_range_total": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_mvcc_txn_total": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_network_active_peers": {
     "type": "gauge",
@@ -679,12 +679,12 @@
   "etcd_server_health_failures": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_server_health_success": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_server_heartbeat_send_failures_total": {
     "type": "counter",
@@ -716,7 +716,7 @@
   "etcd_server_learner_promote_successes": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_server_proposals_applied_total": {
     "type": "gauge",
@@ -785,7 +785,7 @@
   "etcd_server_slow_read_indexes_total": {
     "type": "counter",
     "labels": [],
-    "coverage": "pending"
+    "coverage": "exported"
   },
   "etcd_server_snapshot_apply_in_progress_total": {
     "type": "gauge",

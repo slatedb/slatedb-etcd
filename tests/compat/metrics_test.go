@@ -210,6 +210,11 @@ func TestMetricsMatchEtcd(t *testing.T) {
 		require.Equal(t, shape, metricShapeOf(t, actual[name]), name)
 		require.Equal(t, shape, metricShapeOf(t, expected[name]), name)
 	}
+	for name, family := range expected {
+		if actual[name] != nil {
+			require.Equal(t, family.GetHelp(), actual[name].GetHelp(), name)
+		}
+	}
 	if runtime.GOOS == "linux" {
 		rss := actual["process_resident_memory_bytes"]
 		require.Equal(t, "gauge", metricShapeOf(t, rss).Type)
@@ -350,6 +355,7 @@ func TestMetricsExtensiveMatchesEtcd(t *testing.T) {
 		putCount := func() uint64 {
 			m := scrapeMetrics(t, cli.Endpoints()[0])
 			alertMetricShape(t, m, name)
+			require.Contains(t, m[name].GetHelp(), "application-level handled by the server")
 			for _, row := range m[name].Metric {
 				for _, l := range row.Label {
 					if l.GetName() == "grpc_method" && l.GetValue() == "Put" {
@@ -436,5 +442,95 @@ func TestMetricsBackendQuotaMatchesEtcd(t *testing.T) {
 			}
 			require.Equal(t, values[0], values[1])
 		})
+	}
+}
+
+// Each request counts as many puts, deletes, ranges and transactions as on etcd.
+func TestMetricsCountRequestsAsEtcd(t *testing.T) {
+	names := []string{"etcd_mvcc_put_total", "etcd_mvcc_delete_total", "etcd_mvcc_range_total", "etcd_mvcc_txn_total",
+		"etcd_debugging_mvcc_keys_total", "etcd_server_health_success", "etcd_server_health_failures"}
+	get, del := clientv3.OpGet("k"), clientv3.OpDelete("none")
+	put := clientv3.OpPut("k", "v")
+	found := clientv3.Compare(clientv3.ModRevision("k"), ">", 0)
+	missing := clientv3.Compare(clientv3.ModRevision("k"), "=", 0)
+	steps := []struct {
+		name string
+		run  func(ctx context.Context, cli *clientv3.Client) error
+	}{
+		{"put", func(ctx context.Context, cli *clientv3.Client) error { _, err := cli.Put(ctx, "k", "v"); return err }},
+		{"put with the old value", func(ctx context.Context, cli *clientv3.Client) error {
+			_, err := cli.Put(ctx, "k", "v", clientv3.WithPrevKV())
+			return err
+		}},
+		{"put that keeps the value", func(ctx context.Context, cli *clientv3.Client) error {
+			_, err := cli.Put(ctx, "k", "", clientv3.WithIgnoreValue())
+			return err
+		}},
+		{"get", func(ctx context.Context, cli *clientv3.Client) error { _, err := cli.Get(ctx, "k"); return err }},
+		{"serializable get", func(ctx context.Context, cli *clientv3.Client) error {
+			_, err := cli.Get(ctx, "k", clientv3.WithSerializable())
+			return err
+		}},
+		{"delete", func(ctx context.Context, cli *clientv3.Client) error {
+			_, err := cli.Delete(ctx, "none", clientv3.WithPrevKV())
+			return err
+		}},
+	}
+	for name, txn := range map[string]func(clientv3.Txn) clientv3.Txn{
+		"read-only txn":    func(txn clientv3.Txn) clientv3.Txn { return txn.If(found).Then(get, get) },
+		"txn with one put": func(txn clientv3.Txn) clientv3.Txn { return txn.If(found).Then(put) },
+		"txn that fails":   func(txn clientv3.Txn) clientv3.Txn { return txn.If(missing).Then(put).Else(get, del) },
+		"two compares":     func(txn clientv3.Txn) clientv3.Txn { return txn.If(found, found).Then(put, get) },
+		"put with an old pair": func(txn clientv3.Txn) clientv3.Txn {
+			return txn.Then(clientv3.OpPut("k", "", clientv3.WithIgnoreValue()))
+		},
+		"nested": func(txn clientv3.Txn) clientv3.Txn {
+			return txn.If(found).Then(clientv3.OpTxn([]clientv3.Cmp{found}, []clientv3.Op{get}, nil), get)
+		},
+	} {
+		steps = append(steps, struct {
+			name string
+			run  func(ctx context.Context, cli *clientv3.Client) error
+		}{name, func(ctx context.Context, cli *clientv3.Client) error {
+			_, err := txn(cli.Txn(ctx)).Commit()
+			return err
+		}})
+	}
+	steps = append(steps, struct {
+		name string
+		run  func(ctx context.Context, cli *clientv3.Client) error
+	}{"health", func(ctx context.Context, cli *clientv3.Client) error {
+		resp, err := http.Get("http://" + strings.TrimPrefix(cli.Endpoints()[0], "http://") + "/health")
+		if err != nil {
+			return err
+		}
+		return resp.Body.Close()
+	}})
+	c := newClusterSize(t, 1)
+	clients := []*clientv3.Client{client(t, c.addresses), metricsReference(t)}
+	counts := func(cli *clientv3.Client) map[string]float64 {
+		families := scrapeMetrics(t, cli.Endpoints()[0])
+		values := map[string]float64{}
+		for _, name := range names {
+			require.NotNil(t, families[name], name)
+			row := families[name].Metric[0]
+			values[name] = row.GetCounter().GetValue() + row.GetGauge().GetValue()
+		}
+		return values
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, step := range steps {
+		var changes [2]map[string]float64
+		for i, cli := range clients {
+			before := counts(cli)
+			require.NoError(t, step.run(ctx, cli), step.name)
+			after := counts(cli)
+			for name := range after {
+				after[name] -= before[name]
+			}
+			changes[i] = after
+		}
+		require.Equal(t, changes[1], changes[0], step.name)
 	}
 }

@@ -62,7 +62,7 @@ impl StateMachine {
             index == self.applied + 1,
             "non-contiguous state machine apply"
         );
-        let (result, mut batch, revision, counts) = match mvcc::prepare_with_counts(
+        let (result, mut batch, revision, mut counts) = match mvcc::prepare_with_counts(
             self.applied_state(),
             Some(&self.key_index),
             self.revision,
@@ -85,6 +85,9 @@ impl StateMachine {
         self.write_batch(batch, index).await?;
         self.applied = index;
         self.revision = revision;
+        if let Ok(response) = &result {
+            counts.kv(request, response);
+        }
         counts.publish(&self.metrics);
         Ok(Outcome { result })
     }

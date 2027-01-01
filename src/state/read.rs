@@ -125,6 +125,7 @@ impl ReadView {
             };
             histogram.observe(start.elapsed().as_secs_f64());
         }
+        self.metrics.read(request, result.as_ref().ok());
         // A storage error fails only this read, and the client retries. A deleted checkpoint
         // object or an expired pin is one, so the retry reads a new view. Only an error of the
         // member's own invariants stops the member.

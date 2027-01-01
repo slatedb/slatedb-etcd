@@ -7,7 +7,7 @@ use std::time::Duration;
 use prometheus::{exponential_buckets, Histogram, HistogramOpts};
 
 pub(super) const RTT_NAME: &str = "etcd_network_peer_round_trip_time_seconds";
-const RTT_HELP: &str = "Time from a sampled Raft batch to its transport receipt.";
+const RTT_HELP: &str = "Round-Trip-Time histogram between peers";
 
 #[derive(Default)]
 pub(crate) struct PeerTraffic {
@@ -77,22 +77,22 @@ pub(super) fn collect(
     for (name, help, metrics) in [
         (
             "etcd_network_peer_sent_bytes_total",
-            "Raft payload bytes accepted by the peer, or queued on its Flow stream.",
+            "The total number of bytes sent to peers.",
             sent,
         ),
         (
             "etcd_network_peer_received_bytes_total",
-            "Received Raft payload bytes.",
+            "The total number of bytes received from peers.",
             received,
         ),
         (
             "etcd_network_peer_sent_failures_total",
-            "Failed outbound Raft messages.",
+            "The total number of send failures from peers.",
             failures,
         ),
         (
             "etcd_network_disconnected_peers_total",
-            "Losses of an active peer connection.",
+            "The total number of disconnected peers.",
             disconnected,
         ),
     ] {

@@ -150,6 +150,7 @@ impl StateMachine {
                     match prepared {
                         Ok((reply, next)) => {
                             revision = next;
+                            counts.kv(put.request, &reply);
                             Ok(reply)
                         }
                         Err(mvcc::ApplyError::Request(error)) => Err(error),

@@ -134,7 +134,7 @@ impl KeyIndex {
         self.get(row_key.strip_prefix(CURRENT)?)
     }
 
-    #[cfg(test)]
+    /// The number of current keys.
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
     }

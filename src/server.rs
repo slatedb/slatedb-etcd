@@ -684,7 +684,7 @@ impl Server {
             diagnostics.clone(),
         );
         // Like etcd, both listeners serve metrics and health; only the client serves `/version`.
-        let health = crate::grpc::health_router(events.clone());
+        let health = crate::grpc::health_router(events.clone(), node.metrics.health.clone());
         let metrics_app = node
             .metrics
             .scrape_router(events.clone())
