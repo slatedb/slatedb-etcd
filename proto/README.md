@@ -1,6 +1,7 @@
 # Protocol definitions
 
 These files contain the etcd v3 data, Auth, Cluster, and Maintenance messages and service paths.
+`v3lock.proto` and `v3election.proto` contain the Lock and Election services of the etcd server.
 They preserve field numbers and enum values from etcd v3.6.5.
 The source project uses the Apache License 2.0. See the root LICENSE file.
 
@@ -9,6 +10,8 @@ Sources:
 - https://github.com/etcd-io/etcd/blob/v3.6.5/api/etcdserverpb/rpc.proto
 - https://github.com/etcd-io/etcd/blob/v3.6.5/api/mvccpb/kv.proto
 - https://github.com/etcd-io/etcd/blob/v3.6.5/api/authpb/auth.proto
+- https://github.com/etcd-io/etcd/tree/v3.6.5/server/etcdserver/api/v3lock/v3lockpb
+- https://github.com/etcd-io/etcd/tree/v3.6.5/server/etcdserver/api/v3election/v3electionpb
 
 The adaptation removes Go generator options, version annotations, and unrelated services.
 It does not require the Go or Google HTTP annotation imports.

@@ -804,6 +804,12 @@ impl Server {
         self.config.peer_listen.unwrap_or(self.config.listen)
     }
 
+    /// Tests: the event queue of the node, for a gRPC service outside the listeners.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> tokio::sync::mpsc::Sender<crate::node::Event> {
+        self.events.clone()
+    }
+
     /// Tests: hold apply while `held` is true. Raft still commits entries, but no job that
     /// changes the state or prepares puts starts. Release the hold before `shutdown`.
     #[cfg(test)]
@@ -988,6 +994,9 @@ fn resolve_port(address: &mut String, listener: SocketAddr) -> Result<()> {
 
 #[cfg(test)]
 mod raft_state_tests;
+
+#[cfg(test)]
+mod concurrency_tests;
 
 #[cfg(test)]
 mod host_metrics_tests;

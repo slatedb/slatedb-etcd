@@ -81,8 +81,9 @@ impl GrpcMethod {
     }
 }
 
-/// The meters of one method. etcd methods have them from the start, as etcd's do. Host
-/// methods get them at their first call, as the services that Go PD adds to etcd's server.
+/// The meters of one method. etcd methods have them from the start, as etcd's do. Lock, Election,
+/// and host methods get them at their first call, as the services that etcd and Go PD add to
+/// etcd's server after it predefines the series.
 struct Entry {
     labels: GrpcMethod,
     meters: OnceLock<Arc<Method>>,
@@ -233,12 +234,15 @@ impl Observer {
                 shape,
             });
         }
+        let late = GrpcMethod::described(&descriptors, crate::grpc::app::is_replaceable);
         let mut methods = HashMap::new();
-        for (labels, eager) in etcd
-            .into_iter()
-            .map(|method| (method, true))
-            .chain(host.iter().map(|method| (method.clone(), false)))
-        {
+        // The first entry of a path wins, so a host service replaces Lock or Election here too.
+        for (labels, eager) in etcd.into_iter().map(|method| (method, true)).chain(
+            host.iter()
+                .cloned()
+                .chain(late)
+                .map(|method| (method, false)),
+        ) {
             let entry = Entry {
                 meters: OnceLock::new(),
                 labels,

@@ -223,6 +223,7 @@ member before the transfer. It requires a separate peer listener.
 
 Rust callers can use the generated Tonic clients in `proto::etcdserverpb`.
 These clients expose KV, Txn, Watch, Lease, Auth, Cluster, and Maintenance methods.
+`proto::v3lockpb` and `proto::v3electionpb` have the clients of the Lock and Election services.
 Requests use the same gRPC handlers as external clients, including authentication and authorization.
 The lifecycle API does not expose unrestricted access to the state machine.
 
@@ -243,6 +244,7 @@ config.host_services = HostServices::default()
 The services must use the Tonic 0.14 and axum 0.8 versions of this crate.
 The built-in etcd services and HTTP paths keep precedence.
 `start` rejects a gRPC service with a built-in name, such as `etcdserverpb.KV`.
+A host service named `v3lockpb.Lock` or `v3electionpb.Election` replaces the service of the member.
 It also rejects a service name that is added twice.
 It also rejects a gRPC service that no descriptor set of `add_grpc_descriptors` describes.
 `tonic_prost_build::Builder::file_descriptor_set_path` writes such a set.
