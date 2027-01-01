@@ -196,7 +196,7 @@ S3-compatible service in place of RustFS. See [remote storage](docs/remote-stora
 ### Known limits
 
 - Native backups differ from etcd bbolt snapshots. Use the native restore flag, not `etcdutl`.
-- Binary Downgrade returns Unimplemented. Lease remaining TTL is not checkpointed.
+- Downgrade accepts no target version. Lease remaining TTL is not checkpointed.
 - Large scans do not have a memory limit yet. Native backups stream with bounded memory, and
   each row has a 64 MiB limit.
 - A lost S3 object affects every member, because the members share one copy of the state.

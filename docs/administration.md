@@ -240,6 +240,7 @@ the background. A member with other recovery flags than the first one refuses to
 have no effect after the first start. `--recovery-bump-revision` needs `--restore-snapshot`, so
 remove them together.
 
-Downgrade authenticates the administrator and returns Unimplemented.
+Downgrade authenticates the administrator and accepts no target version: VALIDATE and ENABLE fail
+with "invalid downgrade target version", also for 3.5. CANCEL has nothing to cancel and succeeds.
 The SlateDB format cannot run an older etcd binary. No rolling binary downgrade is claimed.
 Status advertises the compatible etcd API version, not a shared on-disk format.

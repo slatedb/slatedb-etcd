@@ -8,6 +8,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc/status"
 )
@@ -69,6 +70,59 @@ func TestDifferentialEmptyTxnOperation(t *testing.T) {
 			_, err := pb.NewKVClient(api.ActiveConnection()).Txn(ctx, request)
 			return err
 		}, actual, expected)
+	}
+}
+
+func TestDifferentialDowngrade(t *testing.T) {
+	c := newCluster(t)
+	actual, expected := client(t, c.addresses), reference(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	downgrade := func(api *clientv3.Client, action pb.DowngradeRequest_DowngradeAction, version string) (*pb.DowngradeResponse, error) {
+		return pb.NewMaintenanceClient(api.ActiveConnection()).Downgrade(ctx,
+			&pb.DowngradeRequest{Action: action, Version: version})
+	}
+	// A new etcd cluster has version 3.0 until the leader learns the version of each member.
+	require.Eventually(t, func() bool {
+		_, err := downgrade(expected, pb.DowngradeRequest_VALIDATE, "3.5")
+		return err == nil
+	}, 10*time.Second, 50*time.Millisecond)
+	same := func(action pb.DowngradeRequest_DowngradeAction, version string) {
+		t.Helper()
+		t.Logf("%v %q", action, version)
+		sameFailure(t, func(api *clientv3.Client) error {
+			_, err := downgrade(api, action, version)
+			return err
+		}, actual, expected)
+	}
+	for _, action := range []pb.DowngradeRequest_DowngradeAction{pb.DowngradeRequest_VALIDATE, pb.DowngradeRequest_ENABLE} {
+		for _, version := range []string{
+			// Not a version.
+			"", "3", "3.", "3.5.", "v3.5", "3.5.0.1", "3.5-rc", "3.5+b", "3.5.0-a..b", "3.5.0-a_b",
+			"3.5.0+a+b", " 3.5", "-3.5.0", "+3.5", "3.x", "3.5.9223372036854775808",
+			// Not a target.
+			"3.4", "3.6", "3.6.5", "3.7", "2.5", "4.5", "0.0", "3.4.0-", "3.4.0+", "3.4.0+a-b",
+			"3.4.0-rc.1+build", "03.004", "3.4.9223372036854775807",
+		} {
+			same(action, version)
+		}
+	}
+	same(pb.DowngradeRequest_DowngradeAction(9), "3.5")
+
+	// There is never a downgrade to cancel.
+	a, err := downgrade(actual, pb.DowngradeRequest_CANCEL, "")
+	require.NoError(t, err)
+	b, err := downgrade(expected, pb.DowngradeRequest_CANCEL, "")
+	require.NoError(t, err)
+	require.Equal(t, b.Version, a.Version)
+	require.Equal(t, b.Header.Revision, a.Header.Revision)
+
+	// etcd accepts the minor version before its own. The SlateDB format has no such version.
+	for _, version := range []string{"3.5", "3.5.9", "03.005", "3.5.0-rc.1+build", "3.5.0-", "3.5.0+"} {
+		_, err = downgrade(expected, pb.DowngradeRequest_VALIDATE, version)
+		require.NoError(t, err, version)
+		_, err = downgrade(actual, pb.DowngradeRequest_VALIDATE, version)
+		require.Equal(t, rpctypes.ErrInvalidDowngradeTargetVersion, rpctypes.Error(err), version)
 	}
 }
 

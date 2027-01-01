@@ -25,8 +25,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/framework/config"
@@ -78,16 +77,16 @@ func TestDowngradeWithUserAuth(t *testing.T) {
 	testDowngradeWithAuth(t, false, true, WithAuth("user0", "user0Pass"))
 }
 
-// SlateDB cannot run etcd binaries. This probe checks authorization before that format error.
+// No etcd binary can read the SlateDB format, so after authorization no target version is valid.
 func testDowngradeWithAuth(t *testing.T, connectError, operationError bool, opts ...config.ClientOption) {
 	testMaintenanceOperationWithAuth(t, connectError, operationError,
 		func(ctx context.Context, cc intf.Client) error {
 			_, err := cc.(integrationClient).Client.Downgrade(ctx, clientv3.DowngradeValidate, "3.5")
 			if !operationError {
-				require.Equal(t, codes.Unimplemented, status.Code(err))
+				require.Equal(t, rpctypes.ErrInvalidDowngradeTargetVersion, err)
 				return nil
 			}
-			require.NotEqual(t, codes.Unimplemented, status.Code(err))
+			require.NotEqual(t, rpctypes.ErrInvalidDowngradeTargetVersion, err)
 			return err
 		}, opts...)
 }
