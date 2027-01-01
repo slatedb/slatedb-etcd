@@ -1126,7 +1126,7 @@ impl Service {
 
     async fn watch_stream(
         &self,
-        input: tonic::Streaming<WatchRequest>,
+        input: impl Requests,
         tx: &Output,
         require_leader: bool,
         credentials: crate::auth::Credentials,
@@ -1269,6 +1269,17 @@ impl Service {
     }
 }
 
+/// The requests of a watch stream, from a client or from this member.
+pub(super) trait Requests:
+    tokio_stream::Stream<Item = Result<WatchRequest, Status>> + Send + Unpin + 'static
+{
+}
+
+impl<S> Requests for S where
+    S: tokio_stream::Stream<Item = Result<WatchRequest, Status>> + Send + Unpin + 'static
+{
+}
+
 /// Bytes that the reader of a stream holds before the stream loop takes them: each request's
 /// encoded size plus the size of its queue entry.
 const READ_AHEAD_BYTES: usize = 1 << 20;
@@ -1292,10 +1303,7 @@ impl Drop for Reader {
 /// buffers, where h2 would close the connection. At most `READ_AHEAD_BYTES` of requests wait
 /// for the loop, plus one; then the reader stops reading. Each request carries its share of the
 /// budget until the loop drops it.
-fn read_ahead<S>(mut input: S) -> (mpsc::UnboundedReceiver<ReadAhead>, Reader)
-where
-    S: tokio_stream::Stream<Item = Result<WatchRequest, Status>> + Send + Unpin + 'static,
-{
+fn read_ahead(mut input: impl Requests) -> (mpsc::UnboundedReceiver<ReadAhead>, Reader) {
     use tokio_stream::StreamExt;
     let budget = Arc::new(tokio::sync::Semaphore::new(READ_AHEAD_BYTES));
     let (requests, received) = mpsc::unbounded_channel();
@@ -1353,13 +1361,12 @@ async fn send_events(
     send(tx, response).await
 }
 
-#[tonic::async_trait]
-impl Watch for Service {
-    type WatchStream = ReceiverStream<Result<WatchResponse, Status>>;
-    async fn watch(
+impl Service {
+    /// Serve a watch stream in its own task. The stream ends when the caller drops the responses.
+    pub(super) fn open_watch(
         &self,
-        request: Request<tonic::Streaming<WatchRequest>>,
-    ) -> Result<Response<Self::WatchStream>, Status> {
+        request: Request<impl Requests>,
+    ) -> ReceiverStream<Result<WatchResponse, Status>> {
         let meters = request
             .extensions()
             .get::<Arc<crate::metrics::WatchMeters>>()
@@ -1382,7 +1389,18 @@ impl Watch for Service {
                 let _ = tx.send(Err(error)).await;
             }
         });
-        Ok(Response::new(ReceiverStream::new(rx)))
+        ReceiverStream::new(rx)
+    }
+}
+
+#[tonic::async_trait]
+impl Watch for Service {
+    type WatchStream = ReceiverStream<Result<WatchResponse, Status>>;
+    async fn watch(
+        &self,
+        request: Request<tonic::Streaming<WatchRequest>>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        Ok(Response::new(self.open_watch(request)))
     }
 }
 
