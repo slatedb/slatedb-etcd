@@ -23,7 +23,9 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 ```
 
 All nodes must use the same token configuration. The token store has a 10,000-token limit.
-Auth changes invalidate existing tokens. The official client obtains a new token when required.
+A new password and the deletion of a user end the tokens of that user. Disabling Auth ends all of
+them. An RS256 token stays valid until it expires, but KV requests refuse it after any Auth change,
+as in etcd. The official client obtains a new token when required.
 TLS client authentication can use a certificate CN as the user name, including passwordless users.
 Use TLS for password authentication on an untrusted transport.
 

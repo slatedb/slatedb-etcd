@@ -348,6 +348,8 @@ fn credentials<T>(request: &Request<T>) -> crate::auth::Credentials {
         token: request
             .metadata()
             .get("token")
+            // The name that etcd's HTTP gateway uses.
+            .or_else(|| request.metadata().get("authorization"))
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned(),
