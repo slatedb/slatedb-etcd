@@ -130,10 +130,12 @@ impl StateMachine {
                 };
                 Ok(json!({"header": mvcc::header(self.revision), "alarms": response}))
             }
-            Command::Downgrade(_) => Err(KvError::new(
-                Code::Unimplemented,
-                "binary downgrade is not supported by the SlateDB storage format",
-            )),
+            Command::Downgrade(request) => {
+                downgrade(request)?;
+                let mut minor = crate::ETCD_API_VERSION.to_owned();
+                minor.truncate(minor.rfind('.').unwrap_or(minor.len()));
+                Ok(json!({"header": mvcc::header(self.revision), "version": minor}))
+            }
             _ => Err(KvError::new(
                 Code::InvalidArgument,
                 "invalid maintenance command",
@@ -517,9 +519,47 @@ pub(crate) async fn compact_all(
     }
 }
 
+/// Answer a Downgrade as etcd does, except for the one target that etcd accepts. An older etcd
+/// cannot read the SlateDB format, so no target is valid here and no downgrade ever starts.
+fn downgrade(request: &DowngradeRequest) -> Result<(), KvError> {
+    use downgrade_request::DowngradeAction;
+    match DowngradeAction::try_from(request.action) {
+        Ok(DowngradeAction::Validate | DowngradeAction::Enable) => Err(KvError::new(
+            Code::InvalidArgument,
+            if is_version(&request.version) {
+                "invalid downgrade target version"
+            } else {
+                "wrong downgrade target version format"
+            },
+        )),
+        // etcd logs that there is nothing to cancel and answers with the cluster version.
+        Ok(DowngradeAction::Cancel) => Ok(()),
+        Err(_) => Err(KvError::new(Code::Unknown, "unknown method")),
+    }
+}
+
+/// Whether etcd's `convertToClusterVersion` accepts `text`: `MAJOR.MINOR`, or a semantic version
+/// as go-semver reads it, where a number may start with zeros.
+fn is_version(text: &str) -> bool {
+    let (rest, metadata) = text.split_once('+').unwrap_or((text, ""));
+    let (numbers, pre_release) = rest.split_once('-').unwrap_or((rest, ""));
+    let identifier = |id: &str| {
+        id.is_empty()
+            || id.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    };
+    // The signs are gone from `numbers`, so `parse` accepts digits only.
+    let parsed: Vec<_> = numbers.split('.').map(str::parse::<i64>).collect();
+    parsed.iter().all(Result::is_ok)
+        && (parsed.len() == 3 || parsed.len() == 2 && numbers.len() == text.len())
+        && identifier(pre_release)
+        && identifier(metadata)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::alarm_text;
+    use super::{alarm_text, is_version};
     use crate::proto::etcdserverpb::{AlarmMember, AlarmType};
 
     /// etcd puts `AlarmMember.String()`, the compact protobuf text, in `Status.errors`.
@@ -539,5 +579,42 @@ mod tests {
         assert_eq!(text(0, nospace), "alarm:NOSPACE ");
         assert_eq!(text(7, 9), "memberID:7 alarm:9 ");
         assert_eq!(text(0, AlarmType::None as i32), "");
+    }
+
+    /// The differential test `TestDifferentialDowngrade` sends the same texts to etcd.
+    #[test]
+    fn downgrade_versions_follow_go_semver() {
+        for good in [
+            "3.5",
+            "3.5.9",
+            "03.005",
+            "3.5.0-rc.1+build",
+            "3.5.0-",
+            "3.5.0+",
+            "3.5.0+a-b",
+            "3.5.9223372036854775807",
+        ] {
+            assert!(is_version(good), "{good}");
+        }
+        for bad in [
+            "",
+            "3",
+            "3.",
+            "3.5.",
+            "v3.5",
+            "3.5.0.1",
+            "3.5-rc",
+            "3.5+b",
+            "3.5.0-a..b",
+            "3.5.0-a_b",
+            "3.5.0+a+b",
+            " 3.5",
+            "-3.5.0",
+            "+3.5",
+            "3.x",
+            "3.5.9223372036854775808",
+        ] {
+            assert!(!is_version(bad), "{bad}");
+        }
     }
 }

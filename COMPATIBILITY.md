@@ -31,7 +31,7 @@ It runs single-voter, three-voter, client TLS, and peer TLS configurations.
 The targeted member report also checks strict promotion from one initial voter.
 The common adapter no longer skips Auth, Cluster, Maintenance, TLS, or physical Compact.
 Three upstream Maintenance TODO helpers now exercise the native APIs.
-The Downgrade helper checks authorization and the explicit unsupported binary-format result.
+The Downgrade helper checks authorization and that no target version is valid.
 It does not assert that an etcd binary downgrade works.
 
 Reports:
@@ -119,7 +119,8 @@ Each waiting call watches with the token of its own caller. etcd shares one watc
 the token of the first caller, between all waiting calls.
 A revoked permission or an expired token ends a waiting call at once, as it ends a Watch.
 etcd fails such a call only when its wait is over.
-Downgrade returns Unimplemented after administrator authorization.
+Downgrade answers as etcd, except for the version that etcd 3.6 can downgrade to, 3.5. It gets
+"invalid downgrade target version" here, because no etcd can read the SlateDB format.
 With Auth on, Alarm needs the root role. etcd lets any client change alarms.
 Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd
 does not do. `--auto-tls` and `--peer-auto-tls` are supported.
