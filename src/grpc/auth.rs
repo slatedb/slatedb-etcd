@@ -106,22 +106,17 @@ impl auth_server::Auth for Service {
             .await
             .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?
             .map_err(|e| Status::unavailable(e.error))?;
-        let user: Option<crate::auth::User> =
-            serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?;
-        let error = || {
-            Status::invalid_argument(
-                "etcdserver: authentication failed, invalid user ID or password",
-            )
-        };
-        let user = user.filter(|u| !u.no_password).ok_or_else(error)?;
-        let hash = user.password.clone();
+        let stored: String = decode(value)?;
+        let hash = stored.clone();
         let password = request.get_ref().password.clone();
         let verified = tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash))
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .unwrap_or(false);
         if !verified {
-            return Err(error());
+            return Err(Status::invalid_argument(
+                "etcdserver: authentication failed, invalid user ID or password",
+            ));
         }
         let (token, expires) = self
             .tokens
@@ -129,7 +124,7 @@ impl auth_server::Auth for Service {
             .map_err(|e| Status::internal(e.to_string()))?;
         let command = Command::IssueToken {
             name: request.get_ref().name.clone(),
-            password: user.password,
+            password: stored,
             token,
             expires,
         };

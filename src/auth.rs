@@ -142,6 +142,29 @@ impl Store {
         }
     }
 
+    /// The password hash that Authenticate compares with the password of the request.
+    pub fn password(&self, name: &str) -> Result<&str> {
+        if !self.enabled {
+            return Err(KvError::new(
+                Code::FailedPrecondition,
+                "authentication is not enabled",
+            ));
+        }
+        match self.users.get(name) {
+            Some(user) if !user.no_password => Ok(&user.password),
+            // etcd has no gRPC error for this one, so its text goes out as it is.
+            Some(_) => {
+                let mut error = KvError::new(Code::Unknown, "");
+                error.message =
+                    "auth: authentication failed, password was given for no password user".into();
+                Err(error)
+            }
+            None => Err(invalid(
+                "authentication failed, invalid user ID or password",
+            )),
+        }
+    }
+
     pub fn authenticated(&self, auth: &Credentials) -> Result<()> {
         if self.enabled {
             self.identity(auth)?;
