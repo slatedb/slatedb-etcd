@@ -34,17 +34,25 @@ func TestBoundedLogCacheRecoversLaggingFollower(t *testing.T) {
 				require.NoError(t, err)
 				last = reply.Header.Revision
 			}
-			before, err := c.http(leader, "/status", nil)
-			require.NoError(t, err)
+			// A Put can get its reply before the leader publishes it. Its log entry is pending until
+			// then.
+			var before, memory map[string]any
+			require.Eventually(t, func() bool {
+				var err error
+				before, err = c.http(leader, "/status", nil)
+				if err != nil {
+					return false
+				}
+				memory = before["log_memory"].(map[string]any)
+				return memory["pending_bytes"].(float64) == 0
+			}, 5*time.Second, 10*time.Millisecond)
 			require.EqualValues(t, 0, before["snapshot_index"])
-			memory := before["log_memory"].(map[string]any)
 			require.LessOrEqual(t, memory["cache_bytes"].(float64), float64(1024))
-			require.EqualValues(t, 0, memory["pending_bytes"])
 			delay := 2500
 			if fail {
 				delay = 0
 			}
-			_, err = c.http(leader, "/debug/log-read-fault", map[string]any{
+			_, err := c.http(leader, "/debug/log-read-fault", map[string]any{
 				"delay_ms": delay, "fail": fail,
 			})
 			require.NoError(t, err)
