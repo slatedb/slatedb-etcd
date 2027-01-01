@@ -185,6 +185,7 @@ S3-compatible service in place of RustFS. See [remote storage](docs/remote-stora
 | --- | --- |
 | KV and Txn | Binary data, MVCC, historical reads, nested transactions, and Safe ReadIndex |
 | Watch and Lease | Durable event replay, progress, fragments, keepalive, expiry, and recovery |
+| Lock and Election | The `v3lockpb.Lock` and `v3electionpb.Election` services of etcd |
 | Auth | Users, roles, range grants, bcrypt passwords, simple tokens, and RS256 JWT |
 | Cluster | Learner join, catch-up, promotion, member changes, and leader transfer |
 | Maintenance | Status, health, HashKV, alarms, native backups, restore, and defragmentation |

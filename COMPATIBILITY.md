@@ -112,6 +112,13 @@ earlier barrier waits waits behind it. A Cancel of a create that still waits ret
 Canceled, also for the first create of a stream, where etcd returns Created and then Canceled.
 This matters only to clients that pick their own watch IDs.
 See [Shared state](docs/shared-state.md).
+The Lock and Election services return the keys, headers, error codes, and texts of etcd.
+Most of their errors have the code Unknown, because etcd returns the errors of its Go client.
+As in etcd, a waiter that cancels while Auth is on leaves its key until its lease ends.
+Each waiting call watches with the token of its own caller. etcd shares one watch stream, with
+the token of the first caller, between all waiting calls.
+A revoked permission or an expired token ends a waiting call at once, as it ends a Watch.
+etcd fails such a call only when its wait is over.
 Downgrade returns Unimplemented after administrator authorization.
 With Auth on, Alarm needs the root role. etcd lets any client change alarms.
 Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd

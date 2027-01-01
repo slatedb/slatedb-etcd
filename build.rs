@@ -9,6 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(
             &[
                 "proto/rpc.proto",
+                "proto/v3lock.proto",
+                "proto/v3election.proto",
                 "proto/kv.proto",
                 "proto/peer.proto",
                 "proto/command.proto",

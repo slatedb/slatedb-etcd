@@ -79,6 +79,7 @@ Host calls also count in `etcd_server_client_requests_total` and in the client b
 
 A host method gets its series at its first call, and a status code gets its series when a call
 ends with it. Go PD shows the same: etcd predefines the series of its own services only.
+The Lock and Election methods also get their series at their first call, as in etcd.
 A call to a method that the descriptors do not name is not counted.
 Client version labels accept one or two digits after `3.`. Other values use `other`.
 An absent version uses `unknown`.

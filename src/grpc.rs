@@ -9,6 +9,7 @@ mod admission;
 pub(crate) mod app;
 mod auth;
 mod cluster;
+mod concurrency;
 mod forwarding;
 mod health;
 pub(crate) use health::{http_router as health_router, version_router};
@@ -25,6 +26,8 @@ use crate::proto::etcdserverpb::kv_server::{Kv, KvServer};
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::*;
+use crate::proto::v3electionpb::election_server::ElectionServer;
+use crate::proto::v3lockpb::lock_server::LockServer;
 
 /// Serializable point reads evaluated in gRPC tasks at once. More wait in the owner's queue.
 const MAX_LOCAL_READS: usize = 1024;
@@ -83,6 +86,8 @@ pub(crate) struct Servers {
     pub(crate) kv: KvServer<Service>,
     pub(crate) lease: lease_server::LeaseServer<Service>,
     pub(crate) watch: watch_server::WatchServer<Service>,
+    pub(crate) lock: LockServer<Service>,
+    pub(crate) election: ElectionServer<Service>,
 }
 
 /// The largest encoded KV response. etcd sends up to `math.MaxInt32` bytes, so an unpaginated
@@ -157,6 +162,8 @@ impl Servers {
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
             lease: lease_server::LeaseServer::new(service.clone())
                 .max_decoding_message_size(receive),
+            lock: LockServer::new(service.clone()).max_decoding_message_size(receive),
+            election: ElectionServer::new(service.clone()).max_decoding_message_size(receive),
             watch: watch_server::WatchServer::new(service)
                 .max_decoding_message_size(receive)
                 .max_encoding_message_size(64 * 1024 * 1024),
@@ -173,6 +180,8 @@ impl Servers {
             .route_service("/etcdserverpb.KV/{*method}", self.kv)
             .route_service("/etcdserverpb.Lease/{*method}", self.lease)
             .route_service("/etcdserverpb.Watch/{*method}", self.watch)
+            .route_service("/v3lockpb.Lock/{*method}", self.lock)
+            .route_service("/v3electionpb.Election/{*method}", self.election)
             // The same status mapping as `app::App`, for callers of this router.
             .layer(axum::middleware::map_response(
                 |response: axum::response::Response| async move { map_oversize(response) },

@@ -38,6 +38,16 @@ enum Route {
     Kv,
     Lease,
     Watch,
+    Lock,
+    Election,
+}
+
+impl Route {
+    /// Return true for the services that only the client listener has, as in etcd. A host service
+    /// with the same name replaces them.
+    fn replaceable(self) -> bool {
+        matches!(self, Self::Lock | Self::Election)
+    }
 }
 
 /// Match `/<service>/<method>` like the axum route `/<service>/{*method}`: the method is
@@ -56,6 +66,8 @@ fn route(path: &str) -> Option<Route> {
         "etcdserverpb.Maintenance" => Route::Maintenance,
         "etcdserverpb.Auth" => Route::Auth,
         "grpc.health.v1.Health" => Route::Health,
+        "v3lockpb.Lock" => Route::Lock,
+        "v3electionpb.Election" => Route::Election,
         _ => return None,
     })
 }
@@ -63,9 +75,16 @@ fn route(path: &str) -> Option<Route> {
 /// The peer transport. The single listener of a member serves it next to the etcd services.
 const PEER_SERVICE: &str = "slatedb.peer.Transport";
 
-/// Return true when a built-in gRPC service of either listener has the name `name`.
+/// Return true when a built-in gRPC service of either listener has the name `name`, and a host
+/// service cannot replace it.
 pub(crate) fn is_builtin(name: &str) -> bool {
-    name == PEER_SERVICE || route(&format!("/{name}/method")).is_some()
+    name == PEER_SERVICE
+        || route(&format!("/{name}/method")).is_some_and(|route| !route.replaceable())
+}
+
+/// Return true when `name` is a built-in gRPC service that a host service can replace.
+pub(crate) fn is_replaceable(name: &str) -> bool {
+    route(&format!("/{name}/method")).is_some_and(Route::replaceable)
 }
 
 /// The gRPC services of the host on the client listener. See `server::HostServices`.
@@ -88,6 +107,22 @@ struct Inner {
 pub(crate) struct App {
     inner: Arc<Inner>,
     user: Option<VerifiedUser>,
+}
+
+impl Inner {
+    /// The built-in service of `path` on this listener.
+    fn route(&self, path: &str) -> Option<Route> {
+        route(path).filter(|route| {
+            !route.replaceable()
+                || !matches!(self.listener, Some(Listener::Peer)) && self.host(path).is_none()
+        })
+    }
+
+    /// The host services, if one of them has `path`.
+    fn host(&self, path: &str) -> Option<&HostGrpc> {
+        let host = self.host.as_ref()?;
+        host.names.contains(&service(path)?).then_some(host)
+    }
 }
 
 impl App {
@@ -141,12 +176,9 @@ where
         if let Some(user) = &self.user {
             req.extensions_mut().insert(user.clone());
         }
-        let Some(route) = route(req.uri().path()) else {
-            // Built-in names never reach the host: `Server::start` rejects them.
-            let host = inner.host.as_ref().filter(|host| {
-                service(req.uri().path()).is_some_and(|name| host.names.contains(&name))
-            });
-            let Some(host) = host else {
+        let Some(route) = inner.route(req.uri().path()) else {
+            // Other built-in names never reach the host: `Server::start` rejects them.
+            let Some(host) = inner.host(req.uri().path()) else {
                 return AppFuture::Http(Box::new(inner.fallback.clone().call(req)));
             };
             // The host methods share the per-call meters of the etcd methods.
@@ -167,7 +199,8 @@ where
             }
             None => {}
         }
-        if route == Route::Watch {
+        // Lock and Election watch keys too.
+        if route == Route::Watch || route.replaceable() {
             if let Some(watch) = &inner.watch {
                 extensions.insert(watch.clone());
             }
@@ -185,6 +218,8 @@ where
             Route::Maintenance => servers.maintenance.clone().call(req),
             Route::Auth => servers.auth.clone().call(req),
             Route::Health => servers.health.clone().call(req),
+            Route::Lock => servers.lock.clone().call(req),
+            Route::Election => servers.election.clone().call(req),
         };
         AppFuture::Grpc { fut, outgoing }
     }
@@ -287,6 +322,8 @@ mod tests {
             ("etcdserverpb.Maintenance", Route::Maintenance),
             ("etcdserverpb.Auth", Route::Auth),
             ("grpc.health.v1.Health", Route::Health),
+            ("v3lockpb.Lock", Route::Lock),
+            ("v3electionpb.Election", Route::Election),
         ];
         let mut router = axum::Router::new();
         for (service, _) in services {
@@ -328,7 +365,7 @@ mod tests {
         }
     }
 
-    /// Host services may use any name that no listener serves.
+    /// Host services may use any name that no listener serves, and the names of Lock and Election.
     #[test]
     fn builtin_names_cover_both_listeners() {
         for name in [
@@ -343,13 +380,11 @@ mod tests {
         ] {
             assert!(is_builtin(name), "{name}");
         }
-        for name in [
-            "pdpb.PD",
-            "etcdserverpb.Unknown",
-            "etcdserverpb.kv",
-            "v3electionpb.Election",
-        ] {
-            assert!(!is_builtin(name), "{name}");
+        for name in ["pdpb.PD", "etcdserverpb.Unknown", "etcdserverpb.kv"] {
+            assert!(!is_builtin(name) && !is_replaceable(name), "{name}");
+        }
+        for name in ["v3lockpb.Lock", "v3electionpb.Election"] {
+            assert!(!is_builtin(name) && is_replaceable(name), "{name}");
         }
     }
 }

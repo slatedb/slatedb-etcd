@@ -195,6 +195,10 @@ python3 scripts/check-compat.py --run '^TestOfficialClientWorkflows$' \
   --output tmp/test-results/client-workflows.json
 ```
 
+`TestDifferentialLockElection` runs the server-side Lock and Election services on a leader, a
+follower, and real etcd through the raw clients. It compares every response, error, and key.
+It covers waits, cancels, lease loss, changes of leader, and Auth.
+
 `TestAdminCompatibility` checks Auth, Cluster, Maintenance, and physical Compact support.
 `TestDifferentialHashKV` compares exact revision hashes with real etcd.
 The documented native backup and binary downgrade limits remain explicit.

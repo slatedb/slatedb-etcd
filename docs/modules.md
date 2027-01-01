@@ -32,6 +32,7 @@ The table gives the responsibility of each module. A module is not always the ow
 | `lock` | Measure the wait and hold times of the hot std locks |
 | `server` | Start listeners, report readiness, and join workers at shutdown |
 | `grpc` | Validate public requests and encode etcd responses |
+| `grpc/concurrency` | Serve etcd's Lock and Election through the KV, Lease, and Watch services |
 | `grpc/forwarding` | Resolve peer channels and wait for local revision progress |
 | `node/forwarding` | Publish applied routes and the member revision |
 | `command` | Encode and decode internal Raft commands |

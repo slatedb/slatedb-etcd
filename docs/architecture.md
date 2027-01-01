@@ -24,7 +24,7 @@ Each replica keeps its own durable Raft directory. All replicas share one SlateD
 S3-compatible store. Only the leader writes it. See [shared state](shared-state.md).
 Remote listeners require separate client and peer ports with mutual TLS.
 
-KV, Txn, Compact, Watch, Lease, Auth, and Cluster are implemented.
+KV, Txn, Compact, Watch, Lease, Auth, Cluster, Lock, and Election are implemented.
 Maintenance, TLS, backend quotas, and physical compaction have local integration coverage.
 Native snapshots and backend hashes do not use the etcd bbolt format. Binary downgrade is
 unsupported.
