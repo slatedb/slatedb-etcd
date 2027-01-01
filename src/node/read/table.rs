@@ -69,6 +69,15 @@ struct RevisionWaiter {
     started: Instant,
 }
 
+/// The read batches that lost their proof.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::node) struct Lost {
+    /// The leader changed.
+    pub(in crate::node) failed: u64,
+    /// The leader gave no proof in time.
+    pub(in crate::node) slow: u64,
+}
+
 /// The read side of one member.
 ///
 /// A linearizable read waits here for its ReadIndex proof, then for the local apply to reach
@@ -408,18 +417,19 @@ impl ReadIndexTable {
     /// because the applied index only grows. Until it runs, it still has 5 s in all: a stalled
     /// apply or a busy executor fails it with Unavailable, and the client retries on another
     /// member. Once it runs, only the executor limit bounds it.
-    pub(in crate::node) fn expire(&mut self, term: u64, leader: u64, role: StateRole) -> usize {
+    pub(in crate::node) fn expire(&mut self, term: u64, leader: u64, role: StateRole) -> Lost {
         let now = Instant::now();
+        let deposed = |read: &PendingRead| {
+            read.index.is_none()
+                && (leader == 0 || read.leader != leader || read.role != role || read.term != term)
+        };
         let expired = |read: &PendingRead| {
             read.response.is_closed()
                 || (!read.running && now.duration_since(read.started) > Duration::from_secs(5))
-                || (read.index.is_none()
-                    && (leader == 0
-                        || read.leader != leader
-                        || read.role != role
-                        || read.term != term))
+                || deposed(read)
         };
         let mut failed = BTreeSet::new();
+        let mut slow = BTreeSet::new();
         for waiters in [&mut self.reads, &mut self.barriers] {
             let ids: Vec<_> = waiters
                 .iter()
@@ -429,7 +439,10 @@ impl ReadIndexTable {
             for id in ids {
                 if let Some(read) = waiters.remove(&id) {
                     if read.index.is_none() && !read.response.is_closed() {
-                        failed.extend(read.context);
+                        match deposed(&read) {
+                            true => failed.extend(read.context),
+                            false => slow.extend(read.context),
+                        }
                     }
                     read.response.error(error(
                         "read cancelled: leadership changed or request timed out",
@@ -445,7 +458,10 @@ impl ReadIndexTable {
             Query::Read(_, _, response) => !response.is_closed(),
             _ => true,
         });
-        failed.len()
+        Lost {
+            failed: failed.len() as u64,
+            slow: slow.len() as u64,
+        }
     }
 
     /// The caller of `query` still waits for its result.

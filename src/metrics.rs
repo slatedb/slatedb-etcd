@@ -103,6 +103,22 @@ impl Wal {
     }
 }
 
+/// The results of etcd's `/health` check.
+#[derive(Clone)]
+pub(crate) struct Health {
+    success: IntCounter,
+    failures: IntCounter,
+}
+
+impl Health {
+    pub fn count(&self, healthy: bool) {
+        match healthy {
+            true => self.success.inc(),
+            false => self.failures.inc(),
+        }
+    }
+}
+
 pub(crate) struct Member {
     registry: Registry,
     /// The owner of the snapshot family collectors of this member.
@@ -115,6 +131,11 @@ pub(crate) struct Member {
     pub leader_changes: IntCounter,
     pub failed_proposals: IntCounter,
     pub failed_read_indexes: IntCounter,
+    pub slow_read_indexes: IntCounter,
+    pub expired_leases: IntCounter,
+    pub promoted_learners: IntCounter,
+    /// The results of `/health`.
+    pub health: Health,
     pub renewed_leases: IntCounter,
     /// Leader-local lease renewals cancelled because they would finish more than one election
     /// timeout after their proof request.
@@ -144,6 +165,7 @@ pub struct Sample {
     /// The members row differed from the row of the leader at the last check.
     pub(crate) members_mismatch: bool,
     pub(crate) revision: i64,
+    pub(crate) keys: usize,
     pub(crate) compact: i64,
     pub(crate) auth_revision: u64,
     pub(crate) peers: Vec<(u64, bool)>,
@@ -199,6 +221,34 @@ impl Member {
                 "etcd_server_read_indexes_failed_total",
                 "The total number of failed read indexes seen.",
             )?,
+            slow_read_indexes: counter(
+                &registry,
+                "etcd_server_slow_read_indexes_total",
+                "The total number of pending read indexes not in sync with leader's or timed out \
+                 read index requests.",
+            )?,
+            expired_leases: counter(
+                &registry,
+                "etcd_debugging_server_lease_expired_total",
+                "The total number of expired leases.",
+            )?,
+            promoted_learners: counter(
+                &registry,
+                "etcd_server_learner_promote_successes",
+                "The total number of successful learner promotions while this member is leader.",
+            )?,
+            health: Health {
+                success: counter(
+                    &registry,
+                    "etcd_server_health_success",
+                    "The total number of successful health checks",
+                )?,
+                failures: counter(
+                    &registry,
+                    "etcd_server_health_failures",
+                    "The total number of failed health checks",
+                )?,
+            },
             renewed_leases: counter(
                 &registry,
                 "etcd_debugging_lease_renewed_total",

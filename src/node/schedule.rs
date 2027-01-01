@@ -269,6 +269,14 @@ impl Node {
         Ok(())
     }
 
+    /// This leader applies a `change` that makes a learner a voter.
+    fn promotes(&self, change: &raft::eraftpb::ConfChange) -> bool {
+        let raft = &self.raw.raft;
+        raft.state == StateRole::Leader
+            && change.change_type() == raft::eraftpb::ConfChangeType::AddNode
+            && raft.prs().conf().learners().contains(&change.node_id)
+    }
+
     pub(super) fn finish_output(&mut self, output: Output) -> Result<()> {
         match output {
             Output::SharedLinear(ids, outcome) => self.reads.finish_shared(ids, outcome)?,
@@ -294,7 +302,11 @@ impl Node {
                 let superseded = self.installing();
                 for command in replies {
                     if let Some(change) = command.change.as_ref().filter(|_| !superseded) {
+                        let promoted = self.promotes(change);
                         self.raw.apply_conf_change(change)?;
+                        if promoted {
+                            self.metrics.promoted_learners.inc();
+                        }
                         self.checkpoints.membership_changed(self.state.applied);
                         self.prune_write_proofs();
                     }

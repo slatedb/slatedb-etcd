@@ -98,10 +98,25 @@ pub(super) async fn read_check(
 
 /// The HTTP health endpoints of etcd's client and metrics listeners: `/health`, `/livez`, and
 /// `/readyz`, with etcd's bodies, status codes, and query options.
-pub(crate) fn http_router(events: mpsc::Sender<Event>) -> axum::Router {
+pub(crate) fn http_router(
+    events: mpsc::Sender<Event>,
+    checks: crate::metrics::Health,
+) -> axum::Router {
     use axum::routing::any;
+    let health = move |method, query, events| {
+        let checks = checks.clone();
+        async move {
+            let response = http::health(method, query, events).await;
+            match response.status() {
+                axum::http::StatusCode::OK => checks.count(true),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE => checks.count(false),
+                _ => {}
+            }
+            response
+        }
+    };
     let mut router = axum::Router::new()
-        .route("/health", any(http::health))
+        .route("/health", any(health))
         .route("/livez", any(http::livez))
         .route("/readyz", any(http::readyz));
     // Each check also has its own path, like `/readyz/linearizable_read`.

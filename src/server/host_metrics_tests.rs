@@ -176,7 +176,7 @@ async fn a_nested_gather_of_another_member_takes_no_snapshot_family() {
         .filter(|name| !name.starts_with("etcd_network_") || **name == "etcd_network_known_peers")
         .filter(|name| **name != "etcd_mvcc_db_total_size_in_bytes")
         .collect();
-    assert_eq!(expected.len(), 20);
+    assert_eq!(expected.len(), 21);
     for name in expected {
         assert!(found.contains(*name), "{name}\n{text}");
     }

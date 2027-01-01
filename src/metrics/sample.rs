@@ -7,7 +7,7 @@ use super::Sample;
 /// The families of `Sample::collect`. A scrape builds them outside the registry, and one
 /// [`SnapshotFamily`] collector for each name returns them from the registry. So they get the
 /// prefix and the common labels of the registry, and a host that registers one gets an error.
-pub(crate) const FAMILIES: [&str; 27] = [
+pub(crate) const FAMILIES: [&str; 28] = [
     "etcd_server_has_leader",
     "etcd_server_is_leader",
     "etcd_server_is_learner",
@@ -19,6 +19,7 @@ pub(crate) const FAMILIES: [&str; 27] = [
     "slatedb_etcd_members_mismatch",
     "etcd_mvcc_db_total_size_in_use_in_bytes",
     "etcd_debugging_mvcc_current_revision",
+    "etcd_debugging_mvcc_keys_total",
     "etcd_debugging_mvcc_compact_revision",
     "etcd_debugging_auth_revision",
     "slatedb_etcd_logical_size_bytes",
@@ -223,6 +224,11 @@ impl Sample {
                 self.revision,
             ),
             (
+                "etcd_debugging_mvcc_keys_total",
+                "Total number of keys.",
+                self.keys as i64,
+            ),
+            (
                 "etcd_debugging_mvcc_compact_revision",
                 "The revision of the last compaction in store.",
                 self.compact,
@@ -377,6 +383,7 @@ mod tests {
             quota_mismatch: false,
             members_mismatch: false,
             revision: 1,
+            keys: 1,
             compact: 0,
             auth_revision: 0,
             peers: vec![(1, true), (2, true)],

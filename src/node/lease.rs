@@ -126,6 +126,7 @@ impl Node {
             }
             if self.raw.propose(vec![], data).is_ok() {
                 due.proposed(id, generation);
+                self.metrics.expired_leases.inc();
             }
         }
         Ok(())

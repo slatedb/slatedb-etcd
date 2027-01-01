@@ -1341,6 +1341,7 @@ impl Node {
                     warning_bytes: self.warning_bytes(),
                     members_mismatch: self.state.members_mismatch.is_some(),
                     revision: self.state.revision,
+                    keys: self.state.keys,
                     compact: if self.state.compact_revision == 0 {
                         -1
                     } else {

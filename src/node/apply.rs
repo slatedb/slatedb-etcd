@@ -23,6 +23,8 @@ pub(super) struct AppliedState {
     pub read: std::sync::Arc<crate::state::ReadView>,
     pub write_batches: u64,
     pub usage: crate::state::Usage,
+    /// The number of current keys.
+    pub keys: usize,
     /// Watch events that this state publishes after the node installs it.
     pub watch: Option<std::sync::Arc<crate::watch::Batch>>,
     pub compaction_pending: bool,
@@ -63,6 +65,7 @@ impl AppliedState {
             read: state.read_view(),
             write_batches: state.write_batches,
             usage: state.logical_usage(),
+            keys: state.key_index.len(),
             watch: None,
             compaction_pending: state.compaction_pending(),
             compaction_plan: state.compaction_plan.generation(),
