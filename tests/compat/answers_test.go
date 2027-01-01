@@ -55,3 +55,18 @@ func TestDifferentialAuthenticateErrors(t *testing.T) {
 	login("certificate", "x")
 	login("certificate", "")
 }
+
+func TestDifferentialEmptyTxnOperation(t *testing.T) {
+	c := newCluster(t)
+	actual, expected := client(t, c.addresses), reference(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	empty := []*pb.RequestOp{{}}
+	nested := []*pb.RequestOp{{Request: &pb.RequestOp_RequestTxn{RequestTxn: &pb.TxnRequest{Failure: empty}}}}
+	for _, request := range []*pb.TxnRequest{{Success: empty}, {Failure: empty}, {Success: nested}} {
+		sameFailure(t, func(api *clientv3.Client) error {
+			_, err := pb.NewKVClient(api.ActiveConnection()).Txn(ctx, request)
+			return err
+		}, actual, expected)
+	}
+}

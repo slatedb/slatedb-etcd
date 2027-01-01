@@ -154,7 +154,7 @@ fn validate_op(request: &RequestOp, budget: usize) -> KvResult<()> {
     match request
         .request
         .as_ref()
-        .ok_or_else(|| KvError::invalid("request is not provided"))?
+        .ok_or_else(|| KvError::invalid("key not found"))?
     {
         Op::RequestRange(r) => {
             key_check(&r.key)?;
@@ -818,7 +818,7 @@ impl<R: StateRead> View<'_, R> {
             let op = request
                 .request
                 .as_ref()
-                .ok_or_else(|| KvError::invalid("request is not provided"))?;
+                .ok_or_else(|| KvError::invalid("key not found"))?;
             match op {
                 Op::RequestTxn(txn) => {
                     let mut succeeded = true;
