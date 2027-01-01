@@ -84,6 +84,10 @@ impl Service {
 }
 
 async fn hash_password(password: String) -> Result<String, Status> {
+    // bcrypt reads 72 bytes, and its Go library refuses to drop the rest.
+    if password.len() > 72 {
+        return Err(Status::unknown("bcrypt: password length exceeds 72 bytes"));
+    }
     tokio::task::spawn_blocking(move || bcrypt::hash(password, 10))
         .await
         .map_err(|e| Status::internal(e.to_string()))?
@@ -136,9 +140,12 @@ impl auth_server::Auth for Service {
         &self,
         mut request: Request<AuthUserAddRequest>,
     ) -> Result<Response<AuthUserAddResponse>, Status> {
+        // The member that the client called has hashed the password of a forwarded request.
+        let forwarded = is_forwarded(&request);
         let body = request.get_mut();
-        if body.hashed_password.is_empty() && !body.options.as_ref().is_some_and(|o| o.no_password)
-        {
+        if body.options.as_ref().is_some_and(|o| o.no_password) {
+            body.hashed_password.clear();
+        } else if !forwarded {
             body.hashed_password = hash_password(std::mem::take(&mut body.password)).await?;
         }
         body.password.clear();
@@ -152,7 +159,8 @@ impl auth_server::Auth for Service {
         mut request: Request<AuthUserChangePasswordRequest>,
     ) -> Result<Response<AuthUserChangePasswordResponse>, Status> {
         let body = request.get_mut();
-        if body.hashed_password.is_empty() {
+        // Like etcd, an empty password leaves no hash, and no password opens that user.
+        if !body.password.is_empty() {
             body.hashed_password = hash_password(std::mem::take(&mut body.password)).await?;
         }
         body.password.clear();

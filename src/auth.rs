@@ -88,6 +88,11 @@ fn invalid(message: &str) -> KvError {
     KvError::new(Code::InvalidArgument, message)
 }
 
+/// A JWT has two dots. A simple token is a UUID.
+fn is_jwt(token: &str) -> bool {
+    token.contains('.')
+}
+
 /// Return true when the grant `p` covers `key`. An empty range end grants one key, and `[0]`
 /// grants every key from `p.key`.
 fn covers(p: &Permission, key: &[u8]) -> bool {
@@ -104,28 +109,38 @@ impl Store {
         self.revision += 1;
     }
 
-    pub fn identity<'a>(&'a self, auth: &'a Credentials) -> Result<&'a str> {
-        if let Some(user) = &auth.user {
-            if self.users.contains_key(user) {
-                return Ok(user);
-            }
-            return Err(denied());
-        }
+    /// The user of a request, and the Auth revision at which the request proved it. A token
+    /// decides, also when the client has a certificate. An empty `Credentials` has no user.
+    fn caller<'a>(&'a self, auth: &'a Credentials) -> Result<(&'a str, u64)> {
         if auth.token.is_empty() {
-            return Err(invalid("user name is empty"));
+            return match &auth.user {
+                Some(user) => Ok((user, self.revision)),
+                None => Err(invalid("user name is empty")),
+            };
         }
         let token = self
             .tokens
             .get(&auth.token)
             .filter(|t| t.expires > auth.time)
             .ok_or_else(|| KvError::new(Code::Unauthenticated, "invalid auth token"))?;
-        if token.revision != self.revision || !self.users.contains_key(&token.user) {
-            return Err(KvError::new(
-                Code::InvalidArgument,
-                "revision of auth store is old",
-            ));
+        // A JWT carries the revision of its login. Any other token stands for the user as of now.
+        let revision = match is_jwt(&auth.token) {
+            true => token.revision,
+            false => self.revision,
+        };
+        Ok((&token.user, revision))
+    }
+
+    /// The user of a KV request.
+    pub fn identity<'a>(&'a self, auth: &'a Credentials) -> Result<&'a str> {
+        let (user, revision) = self.caller(auth)?;
+        if revision < self.revision {
+            return Err(invalid("revision of auth store is old"));
         }
-        Ok(&token.user)
+        match self.users.contains_key(user) {
+            true => Ok(user),
+            false => Err(denied()),
+        }
     }
 
     fn is_root(&self, name: &str) -> bool {
@@ -135,10 +150,15 @@ impl Store {
     }
 
     pub fn admin(&self, auth: &Credentials) -> Result<()> {
-        if !self.enabled || self.is_root(self.identity(auth)?) {
-            Ok(())
-        } else {
-            Err(denied())
+        if !self.enabled {
+            return Ok(());
+        }
+        // Like etcd, an old JWT is good for an administrator.
+        let (user, _) = self.caller(auth)?;
+        self.user(user)?;
+        match self.is_root(user) {
+            true => Ok(()),
+            false => Err(denied()),
         }
     }
 
@@ -189,7 +209,8 @@ impl Store {
             .filter(|p| p.perm_type == 2 || p.perm_type == i32::from(write))
             .collect();
         ranges.sort_by(|a, b| a.key.cmp(&b.key));
-        if end.is_empty() {
+        // As in etcd, a range that ends before it starts needs a grant for its key.
+        if end.is_empty() || end != [0] && end <= key {
             if ranges.iter().any(|p| covers(p, key)) {
                 return Ok(());
             }
@@ -250,32 +271,36 @@ impl Store {
         }
     }
 
+    /// Every Auth command needs an administrator, but a user may read itself and its roles.
+    fn permitted(&self, auth: &Credentials, command: &Command) -> Result<()> {
+        self.admin(auth).or_else(|error| {
+            let (user, _) = self.caller(auth)?;
+            let own = match command {
+                Command::UserGet(r) => r.name == user,
+                Command::RoleGet(r) => {
+                    let user = self.users.get(user);
+                    user.is_some_and(|u| u.roles.contains(&r.role))
+                }
+                _ => false,
+            };
+            own.then_some(()).ok_or(error)
+        })
+    }
+
+    /// End the logins of `name`. A JWT stays valid until it expires, as in etcd.
+    fn log_out(&mut self, name: &str) {
+        self.tokens
+            .retain(|token, t| t.user != name || is_jwt(token));
+    }
+
     pub fn execute(
         &mut self,
         auth: &Credentials,
         command: &Command,
         revision: i64,
     ) -> Result<Value> {
-        let name = if self.enabled && !matches!(command, Command::IssueToken { .. }) {
-            self.identity(auth)?.to_owned()
-        } else {
-            String::new()
-        };
-        let root = !self.enabled || self.is_root(&name);
-        let allowed = match command {
-            Command::IssueToken { .. } => true,
-            Command::UserGet(r) => root || r.name == name,
-            Command::RoleGet(r) => {
-                root || self
-                    .users
-                    .get(&name)
-                    .is_some_and(|u| u.roles.contains(&r.role))
-            }
-            Command::RoleList(_) => true,
-            _ => root,
-        };
-        if !allowed {
-            return Err(denied());
+        if !matches!(command, Command::IssueToken { .. }) {
+            self.permitted(auth, command)?;
         }
         let mut changed = true;
         let header = ResponseHeader {
@@ -297,12 +322,13 @@ impl Store {
                         "root user does not have root role",
                     ));
                 }
-                changed = !self.enabled;
+                changed = false;
                 self.enabled = true;
             }
             Command::Disable(_) => {
                 changed = self.enabled;
                 self.enabled = false;
+                self.tokens.retain(|token, _| is_jwt(token));
             }
             Command::Status(_) => {
                 changed = false;
@@ -340,23 +366,24 @@ impl Store {
                 self.protect_root(&r.name)?;
                 self.user(&r.name)?;
                 self.users.remove(&r.name);
+                self.log_out(&r.name);
             }
             Command::UserChangePassword(r) => {
                 self.user(&r.name)?;
                 let user = self.users.get_mut(&r.name).unwrap();
-                user.password = r.hashed_password.clone();
-                user.no_password = false;
+                // A user without a password stays one.
+                if !user.no_password {
+                    user.password = r.hashed_password.clone();
+                }
+                self.log_out(&r.name);
             }
             Command::UserGrantRole(r) => {
                 self.user(&r.user)?;
                 if r.role != "root" {
                     self.role(&r.role)?;
                 }
-                self.users
-                    .get_mut(&r.user)
-                    .unwrap()
-                    .roles
-                    .insert(r.role.clone());
+                let user = self.users.get_mut(&r.user).unwrap();
+                changed = user.roles.insert(r.role.clone());
             }
             Command::UserRevokeRole(r) => {
                 if r.name == "root" && r.role == "root" {
@@ -384,23 +411,20 @@ impl Store {
             }
             Command::RoleGet(r) => {
                 changed = false;
+                let permissions = self.role(&r.role)?;
                 response["perm"] = if r.role == "root" {
                     json!([Permission {
                         perm_type: 2,
-                        key: vec![0],
+                        key: vec![],
                         range_end: vec![0]
                     }])
                 } else {
-                    json!(self.role(&r.role)?)
+                    json!(permissions)
                 };
             }
             Command::RoleList(_) => {
                 changed = false;
-                response["roles"] = if root {
-                    json!(self.roles.keys().collect::<Vec<_>>())
-                } else {
-                    json!(self.user(&name)?.roles)
-                };
+                response["roles"] = json!(self.roles.keys().collect::<Vec<_>>());
             }
             Command::RoleDelete(r) => {
                 self.protect_root(&r.role)?;
@@ -411,18 +435,28 @@ impl Store {
                 }
             }
             Command::RoleGrantPermission(r) => {
-                self.role(&r.name)?;
                 let p = r
                     .perm
                     .as_ref()
                     .ok_or_else(|| invalid("permission not given"))?;
-                if !(0..=2).contains(&p.perm_type) {
-                    return Err(invalid("invalid permission type"));
+                let end = p.range_end.as_slice();
+                if p.key.is_empty() || !end.is_empty() && end != [0] && p.key.as_slice() >= end {
+                    return Err(invalid("invalid auth management"));
                 }
+                self.role(&r.name)?;
                 let permissions = self.roles.get_mut(&r.name).unwrap();
-                permissions.retain(|old| old.key != p.key || old.range_end != p.range_end);
-                permissions.push(p.clone());
-                permissions.sort_by(|a, b| (&a.key, &a.range_end).cmp(&(&b.key, &b.range_end)));
+                // A grant on a range that the role has changes its type. etcd looks only at the
+                // first range with the key, and after a miss the role has both types.
+                match permissions
+                    .iter_mut()
+                    .find(|old| old.key == p.key && old.range_end == p.range_end)
+                {
+                    Some(old) => old.perm_type = p.perm_type,
+                    None => {
+                        permissions.push(p.clone());
+                        permissions.sort_by(|a, b| a.key.cmp(&b.key));
+                    }
+                }
             }
             Command::RoleRevokePermission(r) => {
                 self.role(&r.role)?;
@@ -460,8 +494,7 @@ impl Store {
                         )
                     })?;
                 let _ = user;
-                self.tokens
-                    .retain(|_, t| t.expires > auth.time && t.revision == self.revision);
+                self.tokens.retain(|_, t| t.expires > auth.time);
                 if self.tokens.len() >= 10_000 {
                     return Err(KvError::new(
                         Code::ResourceExhausted,
@@ -481,7 +514,6 @@ impl Store {
         }
         if changed {
             self.revision += 1;
-            self.tokens.clear();
         }
         Ok(response)
     }

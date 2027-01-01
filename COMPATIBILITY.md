@@ -124,6 +124,8 @@ A revoked permission or an expired token ends a waiting call at once, as it ends
 etcd fails such a call only when its wait is over.
 Downgrade answers as etcd, except for the version that etcd 3.6 can downgrade to, 3.5. It gets
 "invalid downgrade target version" here, because no etcd can read the SlateDB format.
+A second grant on a range that the role already has always changes its type. etcd misses that range
+behind another range with the same key, and the role then has both types.
 With Auth on, Alarm needs the root role. etcd lets any client change alarms.
 Certificate and key files reload on change, as in etcd. Trusted CA files also reload, which etcd
 does not do. `--auto-tls` and `--peer-auto-tls` are supported.
