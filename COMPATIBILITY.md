@@ -112,6 +112,9 @@ earlier barrier waits waits behind it. A Cancel of a create that still waits ret
 Canceled, also for the first create of a stream, where etcd returns Created and then Canceled.
 This matters only to clients that pick their own watch IDs.
 See [Shared state](docs/shared-state.md).
+A watch gets its history in responses of up to 32 revisions, where etcd sends up to 1,000.
+The header of a response that does not end the history has the revision of its last event. etcd
+puts the current revision in each of them.
 The Lock and Election services return the keys, headers, error codes, and texts of etcd.
 Most of their errors have the code Unknown, because etcd returns the errors of its Go client.
 As in etcd, a waiter that cancels while Auth is on leaves its key until its lease ends.

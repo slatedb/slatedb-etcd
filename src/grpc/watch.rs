@@ -1,6 +1,6 @@
 use super::*;
 use crate::watch::{Batch, FeedState, PAGE_REVISIONS};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -609,7 +609,8 @@ impl Stream {
             self.storage_stops = 0;
         }
         record_batch(bytes, prepared.len());
-        for (id, response) in prepared {
+        let current = (stopped.is_none() && covered >= limit).then_some(limit);
+        for (id, response) in join_revisions(prepared, current) {
             let watcher = self.watchers.get_mut(&id).expect("prepared watcher");
             send_prepared(&self.tx, &self.meters, watcher, response).await?;
         }
@@ -1094,6 +1095,34 @@ async fn prepare(
     }))
 }
 
+/// One response for each watcher of a history page, with its events of all revisions.
+///
+/// As in etcd, the header of the last page has the revision that the history was read at:
+/// `current`. An earlier page has the revision of its last event, because a client may resume
+/// after the revision of the header.
+fn join_revisions(prepared: Vec<(i64, Prepared)>, current: Option<i64>) -> Vec<(i64, Prepared)> {
+    let mut joined: Vec<(i64, Prepared)> = vec![];
+    let mut places: HashMap<i64, usize> = HashMap::new();
+    for (id, mut next) in prepared {
+        if let (Some(current), Some(header)) = (current, &mut next.response.header) {
+            header.revision = current;
+        }
+        match places.entry(id) {
+            Entry::Occupied(place) => {
+                let (_, first) = &mut joined[*place.get()];
+                first.events += next.events;
+                first.response.header = next.response.header;
+                first.response.events.append(&mut next.response.events);
+            }
+            Entry::Vacant(place) => {
+                place.insert(joined.len());
+                joined.push((id, next));
+            }
+        }
+    }
+    joined
+}
+
 async fn send_prepared(
     tx: &Output,
     meters: &Option<Arc<crate::metrics::WatchMeters>>,
@@ -1509,10 +1538,9 @@ mod tests {
             self.responses()
                 .into_iter()
                 .flat_map(|r| {
-                    let revision = r.header.unwrap().revision;
                     r.events
                         .into_iter()
-                        .map(move |e| (r.watch_id, revision, e.r#type))
+                        .map(move |e| (r.watch_id, e.kv.unwrap().mod_revision, e.r#type))
                 })
                 .collect()
         }
@@ -1941,6 +1969,65 @@ mod tests {
         assert!(responses[1].canceled);
         assert_eq!(responses[1].compact_revision, 3);
         assert!(f.stream.watchers.is_empty());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn history_comes_in_one_response_at_the_current_revision() {
+        let mut f = Fixture::new().await;
+        for (key, value) in [("k", "1"), ("k", "2"), ("x", "3"), ("k", "4"), ("x", "5")] {
+            let batch = f.put(key, value).await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        f.stream.create(request(1, "k", 3)).await.unwrap();
+        f.stream.settle().await.unwrap();
+        // The next event has the revision of its own.
+        let batch = f.put("k", "6").await;
+        f.stream.batch(&batch).await.unwrap();
+        let responses: Vec<_> = f
+            .responses()
+            .into_iter()
+            .map(|r| {
+                let events = r.events.iter();
+                let revisions: Vec<_> = events
+                    .map(|e| e.kv.as_ref().unwrap().mod_revision)
+                    .collect();
+                (r.header.unwrap().revision, revisions)
+            })
+            .collect();
+        assert_eq!(responses, [(6, vec![]), (6, vec![3, 5]), (7, vec![7])]);
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_last_page_of_a_history_has_the_current_revision() {
+        let mut f = Fixture::new().await;
+        for n in 0..PAGE_REVISIONS + 2 {
+            let batch = f.put("k", &n.to_string()).await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        let batch = f.put("x", "").await;
+        f.stream.batch(&batch).await.unwrap();
+        f.stream.create(request(1, "k", 2)).await.unwrap();
+        f.stream.settle().await.unwrap();
+        let responses: Vec<_> = f
+            .responses()
+            .into_iter()
+            .skip(1)
+            .map(|r| {
+                let last = r.events.last().unwrap().kv.as_ref().unwrap().mod_revision;
+                (r.header.unwrap().revision, r.events.len(), last)
+            })
+            .collect();
+        let page = PAGE_REVISIONS as i64;
+        // The first key has revision 2. A client that resumes after 33 misses nothing.
+        assert_eq!(
+            responses,
+            [
+                (page + 1, PAGE_REVISIONS, page + 1),
+                (page + 4, 2, page + 3)
+            ]
+        );
         f.close().await;
     }
 

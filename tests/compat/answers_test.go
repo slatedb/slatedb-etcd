@@ -284,3 +284,66 @@ func TestDifferentialWatchIDAfterCompaction(t *testing.T) {
 		require.True(t, proto.Equal(a[i], b[i]), "response %d:\nservice: %v\netcd:    %v", i, a[i], b[i])
 	}
 }
+
+// A watch that starts in the past gets the history in one response, at the current revision.
+func TestDifferentialWatchHistory(t *testing.T) {
+	c := newCluster(t)
+	actual, expected := client(t, c.addresses), reference(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	run := func(api *clientv3.Client) []*pb.WatchResponse {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		put := func(key, value string) {
+			t.Helper()
+			_, err := api.Put(ctx, key, value)
+			require.NoError(t, err)
+		}
+		put("k", "one")
+		put("k", "two")
+		put("other", "x")
+		_, err := api.Delete(ctx, "k")
+		require.NoError(t, err)
+		_, err = api.Txn(ctx).Then(clientv3.OpPut("k", "three"), clientv3.OpPut("k2", "x")).Commit()
+		require.NoError(t, err)
+		put("other", "y")
+		stream, err := pb.NewWatchClient(api.ActiveConnection()).Watch(ctx)
+		require.NoError(t, err)
+		var responses []*pb.WatchResponse
+		receive := func(count int) {
+			t.Helper()
+			for range count {
+				response, err := stream.Recv()
+				require.NoError(t, err, "after %v", responses)
+				require.NotNil(t, response.Header)
+				response.Header.ClusterId, response.Header.MemberId, response.Header.RaftTerm = 0, 0, 0
+				responses = append(responses, response)
+			}
+		}
+		for _, request := range []*pb.WatchCreateRequest{
+			{WatchId: 1, Key: []byte("k"), StartRevision: 2},
+			{WatchId: 2, Key: []byte("k"), StartRevision: 3, PrevKv: true},
+			{WatchId: 3, Key: []byte("k"), RangeEnd: []byte("l"), StartRevision: 4},
+			{WatchId: 4, Key: []byte("k"), StartRevision: 2, Filters: []pb.WatchCreateRequest_FilterType{pb.WatchCreateRequest_NOPUT}},
+		} {
+			require.NoError(t, stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{CreateRequest: request}}))
+			receive(2)
+		}
+		return responses
+	}
+	same := func() {
+		t.Helper()
+		a, b := run(actual), run(expected)
+		for i := range b {
+			require.True(t, proto.Equal(a[i], b[i]), "response %d:\nservice: %v\netcd:    %v", i, a[i], b[i])
+		}
+	}
+	same()
+	// After a compaction, two of the watches are canceled.
+	for _, api := range []*clientv3.Client{actual, expected} {
+		_, err := api.Compact(ctx, 3)
+		require.NoError(t, err)
+	}
+	same()
+}
