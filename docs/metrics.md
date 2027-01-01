@@ -17,6 +17,7 @@ The Rust configuration uses `ServerConfig::listen_metrics_urls`.
 ## Compatibility with etcd v3.6.5
 
 The [inventory] records names, Prometheus types, label keys, and histogram buckets.
+The help text of each exported family is etcd's too. The tables below say what this service measures.
 It combines real macOS member scrapes after KV, Lease, Status, and a peer failure.
 Basic mode exposed 122 families in the first workload.
 Extensive mode and a failed peer added four families. The combined workload found 126.

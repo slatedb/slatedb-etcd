@@ -210,6 +210,11 @@ func TestMetricsMatchEtcd(t *testing.T) {
 		require.Equal(t, shape, metricShapeOf(t, actual[name]), name)
 		require.Equal(t, shape, metricShapeOf(t, expected[name]), name)
 	}
+	for name, family := range expected {
+		if actual[name] != nil {
+			require.Equal(t, family.GetHelp(), actual[name].GetHelp(), name)
+		}
+	}
 	if runtime.GOOS == "linux" {
 		rss := actual["process_resident_memory_bytes"]
 		require.Equal(t, "gauge", metricShapeOf(t, rss).Type)
@@ -350,6 +355,7 @@ func TestMetricsExtensiveMatchesEtcd(t *testing.T) {
 		putCount := func() uint64 {
 			m := scrapeMetrics(t, cli.Endpoints()[0])
 			alertMetricShape(t, m, name)
+			require.Contains(t, m[name].GetHelp(), "application-level handled by the server")
 			for _, row := range m[name].Metric {
 				for _, l := range row.Label {
 					if l.GetName() == "grpc_method" && l.GetValue() == "Put" {

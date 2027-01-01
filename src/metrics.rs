@@ -89,15 +89,15 @@ impl Wal {
         Ok(Self {
             fsync: histogram(
                 "etcd_disk_wal_fsync_duration_seconds",
-                "Time in WAL file sync calls.",
+                "The latency distributions of fsync called by WAL.",
             )?,
             write: histogram(
                 "etcd_disk_wal_write_duration_seconds",
-                "Time in WAL file writes.",
+                "The latency distributions of write called by WAL.",
             )?,
             bytes: IntGauge::new(
                 "etcd_disk_wal_write_bytes_total",
-                "Bytes written to WAL files.",
+                "Total number of bytes written in WAL.",
             )?,
         })
     }
@@ -170,14 +170,14 @@ impl Member {
         let scraping = gauge(
             &registry,
             "promhttp_metric_handler_requests_in_flight",
-            "Scrapes in progress.",
+            "Current number of scrapes being served.",
         )?;
         let scrapes = register(
             &registry,
             prometheus::IntCounterVec::new(
                 Opts::new(
                     "promhttp_metric_handler_requests_total",
-                    "Completed scrapes by HTTP status.",
+                    "Total number of scrapes by HTTP status code.",
                 ),
                 &["code"],
             )?,
@@ -187,22 +187,22 @@ impl Member {
             leader_changes: counter(
                 &registry,
                 "etcd_server_leader_changes_seen_total",
-                "Leader changes seen.",
+                "The number of leader changes seen.",
             )?,
             failed_proposals: counter(
                 &registry,
                 "etcd_server_proposals_failed_total",
-                "Failed consensus proposals.",
+                "The total number of failed proposals seen.",
             )?,
             failed_read_indexes: counter(
                 &registry,
                 "etcd_server_read_indexes_failed_total",
-                "Failed Raft read proofs.",
+                "The total number of failed read indexes seen.",
             )?,
             renewed_leases: counter(
                 &registry,
                 "etcd_debugging_lease_renewed_total",
-                "Successful lease renewals.",
+                "The number of renewed leases seen by the leader.",
             )?,
             late_renewals: counter(
                 &registry,

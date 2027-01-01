@@ -37,7 +37,7 @@ impl StateMeters {
             HistogramVec::new(
                 HistogramOpts::new(
                     "etcd_server_range_duration_seconds",
-                    "Time spent executing a range.",
+                    "The latency distributions of txn.Range",
                 )
                 .buckets(exponential_buckets(0.0001, 2.0, 20)?),
                 &["success"],
@@ -47,64 +47,68 @@ impl StateMeters {
         // at zero.
         histogram(
             "etcd_disk_backend_commit_duration_seconds",
-            "Time spent flushing state to backend storage.",
+            "The latency distributions of commit called by backend.",
             0.001,
             14,
         )?;
         histogram(
             "etcd_disk_backend_defrag_duration_seconds",
-            "Backend defragmentation time.",
+            "The latency distribution of backend defragmentation.",
             0.1,
             13,
         )?;
         gauge(
             &registry,
             "etcd_disk_defrag_inflight",
-            "Active defragmentation operations.",
+            "Whether or not defrag is active on the member. 1 means active, 0 means not.",
         )?;
         Ok(Self {
-            puts: counter(&registry, "etcd_mvcc_put_total", "MVCC Put operations.")?,
+            puts: counter(
+                &registry,
+                "etcd_mvcc_put_total",
+                "Total number of puts seen by this member.",
+            )?,
             deletes: counter(
                 &registry,
                 "etcd_mvcc_delete_total",
-                "MVCC DeleteRange operations.",
+                "Total number of deletes seen by this member.",
             )?,
             put_bytes: gauge(
                 &registry,
                 "etcd_debugging_mvcc_total_put_size_in_bytes",
-                "Total Put key and value bytes.",
+                "The total size of put kv pairs seen by this member.",
             )?,
             grants: counter(
                 &registry,
                 "etcd_debugging_lease_granted_total",
-                "Granted leases.",
+                "The total number of granted leases.",
             )?,
             revokes: counter(
                 &registry,
                 "etcd_debugging_lease_revoked_total",
-                "Revoked leases.",
+                "The total number of revoked leases.",
             )?,
             ttl: histogram(
                 "etcd_debugging_lease_ttl_total",
-                "Granted lease TTL in seconds.",
+                "Bucketed histogram of lease TTLs.",
                 1.0,
                 24,
             )?,
             snapshot: histogram(
                 "etcd_disk_backend_snapshot_duration_seconds",
-                "Time spent building a backend backup.",
+                "The latency distribution of backend snapshots.",
                 0.01,
                 17,
             )?,
             hash: histogram(
                 "etcd_mvcc_hash_duration_seconds",
-                "Time spent hashing the backend.",
+                "The latency distribution of storage hash operation.",
                 0.01,
                 15,
             )?,
             hash_rev: histogram(
                 "etcd_mvcc_hash_rev_duration_seconds",
-                "Time spent hashing an MVCC revision.",
+                "The latency distribution of storage hash by revision operation.",
                 0.01,
                 15,
             )?,
@@ -142,17 +146,17 @@ impl WatchMeters {
             watchers: gauge(
                 registry,
                 "etcd_debugging_mvcc_watcher_total",
-                "Active watchers.",
+                "Total number of watchers.",
             )?,
             streams: gauge(
                 registry,
                 "etcd_debugging_mvcc_watch_stream_total",
-                "Active Watch streams.",
+                "Total number of watch streams.",
             )?,
             events: counter(
                 registry,
                 "etcd_debugging_mvcc_events_total",
-                "Events sent to watchers.",
+                "Total number of events sent by this member.",
             )?,
         })
     }

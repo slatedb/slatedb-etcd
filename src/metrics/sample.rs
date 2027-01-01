@@ -169,37 +169,37 @@ impl Sample {
         for (name, help, value) in [
             (
                 "etcd_server_has_leader",
-                "Member knows its leader.",
+                "Whether or not a leader exists. 1 is existence, 0 is not.",
                 i64::from(self.leader != 0),
             ),
             (
                 "etcd_server_is_leader",
-                "Member is the leader.",
+                "Whether or not this member is a leader. 1 if is, 0 otherwise.",
                 i64::from(self.leader == self.id),
             ),
             (
                 "etcd_server_is_learner",
-                "Member is a learner.",
+                "Whether or not this member is a learner. 1 if is, 0 otherwise.",
                 i64::from(self.learner),
             ),
             (
                 "etcd_server_proposals_committed_total",
-                "Committed Raft index.",
+                "The total number of consensus proposals committed.",
                 self.committed as i64,
             ),
             (
                 "etcd_server_proposals_applied_total",
-                "Applied Raft index.",
+                "The total number of consensus proposals applied.",
                 self.applied as i64,
             ),
             (
                 "etcd_server_proposals_pending",
-                "Outstanding local proposals.",
+                "The current number of pending proposals to commit.",
                 self.pending as i64,
             ),
             (
                 "etcd_server_quota_backend_bytes",
-                "Backend quota in bytes.",
+                "Current backend storage quota size in bytes.",
                 self.quota,
             ),
             (
@@ -214,22 +214,22 @@ impl Sample {
             ),
             (
                 "etcd_mvcc_db_total_size_in_use_in_bytes",
-                "Logical backend bytes in use.",
+                "Total size of the underlying database logically in use in bytes.",
                 self.usage.total() as i64,
             ),
             (
                 "etcd_debugging_mvcc_current_revision",
-                "Current MVCC revision.",
+                "The current revision of store.",
                 self.revision,
             ),
             (
                 "etcd_debugging_mvcc_compact_revision",
-                "Last compacted MVCC revision.",
+                "The revision of the last compaction in store.",
                 self.compact,
             ),
             (
                 "etcd_debugging_auth_revision",
-                "Current authorization revision.",
+                "The current revision of auth store.",
                 self.auth_revision as i64,
             ),
         ] {
@@ -283,17 +283,30 @@ impl Sample {
             append(
                 families,
                 "etcd_mvcc_db_total_size_in_bytes",
-                "Backend size in bytes.",
+                "Total size of the underlying database physically allocated in bytes.",
                 MetricType::GAUGE,
                 vec![gauge(size.max(self.usage.total()) as i64, [])],
             );
         }
         let local = format!("{:x}", self.id);
-        for (name, label, value) in [
-            ("etcd_server_id", "server_id", local.as_str()),
-            ("etcd_cluster_version", "cluster_version", "3.6"),
+        for (name, help, label, value) in [
+            (
+                "etcd_server_id",
+                "Server or member ID in hexadecimal format. 1 for 'server_id' label with current \
+                 ID.",
+                "server_id",
+                local.as_str(),
+            ),
+            (
+                "etcd_cluster_version",
+                "Which version is running. 1 for 'cluster_version' label with current cluster \
+                 version",
+                "cluster_version",
+                "3.6",
+            ),
             (
                 "etcd_server_version",
+                "Which version is running. 1 for 'server_version' label with current version.",
                 "server_version",
                 crate::ETCD_API_VERSION,
             ),
@@ -301,7 +314,7 @@ impl Sample {
             append(
                 families,
                 name,
-                "Member identity or supported API version.",
+                help,
                 MetricType::GAUGE,
                 vec![gauge(1, [(label, value)])],
             );
@@ -316,17 +329,19 @@ impl Sample {
                 active.push(gauge(i64::from(*connected), labels));
             }
         }
-        for (name, metrics) in [
-            ("etcd_network_known_peers", known),
-            ("etcd_network_active_peers", active),
+        for (name, help, metrics) in [
+            (
+                "etcd_network_known_peers",
+                "The current number of known peers.",
+                known,
+            ),
+            (
+                "etcd_network_active_peers",
+                "The current number of active peer connections.",
+                active,
+            ),
         ] {
-            append(
-                families,
-                name,
-                "Peer membership or transport activity.",
-                MetricType::GAUGE,
-                metrics,
-            );
+            append(families, name, help, MetricType::GAUGE, metrics);
         }
         super::peer::collect(&local, &self.traffic, families);
     }
