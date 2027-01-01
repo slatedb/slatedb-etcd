@@ -152,9 +152,20 @@ func TestDifferentialDowngrade(t *testing.T) {
 	}
 }
 
+// openWatch opens a Watch stream to a member that has applied all writes and compactions so far.
+// `api` must be a client of one member, because a watch does not wait for the other ones.
+func openWatch(t *testing.T, ctx context.Context, api *clientv3.Client) pb.Watch_WatchClient {
+	t.Helper()
+	_, err := api.Get(ctx, "k")
+	require.NoError(t, err)
+	stream, err := pb.NewWatchClient(api.ActiveConnection()).Watch(ctx)
+	require.NoError(t, err)
+	return stream
+}
+
 func TestDifferentialWatchFromNegativeRevision(t *testing.T) {
 	c := newCluster(t)
-	actual, expected := client(t, c.addresses), reference(t)
+	actual, expected := client(t, c.addresses[:1]), reference(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	clients := []*clientv3.Client{actual, expected}
@@ -170,8 +181,7 @@ func TestDifferentialWatchFromNegativeRevision(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		stream, err := pb.NewWatchClient(api.ActiveConnection()).Watch(ctx)
-		require.NoError(t, err)
+		stream := openWatch(t, ctx, api)
 		require.NoError(t, stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{
 			CreateRequest: &pb.WatchCreateRequest{Key: []byte("k"), StartRevision: start}}}))
 		created, err := stream.Recv()
@@ -213,7 +223,7 @@ func TestDifferentialWatchFromNegativeRevision(t *testing.T) {
 // The ID of a watcher that a compaction canceled stays taken until the client cancels it.
 func TestDifferentialWatchIDAfterCompaction(t *testing.T) {
 	c := newCluster(t)
-	actual, expected := client(t, c.addresses), reference(t)
+	actual, expected := client(t, c.addresses[:1]), reference(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	run := func(api *clientv3.Client) []*pb.WatchResponse {
@@ -226,8 +236,7 @@ func TestDifferentialWatchIDAfterCompaction(t *testing.T) {
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		stream, err := pb.NewWatchClient(api.ActiveConnection()).Watch(ctx)
-		require.NoError(t, err)
+		stream := openWatch(t, ctx, api)
 		var responses []*pb.WatchResponse
 		receive := func(count int) {
 			t.Helper()
@@ -288,7 +297,7 @@ func TestDifferentialWatchIDAfterCompaction(t *testing.T) {
 // A watch that starts in the past gets the history in one response, at the current revision.
 func TestDifferentialWatchHistory(t *testing.T) {
 	c := newCluster(t)
-	actual, expected := client(t, c.addresses), reference(t)
+	actual, expected := client(t, c.addresses[:1]), reference(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	run := func(api *clientv3.Client) []*pb.WatchResponse {
@@ -308,8 +317,7 @@ func TestDifferentialWatchHistory(t *testing.T) {
 		_, err = api.Txn(ctx).Then(clientv3.OpPut("k", "three"), clientv3.OpPut("k2", "x")).Commit()
 		require.NoError(t, err)
 		put("other", "y")
-		stream, err := pb.NewWatchClient(api.ActiveConnection()).Watch(ctx)
-		require.NoError(t, err)
+		stream := openWatch(t, ctx, api)
 		var responses []*pb.WatchResponse
 		receive := func(count int) {
 			t.Helper()
