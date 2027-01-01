@@ -214,6 +214,9 @@ struct Args {
     /// Token mode: simple, or jwt with RS256 public-key and private-key paths.
     #[arg(long, default_value = "simple")]
     auth_token: String,
+    /// The seconds that a simple token stays good after its last use.
+    #[arg(long, default_value_t = slatedb_etcd::auth::DEFAULT_SIMPLE_TOKEN_TTL)]
+    auth_token_ttl: u64,
     /// Reject member changes that would violate the quorum health checks.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict_reconfig_check: bool,
@@ -421,6 +424,7 @@ async fn run(args: Args) -> Result<()> {
             &args.auto_compaction_retention,
         )?,
         auth_token: args.auth_token,
+        auth_token_ttl: args.auth_token_ttl,
         strict_reconfiguration: args.strict_reconfig_check,
         max_learners: args.max_learners,
         replica: args.replica,

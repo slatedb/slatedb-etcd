@@ -118,6 +118,8 @@ fn auth_field(auth: &Auth) -> usize {
             AUTHENTICATE,
             string_field(1, name) + string_field(2, password) + string_field(3, token),
         ),
+        // etcd proposes nothing for it, and it has a fixed size.
+        Auth::RenewToken { .. } => return 0,
     };
     message_field(number, len)
 }

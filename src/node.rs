@@ -678,6 +678,7 @@ impl Node {
             forwarding: forwarding::Publisher::new(
                 &options.peers,
                 applied.revision,
+                applied.auth.clone(),
                 compaction.durable.subscribe(),
             ),
             compaction,

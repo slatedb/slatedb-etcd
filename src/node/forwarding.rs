@@ -45,8 +45,12 @@ impl LocalRead {
 /// The latest applied view. Readers load it without a lock, and the owner never waits for them.
 type LocalSlot = Arc<arc_swap::ArcSwapOption<LocalRead>>;
 
+/// The applied Auth store. Unlike the applied view, it is always there.
+type AuthSlot = Arc<arc_swap::ArcSwap<crate::auth::Store>>;
+
 pub(super) struct Publisher {
     local: LocalSlot,
+    auth: AuthSlot,
     revision: Arc<AtomicI64>,
     leader: Arc<AtomicU64>,
     term: Arc<AtomicU64>,
@@ -57,6 +61,7 @@ pub(super) struct Publisher {
 /// Read the member routes and the latest locally applied revision.
 pub struct ForwardView {
     local: LocalSlot,
+    auth: AuthSlot,
     revision: Arc<AtomicI64>,
     leader: Arc<AtomicU64>,
     term: Arc<AtomicU64>,
@@ -68,10 +73,12 @@ impl Publisher {
     pub(super) fn new(
         peers: &BTreeMap<u64, String>,
         revision: i64,
+        auth: Arc<crate::auth::Store>,
         compact: watch::Receiver<i64>,
     ) -> Self {
         Self {
             local: Arc::new(arc_swap::ArcSwapOption::empty()),
+            auth: Arc::new(arc_swap::ArcSwap::new(auth)),
             revision: Arc::new(AtomicI64::new(revision)),
             leader: Arc::default(),
             term: Arc::default(),
@@ -83,6 +90,7 @@ impl Publisher {
     pub(super) fn subscribe(&self) -> ForwardView {
         ForwardView {
             local: self.local.clone(),
+            auth: self.auth.clone(),
             revision: self.revision.clone(),
             leader: self.leader.clone(),
             term: self.term.clone(),
@@ -91,7 +99,10 @@ impl Publisher {
         }
     }
 
-    pub(super) fn apply(&self, revision: i64) {
+    pub(super) fn apply(&self, revision: i64, auth: &Arc<crate::auth::Store>) {
+        if !Arc::ptr_eq(&self.auth.load(), auth) {
+            self.auth.store(auth.clone());
+        }
         self.revision.store(revision, Ordering::Release);
     }
 
@@ -123,6 +134,11 @@ impl ForwardView {
     /// The applied view for a serializable read, if the owner publishes one.
     pub(crate) fn local_read(&self) -> Option<Arc<LocalRead>> {
         self.local.load_full()
+    }
+
+    /// The Auth store that this member applied.
+    pub(crate) fn auth(&self) -> arc_swap::Guard<Arc<crate::auth::Store>> {
+        self.auth.load()
     }
 
     pub(crate) fn leader(&self) -> u64 {

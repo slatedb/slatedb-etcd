@@ -97,6 +97,11 @@ impl Forwarding {
         })
     }
 
+    /// The view of the node, once a request asked for it.
+    pub(super) fn view(&self) -> Option<&ForwardView> {
+        self.view.get()
+    }
+
     /// The channel to peer `id` at its route in `routes`. A cached channel stays in use until
     /// it fails. Then the next request dials the current route.
     fn channel(&self, id: u64, routes: &BTreeMap<u64, String>) -> Result<PeerChannel, Status> {
@@ -251,7 +256,7 @@ impl Service {
         })
     }
 
-    async fn forward_view(&self) -> Result<&ForwardView, Status> {
+    pub(super) async fn forward_view(&self) -> Result<&ForwardView, Status> {
         let unavailable = || Status::unavailable("etcdserver: node unavailable");
         if self.events.is_closed() {
             return Err(unavailable());

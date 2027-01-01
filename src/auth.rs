@@ -78,6 +78,11 @@ pub enum Command {
         token: String,
         expires: u64,
     },
+    /// Move the end of the simple token in the credentials, because the client used it. See
+    /// `TokenIssuer::renewal`.
+    RenewToken {
+        expires: u64,
+    },
 }
 
 pub fn denied() -> KvError {
@@ -129,6 +134,19 @@ impl Store {
             false => self.revision,
         };
         Ok((&token.user, revision))
+    }
+
+    /// The time at which the simple token of `auth` ends. `None` without a good simple token.
+    fn simple_token_end(&self, auth: &Credentials) -> Option<u64> {
+        let token = self.tokens.get(&auth.token)?;
+        (!is_jwt(&auth.token) && token.expires > auth.time).then_some(token.expires)
+    }
+
+    fn simple_token_mut(&mut self, token: &str) -> Option<&mut Token> {
+        match is_jwt(token) {
+            true => None,
+            false => self.tokens.get_mut(token),
+        }
     }
 
     /// The user of a KV request.
@@ -299,7 +317,10 @@ impl Store {
         command: &Command,
         revision: i64,
     ) -> Result<Value> {
-        if !matches!(command, Command::IssueToken { .. }) {
+        if !matches!(
+            command,
+            Command::IssueToken { .. } | Command::RenewToken { .. }
+        ) {
             self.permitted(auth, command)?;
         }
         let mut changed = true;
@@ -511,6 +532,14 @@ impl Store {
                 );
                 response["token"] = json!(token);
             }
+            Command::RenewToken { expires } => {
+                changed = false;
+                // Only a token that is still good. A logout or the end of the token wins.
+                self.caller(auth)?;
+                if let Some(token) = self.simple_token_mut(&auth.token) {
+                    token.expires = token.expires.max(*expires);
+                }
+            }
         }
         if changed {
             self.revision += 1;
@@ -539,6 +568,9 @@ impl Store {
     }
 }
 
+/// The seconds that a simple token stays good after its last use, as in etcd.
+pub const DEFAULT_SIMPLE_TOKEN_TTL: u64 = 300;
+
 #[derive(Clone, Default)]
 pub struct TokenIssuer {
     key: Option<std::sync::Arc<jsonwebtoken::EncodingKey>>,
@@ -550,7 +582,7 @@ impl TokenIssuer {
         if config.is_empty() || config == "simple" {
             return Ok(Self {
                 key: None,
-                ttl: 300,
+                ttl: DEFAULT_SIMPLE_TOKEN_TTL,
             });
         }
         let mut parts = config.split(',');
@@ -593,8 +625,47 @@ impl TokenIssuer {
         Ok(issuer)
     }
 
+    /// Set the lifetime of a simple token. Like etcd, zero selects the default. The options of a
+    /// JWT hold its own lifetime.
+    pub fn with_simple_ttl(mut self, ttl: u64) -> Self {
+        if self.key.is_none() {
+            self.ttl = match ttl {
+                0 => DEFAULT_SIMPLE_TOKEN_TTL,
+                ttl => ttl,
+            };
+        }
+        self
+    }
+
+    /// The end of a simple token that a client uses at `now`.
+    ///
+    /// etcd moves the end at each use, in the memory of one member. Here the end is replicated, so
+    /// a token gets a fifth of its lifetime more, and only the use after that fifth moves the end
+    /// again. A token is good for at least its lifetime after its last use, and for a fifth more at
+    /// most.
+    fn simple_end(&self, now: u64) -> u64 {
+        now.saturating_add(self.ttl)
+            .saturating_add((self.ttl / 5).max(1))
+    }
+
+    /// The command that keeps the token of `auth` good after a use at `auth.time`. `None` when the
+    /// token needs no change.
+    pub(crate) fn renewal(&self, store: &Store, auth: &Credentials) -> Option<Command> {
+        if self.key.is_some() || !store.enabled {
+            return None;
+        }
+        // The times are whole seconds, so a token with exactly its lifetime left is due.
+        let due = store.simple_token_end(auth)? <= auth.time.saturating_add(self.ttl);
+        due.then(|| Command::RenewToken {
+            expires: self.simple_end(auth.time),
+        })
+    }
+
     pub fn issue(&self, name: &str, now: u64) -> anyhow::Result<(String, u64)> {
-        let expires = now + self.ttl.max(1);
+        let expires = match self.key {
+            Some(_) => now + self.ttl,
+            None => self.simple_end(now),
+        };
         let token = if let Some(key) = &self.key {
             jsonwebtoken::encode(
                 &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
@@ -652,5 +723,69 @@ mod tests {
         assert!(store.range(&credentials, b"point", b"q", true).is_ok());
         assert!(store.range(&credentials, b"point", b"r", true).is_err());
         assert!(store.range(&credentials, b"point", &[0], true).is_err());
+    }
+
+    #[test]
+    fn a_use_keeps_a_simple_token_and_nothing_else() {
+        let mut store = Store {
+            enabled: true,
+            ..Store::default()
+        };
+        store.users.insert("u".into(), User::default());
+        let issuer = TokenIssuer::parse("simple").unwrap().with_simple_ttl(100);
+        let at = |token: &str, time| Credentials {
+            user: None,
+            token: token.into(),
+            time,
+        };
+        let (token, expires) = issuer.issue("u", 1000).unwrap();
+        assert_eq!(expires, 1120);
+        for token in [token.as_str(), "a.jwt"] {
+            let token = (
+                token.to_owned(),
+                Token {
+                    user: "u".into(),
+                    revision: 1,
+                    expires,
+                },
+            );
+            store.tokens.extend([token]);
+        }
+
+        // A use before a fifth of the lifetime changes nothing.
+        assert!(issuer.renewal(&store, &at(&token, 1019)).is_none());
+        let command = issuer.renewal(&store, &at(&token, 1020)).unwrap();
+        let revision = store.revision;
+        store.execute(&at(&token, 1020), &command, 1).unwrap();
+        assert_eq!(store.tokens[&token].expires, 1140);
+        assert_eq!(store.revision, revision);
+        // A renewal that arrives late does not shorten the token.
+        let late = Command::RenewToken { expires: 1130 };
+        store.execute(&at(&token, 1021), &late, 1).unwrap();
+        assert_eq!(store.tokens[&token].expires, 1140);
+
+        // A JWT, an unknown token and a token that ended get nothing.
+        for (token, time) in [("a.jwt", 1100), ("other", 1020), (token.as_str(), 1140)] {
+            assert!(issuer.renewal(&store, &at(token, time)).is_none());
+        }
+        let long = Command::RenewToken { expires: 9999 };
+        assert!(store.execute(&at("other", 1020), &long, 1).is_err());
+        assert!(store.execute(&at(&token, 1140), &long, 1).is_err());
+        store.execute(&at("a.jwt", 1100), &long, 1).unwrap();
+        assert_eq!(store.tokens["a.jwt"].expires, 1120);
+        // A logout before the renewal wins.
+        store.log_out("u");
+        assert!(store.execute(&at(&token, 1100), &long, 1).is_err());
+        assert!(!store.tokens.contains_key(&token));
+    }
+
+    #[test]
+    fn a_short_lifetime_still_covers_each_use() {
+        let issuer = |ttl| TokenIssuer::parse("simple").unwrap().with_simple_ttl(ttl);
+        assert_eq!(issuer(0).issue("u", 0).unwrap().1, 360);
+        // The times are whole seconds, so one second more than the lifetime must be left.
+        for ttl in 1..=12 {
+            assert!(issuer(ttl).issue("u", 0).unwrap().1 > ttl);
+        }
     }
 }

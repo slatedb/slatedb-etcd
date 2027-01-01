@@ -221,7 +221,7 @@ impl Node {
         let batch = state.watch.take();
         self.state = state;
         self.observe_members();
-        self.forwarding.apply(self.state.revision);
+        self.forwarding.apply(self.state.revision, &self.state.auth);
         self.publish_local_reads();
         self.publish_watch(batch);
         self.state.durable_applied = durable;
