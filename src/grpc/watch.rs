@@ -24,7 +24,7 @@ struct Watcher {
     _active: Option<crate::metrics::Active>,
     /// The create request. `Stream` keeps its start revision in `start`.
     request: WatchCreateRequest,
-    /// The start revision that the client asked for. Zero or less means the next revision.
+    /// The start revision that the client asked for. Zero means the next revision.
     requested: i64,
     /// The next revision that this watcher can receive.
     /// `None` means `position + 1` of the stream: the watcher follows the feed.
@@ -33,6 +33,14 @@ struct Watcher {
 }
 
 type Output = mpsc::Sender<Result<WatchResponse, Status>>;
+
+/// The last compacted revision, which is -1 before the first compaction, as in etcd.
+fn compact_revision(view: &crate::state::ReadView) -> i64 {
+    match view.compact_revision {
+        0 => -1,
+        revision => revision,
+    }
+}
 
 /// A create request with its decision. An empty `reason` creates the watcher.
 struct Create {
@@ -88,6 +96,9 @@ struct Stream {
     barrier: Vec<Create>,
     /// The IDs of the accepted creates that wait in `waiting` or `barrier`.
     held_ids: HashSet<i64>,
+    /// The IDs of the watchers that a compaction canceled. As in etcd, such an ID stays taken
+    /// until the client cancels it.
+    compacted_ids: HashSet<i64>,
     /// The creates in `waiting`, also the rejected ones that still need their reply.
     waiting_creates: usize,
     /// The encoded bytes of the creates in `waiting` and `barrier`.
@@ -153,6 +164,7 @@ impl Stream {
             waiting: VecDeque::new(),
             barrier: vec![],
             held_ids: HashSet::new(),
+            compacted_ids: HashSet::new(),
             waiting_creates: 0,
             waiting_bytes: 0,
             #[cfg(test)]
@@ -467,7 +479,7 @@ impl Stream {
             if start > bound {
                 continue;
             }
-            if start < view.compact_revision {
+            if start < compact_revision(&view) {
                 compacted.push(id);
             } else {
                 pending.push((id, start));
@@ -479,11 +491,13 @@ impl Stream {
             let mut responses = vec![];
             for id in compacted {
                 self.remove(id);
+                self.compacted_ids.insert(id);
                 responses.push(WatchResponse {
-                    header: state.header(view.revision),
+                    // etcd sets no revision in this header.
+                    header: state.header(0),
                     watch_id: id,
                     canceled: true,
-                    compact_revision: view.compact_revision,
+                    compact_revision: compact_revision(&view),
                     ..Default::default()
                 });
             }
@@ -675,7 +689,11 @@ impl Stream {
         if request.key.is_empty() {
             request.key = vec![0];
         }
-        let taken = |id: i64| self.watchers.contains_key(&id) || self.held_ids.contains(&id);
+        let taken = |id: i64| {
+            self.watchers.contains_key(&id)
+                || self.held_ids.contains(&id)
+                || self.compacted_ids.contains(&id)
+        };
         let reason = if !request.range_end.is_empty()
             && request.range_end != [0]
             && request.key >= request.range_end
@@ -850,6 +868,7 @@ impl Stream {
         let created = self.position;
         let header = state.header(created);
         let auth = state.view.auth.clone();
+        let compacted = compact_revision(&state.view);
         // Release the state before the send. The Auth store does not pin the view.
         drop(state);
         send(
@@ -872,7 +891,8 @@ impl Stream {
             return Ok(());
         }
         let requested = request.start_revision;
-        if request.start_revision <= 0 {
+        // A negative start is a compacted revision. Before the first compaction only -1 is not.
+        if requested == 0 || requested == -1 && compacted == -1 {
             request.start_revision = created + 1;
         }
         permit(&auth, &self.credentials(), &request)?;
@@ -917,7 +937,7 @@ impl Stream {
                     let queued = self.waiting.iter().position(
                         |waiting| matches!(waiting, Waiting::Create(create) if held(create)),
                     );
-                    queued.is_some_and(|at| self.unqueue(at))
+                    queued.is_some_and(|at| self.unqueue(at)) || self.compacted_ids.remove(&id)
                 }
             },
         };
@@ -944,16 +964,20 @@ impl Stream {
     /// waits on a failing store does not drop it. The reply then follows those events, unlike
     /// etcd, which drops such a request too.
     ///
+    /// A watcher that a compaction canceled is never current, so etcd answers no progress
+    /// request until the client cancels its ID. This does the same.
+    ///
     /// The stream loop reads the pages of the request one at a time. So a failing store does
     /// not keep the loop from a Cancel or a closed client. The goal stays fixed until the reply.
     /// Later requests wait in request order. See `Stream::hold_progress`.
     fn progress(&mut self) -> Result<(), Status> {
         debug_assert!(self.progress.is_none(), "a progress reply waits");
         let goal = self.current(false)?.view.revision;
-        if self
-            .watchers
-            .values()
-            .any(|watcher| watcher.requested > goal)
+        if !self.compacted_ids.is_empty()
+            || self
+                .watchers
+                .values()
+                .any(|watcher| watcher.requested > goal)
         {
             return Ok(());
         }
@@ -977,7 +1001,10 @@ impl Stream {
             .values()
             .map(|watcher| self.start(watcher))
             .collect();
-        if !watchers.is_empty() && watchers.iter().all(|start| *start <= goal + 1) {
+        if self.compacted_ids.is_empty()
+            && !watchers.is_empty()
+            && watchers.iter().all(|start| *start <= goal + 1)
+        {
             send(
                 &self.tx,
                 WatchResponse {
@@ -1896,6 +1923,107 @@ mod tests {
         assert!(responses[1].canceled);
         assert_eq!(responses[1].compact_revision, 3);
         assert!(f.stream.watchers.is_empty());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_negative_start_is_a_compacted_revision() {
+        let mut f = Fixture::new().await;
+        for n in 0..3 {
+            let batch = f.put("k", &n.to_string()).await;
+            f.stream.batch(&batch).await.unwrap();
+        }
+        // Before the first compaction, -1 is the next revision and -2 is compacted.
+        f.stream.create(request(1, "k", -1)).await.unwrap();
+        f.stream.create(request(2, "k", -2)).await.unwrap();
+        f.stream.settle().await.unwrap();
+        let canceled = |f: &mut Fixture| -> Vec<_> {
+            f.responses()
+                .iter()
+                .filter(|r| r.canceled)
+                .map(|r| (r.watch_id, r.compact_revision))
+                .collect()
+        };
+        assert_eq!(canceled(&mut f), [(2, -1)]);
+        let batch = f.put("k", "next").await;
+        f.stream.batch(&batch).await.unwrap();
+        assert_eq!(f.events(), [(1, batch.revision, 0)]);
+        let index = f.state.applied + 1;
+        let compaction = CompactionRequest {
+            revision: batch.revision,
+            physical: false,
+        };
+        f.state
+            .apply_compaction(index, &compaction)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        f.feed.send_replace(feed_state(&f.state));
+        f.stream.create(request(3, "k", -1)).await.unwrap();
+        f.stream.settle().await.unwrap();
+        assert_eq!(canceled(&mut f), [(3, batch.revision)]);
+        f.close().await;
+    }
+
+    /// As in etcd, the ID of a watcher that a compaction canceled stays taken until the client
+    /// cancels it. No progress request gets a reply until then.
+    #[tokio::test]
+    async fn a_compacted_watcher_keeps_its_id_until_its_cancel() {
+        let mut f = Fixture::new().await;
+        let mut revision = 0;
+        for n in 0..3 {
+            let batch = f.put("k", &n.to_string()).await;
+            f.stream.batch(&batch).await.unwrap();
+            revision = batch.revision;
+        }
+        let index = f.state.applied + 1;
+        let compaction = CompactionRequest {
+            revision,
+            physical: false,
+        };
+        f.state
+            .apply_compaction(index, &compaction)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        f.feed.send_replace(feed_state(&f.state));
+        f.watch(request(1, "k", 0)).await;
+        f.responses();
+        f.stream.create(request(2, "k", 1)).await.unwrap();
+        f.stream.settle().await.unwrap();
+        let responses = f.responses();
+        assert_eq!(responses.len(), 2);
+        assert!(responses[1].canceled);
+        assert_eq!(responses[1].compact_revision, revision);
+        assert_eq!(responses[1].header.as_ref().unwrap().revision, 0);
+        // The ID is taken, also for a request without an ID.
+        f.stream.create(request(2, "k", 0)).await.unwrap();
+        for _ in 0..2 {
+            f.stream.create(request(0, "k", 0)).await.unwrap();
+        }
+        let ids: Vec<_> = f.responses().iter().map(|r| r.watch_id).collect();
+        assert_eq!(ids, [-1, 0, 3]);
+        f.stream.request_progress().unwrap();
+        f.stream.settle().await.unwrap();
+        assert!(f.responses().is_empty());
+        // The first Cancel has a reply and frees the ID. A second one finds no watcher.
+        for _ in 0..2 {
+            f.stream.cancel(2).await.unwrap();
+        }
+        let responses = f.responses();
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].canceled);
+        assert_eq!(
+            (responses[0].watch_id, responses[0].compact_revision),
+            (2, 0)
+        );
+        f.stream.request_progress().unwrap();
+        f.stream.settle().await.unwrap();
+        assert_eq!(f.responses()[0].watch_id, -1);
+        f.stream.create(request(2, "k", 0)).await.unwrap();
+        assert_eq!(f.responses()[0].watch_id, 2);
         f.close().await;
     }
 

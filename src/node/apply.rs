@@ -640,7 +640,9 @@ impl Executor {
                 }
                 Query::AuthLookup(name, response) => Output::Query {
                     response,
-                    value: Ok(serde_json::to_value(self.state.auth.users.get(&name))?),
+                    value: Ok(serde_json::to_value(crate::mvcc::Outcome {
+                        result: self.state.auth.password(&name).map(str::to_owned),
+                    })?),
                     require_leader: false,
                 },
                 Query::Linear(..) | Query::Read(..) => {
