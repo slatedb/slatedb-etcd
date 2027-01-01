@@ -73,6 +73,32 @@ func TestDifferentialEmptyTxnOperation(t *testing.T) {
 	}
 }
 
+// A client can send enum numbers that this etcd version does not know.
+func TestDifferentialUnknownCompareNumbers(t *testing.T) {
+	c := newCluster(t)
+	actual, expected := client(t, c.addresses), reference(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, api := range []*clientv3.Client{actual, expected} {
+		_, err := api.Put(ctx, "k", "value")
+		require.NoError(t, err)
+	}
+	for _, key := range []string{"k", "missing"} {
+		for target := pb.Compare_CompareTarget(-1); target <= 6; target++ {
+			for result := pb.Compare_CompareResult(-1); result <= 5; result++ {
+				request := &pb.TxnRequest{Compare: []*pb.Compare{{
+					Key: []byte(key), Target: target, Result: result,
+				}}}
+				a, err := pb.NewKVClient(actual.ActiveConnection()).Txn(ctx, request)
+				require.NoError(t, err)
+				b, err := pb.NewKVClient(expected.ActiveConnection()).Txn(ctx, request)
+				require.NoError(t, err)
+				require.Equal(t, b.Succeeded, a.Succeeded, "%s: target %d, result %d", key, target, result)
+			}
+		}
+	}
+}
+
 func TestDifferentialDowngrade(t *testing.T) {
 	c := newCluster(t)
 	actual, expected := client(t, c.addresses), reference(t)

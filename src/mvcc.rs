@@ -179,9 +179,6 @@ fn validate_op(request: &RequestOp, budget: usize) -> KvResult<()> {
             }
             for cmp in &r.compare {
                 key_check(&cmp.key)?;
-                if !(0..=3).contains(&cmp.result) || !(0..=4).contains(&cmp.target) {
-                    return Err(KvError::invalid("invalid compare option"));
-                }
             }
             for op in r.success.iter().chain(&r.failure) {
                 validate_op(op, budget - count)?;
@@ -796,14 +793,16 @@ impl<R: StateRead> View<'_, R> {
                     Some(T::Lease(v)) => *v,
                     _ => 0,
                 }),
-                _ => return Err(KvError::invalid("invalid compare option")),
+                // etcd compares nothing for a target that it does not know.
+                _ => std::cmp::Ordering::Equal,
             };
             let matched = match cmp.result {
                 0 => order.is_eq(),
                 1 => order.is_gt(),
                 2 => order.is_lt(),
                 3 => !order.is_eq(),
-                _ => false,
+                // etcd takes a comparison that it does not know as a match.
+                _ => true,
             };
             if !matched {
                 return Ok(false);
