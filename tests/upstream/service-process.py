@@ -54,7 +54,8 @@ def service_args(argv=None, store=None):
     parser.add_argument("--fixture-cluster")
     parser.add_argument("--snapshot-count")
     parser.add_argument("--listen-metrics-urls")
-    passthrough = ("quota-backend-bytes", "strict-reconfig-check", "auth-token", "cert-file",
+    passthrough = ("quota-backend-bytes", "strict-reconfig-check", "auth-token",
+                   "auth-token-ttl", "cert-file",
                    "key-file", "trusted-ca-file", "peer-cert-file", "peer-key-file",
                    "peer-trusted-ca-file", "metrics", "watch-progress-notify-interval",
                    "experimental-watch-progress-notify-interval", "self-signed-cert-validity")

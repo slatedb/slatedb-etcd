@@ -122,6 +122,8 @@ Each waiting call watches with the token of its own caller. etcd shares one watc
 the token of the first caller, between all waiting calls.
 A revoked permission ends a waiting call at once, as it ends a Watch.
 etcd fails such a call only when its wait is over.
+A use of a simple token on one member keeps the token on every member, where etcd keeps it only on
+the member that the client used. An idle token can live up to a fifth longer than in etcd.
 Downgrade answers as etcd, except for the version that etcd 3.6 can downgrade to, 3.5. It gets
 "invalid downgrade target version" here, because no etcd can read the SlateDB format.
 A watch is canceled when its user loses the read permission, or when Auth is turned on and the

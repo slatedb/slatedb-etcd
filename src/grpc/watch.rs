@@ -1280,6 +1280,11 @@ impl Service {
                     // Requests observe all batches that the node published before them.
                     match message.request_union {
                         Some(RequestUnion::CreateRequest(request)) => {
+                            // As in etcd, each create of a stream uses its token.
+                            self.used(&crate::auth::Credentials {
+                                time: now(),
+                                ..stream.credentials.clone()
+                            });
                             if let Some(create) = stream.hold_create(request)? {
                                 stream.batch_creates(create);
                                 #[cfg(test)]
@@ -1417,7 +1422,7 @@ impl Service {
             .extensions()
             .get::<Arc<crate::metrics::WatchMeters>>()
             .cloned();
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let require_leader = request.metadata().contains_key("hasleader");
         let service = self.clone();
         let (tx, rx) = mpsc::channel(32);

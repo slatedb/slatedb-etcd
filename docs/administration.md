@@ -23,6 +23,10 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 ```
 
 All nodes must use the same token configuration. The token store has a 10,000-token limit.
+As in etcd, each use of a random token keeps it good for `--auth-token-ttl` seconds more, 300 by
+default. A use on one member keeps the token on all members, so the end of a token is replicated.
+To save writes, a use moves the end only after a fifth of the lifetime. A token without a use
+therefore ends after one to 1.2 lifetimes. An RS256 token has the fixed lifetime of its `ttl`.
 A new password and the deletion of a user end the tokens of that user. Disabling Auth ends all of
 them. An RS256 token stays valid until it expires, but KV requests refuse it after any Auth change,
 as in etcd. The official client obtains a new token when required.

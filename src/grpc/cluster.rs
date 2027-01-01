@@ -19,7 +19,7 @@ impl Service {
             + serde::Serialize
             + 'static,
     {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let (tx, rx) = oneshot::channel();
         self.events

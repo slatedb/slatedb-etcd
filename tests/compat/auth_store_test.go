@@ -13,6 +13,7 @@ import (
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/server/v3/embed"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -34,21 +35,30 @@ type authPair struct {
 	tokens [2]map[string]string
 }
 
+// connect opens a connection of its own, as etcd's client tries a request with a bad token again
+// and again.
+func connect(t *testing.T, address string) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient(strings.TrimPrefix(address, "http://"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
 func newAuthPair(t *testing.T) *authPair {
-	c := newCluster(t)
-	expected := referenceConfigured(t, func(cfg *embed.Config) { cfg.BcryptCost = 4 })
+	return newAuthPairOn(t, newCluster(t), func(*embed.Config) {})
+}
+
+func newAuthPairOn(t *testing.T, c *cluster, configure func(*embed.Config)) *authPair {
+	expected := referenceConfigured(t, func(cfg *embed.Config) {
+		cfg.BcryptCost = 4
+		configure(cfg)
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	// A connection of its own, as etcd's client tries a request with a bad token again and again.
-	connect := func(address string) *grpc.ClientConn {
-		conn, err := grpc.NewClient(strings.TrimPrefix(address, "http://"),
-			grpc.WithTransportCredentials(insecure.NewCredentials()))
-		require.NoError(t, err)
-		t.Cleanup(func() { conn.Close() })
-		return conn
-	}
 	return &authPair{t: t, ctx: ctx,
-		conns:  [2]*grpc.ClientConn{connect(c.addresses[0]), connect(expected.Endpoints()[0])},
+		conns:  [2]*grpc.ClientConn{connect(t, c.addresses[0]), connect(t, expected.Endpoints()[0])},
 		tokens: [2]map[string]string{{"bogus": "bogus.1"}, {"bogus": "bogus.1"}}}
 }
 
@@ -413,4 +423,74 @@ func TestDifferentialWatchAuth(t *testing.T) {
 	p.put("root", "b", false)
 	require.Len(t, next("event", streams).Events, 1)
 	require.True(t, create(streams, 0, "a", "").Canceled)
+}
+
+// Each use keeps a simple token for its lifetime, on the leader and on another member. A token
+// that nobody uses ends.
+func TestDifferentialTokenTTL(t *testing.T) {
+	c := newCluster(t, "--auth-token-ttl", "4")
+	p := newAuthPairOn(t, c, func(cfg *embed.Config) { cfg.AuthTokenTTL = 4 })
+	p.userAdd("", "root", "root", nil)
+	p.userGrant("", "root", "root")
+	p.roleAdd("", "r")
+	p.roleGrant("", "r", &authpb.Permission{Key: []byte("a"), RangeEnd: []byte("c")})
+	etcd := p.conns[1]
+	leader := c.leader() - 1
+	members := map[string][2]*grpc.ClientConn{
+		"leader":   {connect(t, c.addresses[leader]), etcd},
+		"follower": {connect(t, c.addresses[(leader+1)%3]), etcd},
+	}
+	read := func(user string, serializable bool) {
+		t.Helper()
+		p.same(user, "read", func(ctx context.Context, conn *grpc.ClientConn) (headed, error) {
+			return pb.NewKVClient(conn).Range(ctx, &pb.RangeRequest{Key: []byte("a"), Serializable: serializable})
+		})
+	}
+	uses := map[string]func(user string){
+		"linear":       func(user string) { read(user, false) },
+		"serializable": func(user string) { read(user, true) },
+		"watch": func(user string) {
+			p.same(user, "watch", func(ctx context.Context, conn *grpc.ClientConn) (headed, error) {
+				stream, err := pb.NewWatchClient(conn).Watch(ctx)
+				if err != nil {
+					return nil, err
+				}
+				err = stream.Send(&pb.WatchRequest{RequestUnion: &pb.WatchRequest_CreateRequest{
+					CreateRequest: &pb.WatchCreateRequest{Key: []byte("a")}}})
+				if err != nil {
+					return nil, err
+				}
+				return stream.Recv()
+			})
+		},
+		// The user has no grant for the key, and its token is good.
+		"denied": func(user string) { p.get(user, "x", "") },
+		"idle":   func(string) {},
+	}
+	each := func(run func(user, use string)) {
+		for member, conns := range members {
+			p.conns = conns
+			for use := range uses {
+				run(use+"-"+member, use)
+			}
+		}
+	}
+	each(func(user, _ string) {
+		p.userAdd("", user, "p", nil)
+		p.userGrant("", user, "r")
+	})
+	p.enable("")
+	each(func(user, _ string) { p.login(user, "p") })
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		each(func(user, use string) { uses[use](user) })
+	}
+	refused := func(user string) bool {
+		return status.Code(p.same(user, "check", func(ctx context.Context, conn *grpc.ClientConn) (headed, error) {
+			return pb.NewKVClient(conn).Range(ctx, &pb.RangeRequest{Key: []byte("a")})
+		})) == codes.Unauthenticated
+	}
+	each(func(user, use string) { require.Equal(t, use == "idle", refused(user), user) })
+	// The last use was the check.
+	time.Sleep(7 * time.Second)
+	each(func(user, _ string) { require.True(t, refused(user), user) })
 }

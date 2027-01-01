@@ -45,6 +45,8 @@ pub struct Service {
     local_reads: std::sync::Arc<tokio::sync::Semaphore>,
     member: u64,
     tokens: crate::auth::TokenIssuer,
+    /// The simple tokens whose renewal runs. See `Service::used`.
+    renewing: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 pub fn service(
@@ -211,6 +213,7 @@ impl Service {
             local_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_LOCAL_READS)),
             member,
             tokens,
+            renewing: Default::default(),
         })
     }
 
@@ -391,7 +394,7 @@ impl Service {
         op: fn(T) -> Op,
         response: fn(Resp) -> Option<R>,
     ) -> Result<Response<R>, Status> {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let reply = self
             .execute(op(request.into_inner()), forwarded, credentials)
@@ -448,7 +451,7 @@ impl Kv for Service {
         &self,
         request: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let request = request.into_inner();
         let (tx, rx) = oneshot::channel();

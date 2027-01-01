@@ -144,7 +144,7 @@ impl Service {
         command: impl FnOnce(T) -> LeaseCommand,
         response: fn(LeaseReply) -> Option<R>,
     ) -> Result<Response<R>, Status> {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let command = command(request.into_inner());
         let reply = self.execute_lease(command, forwarded, credentials).await?;
@@ -214,7 +214,7 @@ impl Lease for Service {
         &self,
         request: Request<tonic::Streaming<LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let mut stream = KeepAliveStream {
             service: self.clone(),

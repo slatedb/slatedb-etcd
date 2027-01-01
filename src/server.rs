@@ -204,6 +204,9 @@ pub struct ServerConfig {
     /// `None` disables automatic compaction.
     pub auto_compaction: Option<crate::compactor::Retention>,
     pub auth_token: String,
+    /// The seconds that a simple token stays good after its last use, as etcd's
+    /// `--auth-token-ttl`. Zero selects the default.
+    pub auth_token_ttl: u64,
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
@@ -304,6 +307,7 @@ impl ServerConfig {
             quota_warning_fraction: DEFAULT_QUOTA_WARNING_FRACTION,
             auto_compaction: None,
             auth_token: "simple".into(),
+            auth_token_ttl: crate::auth::DEFAULT_SIMPLE_TOKEN_TTL,
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
             replica: false,
@@ -465,7 +469,9 @@ impl Server {
         // A JWT token option reads its key files.
         let tokens = {
             let option = config.auth_token.clone();
-            tokio::task::spawn_blocking(move || crate::auth::TokenIssuer::parse(&option)).await??
+            tokio::task::spawn_blocking(move || crate::auth::TokenIssuer::parse(&option))
+                .await??
+                .with_simple_ttl(config.auth_token_ttl)
         };
         ensure!(
             config.peer_listen.is_some() || (!client_secure && !peer_secure),

@@ -26,7 +26,7 @@ impl Service {
             + serde::Serialize
             + 'static,
     {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         if !matches!(command, Command::Status) {
             self.local_barrier().await?;
@@ -147,7 +147,7 @@ impl maintenance_server::Maintenance for Service {
         &self,
         request: Request<SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         // etcd streams the state of the member and asks no quorum, so the last member of a lost
         // majority can still give a backup.
         let barrier = tokio::time::timeout(SNAPSHOT_BARRIER, self.local_barrier()).await;

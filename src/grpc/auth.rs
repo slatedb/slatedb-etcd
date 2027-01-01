@@ -2,7 +2,85 @@ use super::*;
 use crate::auth::Command;
 use serde::de::DeserializeOwned;
 
+/// Takes a token out of `Service::renewing` when its renewal ends.
+struct Renewing<'a>(&'a Service, &'a str);
+
+impl Drop for Renewing<'_> {
+    fn drop(&mut self) {
+        self.0.renewing.lock().unwrap().remove(self.1);
+    }
+}
+
 impl Service {
+    /// The credentials of `request`, which uses its token now.
+    pub(super) fn credentials<T>(&self, request: &Request<T>) -> crate::auth::Credentials {
+        let credentials = credentials(request);
+        self.used(&credentials);
+        credentials
+    }
+
+    /// Keep the simple token of a request good for its lifetime from now on, as etcd does at each
+    /// use. The request does not wait. Most uses change nothing. See `TokenIssuer::renewal`.
+    pub(super) fn used(&self, credentials: &crate::auth::Credentials) {
+        if credentials.token.is_empty() || !self.renewal_due(credentials) {
+            return;
+        }
+        let token = credentials.token.clone();
+        if !self.renewing.lock().unwrap().insert(token) {
+            return;
+        }
+        let (service, credentials) = (self.clone(), credentials.clone());
+        tokio::spawn(async move {
+            let _renewing = Renewing(&service, &credentials.token);
+            // After a failure, the next use tries again.
+            if let Err(error) = service.renew(&credentials).await {
+                tracing::debug!(%error, "cannot renew an auth token");
+            }
+        });
+    }
+
+    fn renewal_due(&self, credentials: &crate::auth::Credentials) -> bool {
+        // The first requests of a process can come before the view. Then `renew` decides.
+        self.forwarding
+            .view()
+            .is_none_or(|view| self.tokens.renewal(&view.auth(), credentials).is_some())
+    }
+
+    async fn renew(&self, credentials: &crate::auth::Credentials) -> Result<(), Status> {
+        let view = self.forward_view().await?;
+        let Some(command) = self.tokens.renewal(&view.auth(), credentials) else {
+            return Ok(());
+        };
+        let (tx, rx) = oneshot::channel();
+        self.submit(Event::Authenticated(
+            credentials.clone(),
+            Box::new(Event::Auth(command, tx)),
+        ))?;
+        let timed_out = "etcdserver: auth request timed out";
+        match wait_reply(rx, Duration::from_secs(10), timed_out).await? {
+            Ok(_) => Ok(()),
+            // Any request with the token makes the leader renew it. This one reads no data.
+            Err(error) if error.error == "not leader" => {
+                let used = self.peer_channel(error.leader_id).await?;
+                let probe = RangeRequest {
+                    key: vec![0],
+                    serializable: true,
+                    count_only: true,
+                    ..Default::default()
+                };
+                let result = KvClient::new(used.channel())
+                    .range(forward_auth(probe, credentials))
+                    .await;
+                // A user without a grant for the key gets `PermissionDenied`, after the use.
+                match self.forwarded(&used, result) {
+                    Err(status) if status.code() != tonic::Code::PermissionDenied => Err(status),
+                    _ => Ok(()),
+                }
+            }
+            Err(error) => Err(node_status(error, "")),
+        }
+    }
+
     pub(super) async fn forward_unary<T, R>(
         &self,
         leader: u64,
@@ -59,7 +137,7 @@ impl Service {
         T: Message + Default + Send + Sync + 'static,
         R: Message + Default + Send + Sync + serde::Serialize + DeserializeOwned + 'static,
     {
-        let credentials = credentials(&request);
+        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let (tx, rx) = oneshot::channel();
         self.submit(Event::Authenticated(
