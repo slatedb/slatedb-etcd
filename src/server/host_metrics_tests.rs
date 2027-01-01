@@ -664,7 +664,14 @@ async fn a_put_records_its_queue_waits() {
     // Other tests of this process can add samples, never remove them.
     assert!(METERS.owner_queue.get_sample_count() > owner);
     assert!(METERS.apply_queue.get_sample_count() > apply);
-    assert!(METERS.watch_queue.get_sample_count() > watch);
+    // The Watch queue passes the event batch on after the Put has its answer.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while METERS.watch_queue.get_sample_count() <= watch {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(METERS.log_queue.get_sample_count() > log);
     let bounds: Vec<f64> = METERS
         .log_queue
