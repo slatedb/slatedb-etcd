@@ -2439,7 +2439,7 @@ async fn grant_lease(node: &mut Node, id: i64, ttl: i64) {
 /// Send a KeepAlive and confirm its ReadIndex proof with the peer heartbeat reply.
 async fn keep_alive(node: &mut Node, id: i64) -> std::result::Result<i64, ApiError> {
     let (tx, mut reply) = oneshot::channel();
-    node.keep_alive(id, None, tx).unwrap();
+    node.keep_alive(id, tx);
     node.drive_ready().await.unwrap();
     node.drain_log().await.unwrap();
     if let Ok(result) = reply.try_recv() {
@@ -2518,7 +2518,7 @@ async fn leader_renews_a_lease_without_a_log_append() {
     // A follower lets the gRPC layer forward the request to the leader.
     node.raw.raft.become_follower(node.raw.raft.term + 1, 2);
     let (tx, reply) = oneshot::channel();
-    node.keep_alive(7, None, tx).unwrap();
+    node.keep_alive(7, tx);
     assert_eq!(reply.await.unwrap().unwrap_err().error, "not leader");
 }
 
@@ -2581,7 +2581,7 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
 
     // A proof from the old term cannot renew the lease.
     let (tx, mut reply) = oneshot::channel();
-    node.keep_alive(7, None, tx).unwrap();
+    node.keep_alive(7, tx);
     node.drive_ready().await.unwrap();
     let context = node.renewals.batches.back().unwrap().context;
     let term = node.raw.raft.term;
@@ -2656,7 +2656,8 @@ async fn lease_timing_follows_a_slow_raft_timing() {
         .deadline(11)
         .saturating_duration_since(Instant::now());
     assert!(remaining > Duration::from_secs(7), "{remaining:?}");
-    // With Auth, KeepAlive goes through the log; its reply and TimeToLive report the minimum.
+    // The log of an earlier release can hold a KeepAlive. Its reply and TimeToLive report the
+    // minimum.
     let logged = |lease| RaftCommand::Lease {
         origin: 1,
         id: uuid::Uuid::new_v4().to_string(),
@@ -2718,7 +2719,7 @@ async fn a_renewal_with_a_stale_proof_is_cancelled() {
     node.lease_clock.set_deadline(7, deadline);
 
     let (tx, mut reply) = oneshot::channel();
-    node.keep_alive(7, None, tx).unwrap();
+    node.keep_alive(7, tx);
     node.drive_ready().await.unwrap();
     // Apply reaches the proof index only after the next leader could have set its deadline.
     let extend = node.promote_extend();
@@ -2808,7 +2809,7 @@ async fn a_renewal_within_the_extension_ends_before_the_next_leader_deadline() {
 
     // Just under the limit: the renewal holds.
     let (tx, mut reply) = oneshot::channel();
-    node.keep_alive(7, None, tx).unwrap();
+    node.keep_alive(7, tx);
     node.drive_ready().await.unwrap();
     let batch = node.renewals.batches.back_mut().unwrap();
     batch.issued = Instant::now() - (extend - Duration::from_secs(1));
@@ -2825,7 +2826,7 @@ async fn a_renewal_within_the_extension_ends_before_the_next_leader_deadline() {
 
     // Past the limit: the renewal is cancelled, and the deadline stays where it was.
     let (tx, mut reply) = oneshot::channel();
-    node.keep_alive(7, None, tx).unwrap();
+    node.keep_alive(7, tx);
     node.drive_ready().await.unwrap();
     let batch = node.renewals.batches.back_mut().unwrap();
     batch.issued = Instant::now() - extend - Duration::from_millis(1);

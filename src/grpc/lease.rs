@@ -92,18 +92,10 @@ impl Service {
     /// takes the local revision and Raft term from before the renewal, so it never mixes them with
     /// the leader's. The leader decides the TTL, so a lease that the leader revoked or expired gets
     /// TTL 0.
-    async fn forward_keep_alive(
-        &self,
-        leader: u64,
-        id: i64,
-        credentials: &crate::auth::Credentials,
-    ) -> KeepAliveResult {
+    async fn forward_keep_alive(&self, leader: u64, id: i64) -> KeepAliveResult {
         let local = self.local_header().await?;
         let used = self.peer_channel(leader).await?;
-        let request = forward_auth(
-            tokio_stream::iter([LeaseKeepAliveRequest { id }]),
-            credentials,
-        );
+        let request = forward(tokio_stream::iter([LeaseKeepAliveRequest { id }]));
         let result = async {
             LeaseClient::new(used.channel())
                 .lease_keep_alive(request)
@@ -120,17 +112,9 @@ impl Service {
     }
 
     /// Renew one lease. The typed reply skips the JSON round trip of other lease requests.
-    fn send_keep_alive(
-        &self,
-        id: i64,
-        credentials: &crate::auth::Credentials,
-    ) -> Result<oneshot::Receiver<KeepAliveReply>, Status> {
+    fn send_keep_alive(&self, id: i64) -> Result<oneshot::Receiver<KeepAliveReply>, Status> {
         let (tx, rx) = oneshot::channel();
-        self.submit(Event::KeepAlive {
-            id,
-            credentials: credentials.clone(),
-            response: tx,
-        })?;
+        self.submit(Event::KeepAlive { id, response: tx })?;
         Ok(rx)
     }
 }
@@ -214,12 +198,10 @@ impl Lease for Service {
         &self,
         request: Request<tonic::Streaming<LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
-        let credentials = self.credentials(&request);
         let forwarded = is_forwarded(&request);
         let mut stream = KeepAliveStream {
             service: self.clone(),
             input: request.into_inner(),
-            credentials,
             forwarded,
             timeout: Box::pin(tokio::time::sleep(Duration::ZERO)),
             state: KeepAliveState::Idle,
@@ -242,7 +224,6 @@ impl Lease for Service {
 pub struct KeepAliveStream {
     service: Service,
     input: tonic::Streaming<LeaseKeepAliveRequest>,
-    credentials: crate::auth::Credentials,
     forwarded: bool,
     /// Reused for each request on the stream.
     timeout: Pin<Box<tokio::time::Sleep>>,
@@ -279,9 +260,8 @@ impl KeepAliveStream {
     /// Forward a request to the leader when this member is a follower.
     fn forward(&mut self, id: i64, leader: u64) {
         let service = self.service.clone();
-        let credentials = self.credentials.clone();
         self.state = KeepAliveState::Forward(Box::pin(async move {
-            service.forward_keep_alive(leader, id, &credentials).await
+            service.forward_keep_alive(leader, id).await
         }));
     }
 }
@@ -306,7 +286,7 @@ impl Stream for KeepAliveStream {
                         Some(Err(error)) => return this.finish(Err(error)),
                         Some(Ok(request)) => request.id,
                     };
-                    match this.service.send_keep_alive(id, &this.credentials) {
+                    match this.service.send_keep_alive(id) {
                         Ok(reply) => {
                             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                             this.timeout.as_mut().reset(deadline);

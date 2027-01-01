@@ -203,9 +203,10 @@ impl Store {
         }
     }
 
-    pub fn authenticated(&self, auth: &Credentials) -> Result<()> {
-        if self.enabled {
-            self.identity(auth)?;
+    /// Refuse a bad token, and with `required` also a request without a user.
+    pub(crate) fn known(&self, auth: &Credentials, required: bool) -> Result<()> {
+        if self.enabled && (required || !auth.token.is_empty()) {
+            self.caller(auth)?;
         }
         Ok(())
     }

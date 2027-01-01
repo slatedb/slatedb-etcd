@@ -7,7 +7,6 @@ const RENEWAL_CANCELLED: &str = "lease renewal cancelled: leadership changed or 
 
 pub(super) struct Renewal {
     pub(super) id: i64,
-    pub(super) credentials: Option<crate::auth::Credentials>,
     pub(super) response: ClientResponse,
     pub(super) started: Instant,
 }
@@ -94,9 +93,9 @@ impl Node {
     /// the same rate, and that all members have the same timing flags.
     ///
     /// The bound covers the deadline that A sets for an in-memory renewal, not a full TTL from
-    /// when the client receives the reply, which the network can delay. A Grant, or a KeepAlive
-    /// through the log when Auth is on, is acknowledged when A applies it, with no limit, so a
-    /// cut-off A that applies late can acknowledge past B's deadline. etcd 3.5.15 is no stronger
+    /// when the client receives the reply, which the network can delay. A Grant is acknowledged
+    /// when A applies it, with no limit, so a cut-off A that applies late can acknowledge past B's
+    /// deadline. etcd 3.5.15 is no stronger
     /// there, and its Renew even moves a promoted deadline earlier (`lease/lessor.go:432` and
     /// `889-893`). The cost of the extension is that a lease of an earlier term can live up to
     /// `E` longer than its TTL.
@@ -132,47 +131,21 @@ impl Node {
         Ok(())
     }
 
-    /// Queue a KeepAlive request. A follower returns `not leader`, so the caller forwards it.
-    pub(super) fn keep_alive(
-        &mut self,
-        id: i64,
-        credentials: Option<crate::auth::Credentials>,
-        response: impl Into<ClientResponse>,
-    ) -> Result<()> {
+    /// Queue a KeepAlive request. A follower returns `not leader`, so the caller forwards it. As
+    /// in etcd, a renewal needs no user when Auth is on.
+    pub(super) fn keep_alive(&mut self, id: i64, response: impl Into<ClientResponse>) {
         let response = response.into();
         if self.raw.raft.state != StateRole::Leader {
             response.error(self.error("not leader"));
-        } else if self.state.auth.enabled {
-            self.propose_keep_alive(id, credentials, response)?;
         } else if self.renewals.len() >= MAX_RENEWALS {
             response.error(self.error("too many pending lease renewals"));
         } else {
             self.renewals.waiting.push(Renewal {
                 id,
-                credentials,
                 response,
                 started: Instant::now(),
             });
         }
-        Ok(())
-    }
-
-    /// Use the Raft path when Auth is enabled. Apply checks write permission on attached keys.
-    fn propose_keep_alive(
-        &mut self,
-        id: i64,
-        credentials: Option<crate::auth::Credentials>,
-        response: ClientResponse,
-    ) -> Result<()> {
-        self.propose(
-            RaftCommand::Lease {
-                origin: self.options.id,
-                id: uuid::Uuid::new_v4().to_string(),
-                lease: LeaseCommand::KeepAlive { id },
-            }
-            .secure(credentials),
-            response,
-        )
     }
 
     /// Ask the quorum to confirm leadership for all waiting renewals.
@@ -302,10 +275,6 @@ impl Node {
             self.fill_header(header.as_mut());
             for renewal in batch.renewals {
                 if renewal.response.is_closed() {
-                    continue;
-                }
-                if self.state.auth.enabled {
-                    self.propose_keep_alive(renewal.id, renewal.credentials, renewal.response)?;
                     continue;
                 }
                 let ttl = self.renew_lease(renewal.id, now);

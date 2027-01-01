@@ -2088,7 +2088,7 @@ impl Simulation {
 
         let (tx, mut reply) = oneshot::channel();
         let node = self.nodes.get_mut(&old).unwrap();
-        node.keep_alive(lease, None, tx).unwrap();
+        node.keep_alive(lease, tx);
         self.drive().await;
         self.deliver_all().await;
         let batch = self.nodes[&old].renewals.batches.front().unwrap();
@@ -2186,7 +2186,7 @@ async fn a_successor_renewal_keeps_the_extension_of_an_inherited_lease() {
     node.sync_lease_deadlines();
     let inherited = node.lease_clock.deadline(77);
     let (tx, mut reply) = oneshot::channel();
-    node.keep_alive(77, None, tx).unwrap();
+    node.keep_alive(77, tx);
     sim.drive().await;
     sim.deliver_all().await;
     sim.drive().await;

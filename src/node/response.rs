@@ -80,7 +80,6 @@ impl ClientResponse {
                 let _ = response.send(Ok(KvReply::Owned(serde_json::from_value(value)?)));
             }
             Self::Lease(response) => {
-                // The Raft KeepAlive path with Auth replies through the common command path.
                 let _ = response.send(Ok(serde_json::from_value(value)?));
             }
         }

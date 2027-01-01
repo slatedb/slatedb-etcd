@@ -233,7 +233,7 @@ pub(super) enum AppliedLease {
         id: i64,
         generation: u64,
     },
-    /// A Grant, or a KeepAlive through the log, that set the lease generation to `index`.
+    /// A Grant, or a KeepAlive in the log of an earlier release, that set the lease generation to `index`.
     Refreshed {
         id: i64,
         index: u64,
