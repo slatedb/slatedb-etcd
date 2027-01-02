@@ -70,13 +70,10 @@ fn key(id: i64) -> Vec<u8> {
     [PREFIX, &id.to_be_bytes()].concat()
 }
 
-pub async fn load(
-    db: &impl StateRead,
-    cache_blocks: bool,
-) -> anyhow::Result<BTreeMap<i64, LeaseRecord>> {
+pub async fn load(db: &impl StateRead) -> anyhow::Result<BTreeMap<i64, LeaseRecord>> {
     let mut leases = BTreeMap::new();
     let options = slatedb::config::ScanOptions {
-        cache_blocks,
+        cache_blocks: db.has_disk_cache(),
         ..Default::default()
     };
     let mut scan = db.scan_under(PREFIX, &options).await?;

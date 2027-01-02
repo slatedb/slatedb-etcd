@@ -119,11 +119,13 @@ pub(crate) async fn load(db: &impl StateRead) -> Result<Option<Progress>> {
     })
 }
 
-/// Sequential compaction scans read several blocks per request.
-fn scan_options() -> slatedb::config::ScanOptions {
+/// Sequential compaction scans read several blocks per request. The phases of one compaction read
+/// the same hash records, and a step can end inside a block.
+fn scan_options(db: &impl StateRead) -> slatedb::config::ScanOptions {
     slatedb::config::ScanOptions {
         read_ahead_bytes: 256 * 1024,
         max_fetch_tasks: 2,
+        cache_blocks: db.has_disk_cache(),
         ..Default::default()
     }
 }
@@ -499,7 +501,7 @@ impl<R: StateRead> Reader<'_, R> {
         let end = revision_bound(HASH, target.revision);
         let mut scan = self
             .db
-            .scan_range(Self::start(state, HASH)..end, &scan_options())
+            .scan_range(Self::start(state, HASH)..end, &scan_options(self.db))
             .await?;
         while let Some(row) = scan.next().await? {
             if *budget == 0 {
@@ -534,7 +536,7 @@ impl<R: StateRead> Reader<'_, R> {
         let end = revision_bound(HASH, target.previous);
         let mut scan = self
             .db
-            .scan_range(Self::start(state, HASH)..end, &scan_options())
+            .scan_range(Self::start(state, HASH)..end, &scan_options(self.db))
             .await?;
         while let Some(row) = scan.next().await? {
             if *budget == 0 {
@@ -559,7 +561,10 @@ impl<R: StateRead> Reader<'_, R> {
         let start = Self::start(state, crate::watch::EVENTS);
         let mut scan = self
             .db
-            .scan_range(start..crate::watch::key(target.revision), &scan_options())
+            .scan_range(
+                start..crate::watch::key(target.revision),
+                &scan_options(self.db),
+            )
             .await?;
         while let Some(row) = scan.next().await? {
             if *budget == 0 {
@@ -583,7 +588,10 @@ impl<R: StateRead> Reader<'_, R> {
         *end.last_mut().unwrap() += 1;
         let db = self.db;
         let mut scan = db
-            .scan_range(Self::start(state, mvcc::HISTORY)..end, &scan_options())
+            .scan_range(
+                Self::start(state, mvcc::HISTORY)..end,
+                &scan_options(self.db),
+            )
             .await?;
         let mut group: Vec<HistoryRow> = vec![];
         let mut prefix: Option<Bytes> = None;

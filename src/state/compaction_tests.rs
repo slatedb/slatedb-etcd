@@ -245,7 +245,7 @@ async fn stepped_compaction_matches_single_batch_compaction() {
         assert_eq!(state.logical_bytes, reference.logical_bytes);
         assert_eq!(
             state.logical_bytes,
-            maintenance::count_logical_usage(state.applied_state(), false)
+            maintenance::count_logical_usage(state.applied_state())
                 .await
                 .unwrap()
         );
@@ -379,7 +379,7 @@ async fn compact_applies_without_deleting_a_large_history() {
         .is_none());
     assert_eq!(
         state.logical_bytes,
-        maintenance::count_logical_usage(state.applied_state(), false)
+        maintenance::count_logical_usage(state.applied_state())
             .await
             .unwrap()
     );

@@ -385,11 +385,7 @@ pub(crate) fn leader_writer_settings() -> Settings {
 /// An entry that changes no state writes no batch, so it moves the apply marker past the
 /// counter. The next open then counts again. A counter without the split by row kind is
 /// counted again too.
-async fn load_logical_size(
-    db: &impl StateRead,
-    applied: u64,
-    cache_blocks: bool,
-) -> Result<crate::state::Usage> {
+async fn load_logical_size(db: &impl StateRead, applied: u64) -> Result<crate::state::Usage> {
     use prost::Message;
     let stored = match db.get(LOGICAL_SIZE).await? {
         Some(row) => {
@@ -400,10 +396,10 @@ async fn load_logical_size(
         None => None,
     };
     let Some(size) = stored else {
-        return maintenance::count_logical_usage(db, cache_blocks).await;
+        return maintenance::count_logical_usage(db).await;
     };
     if cfg!(debug_assertions) {
-        let counted = maintenance::count_logical_usage(db, cache_blocks).await?;
+        let counted = maintenance::count_logical_usage(db).await?;
         ensure!(
             counted == size,
             "stored logical size {size:?} differs from the counted size {counted:?}"
@@ -477,8 +473,7 @@ impl StateMachine {
             "compaction exceeds current revision"
         );
         let compaction = compaction::load(&reads).await?;
-        let cache_blocks = shared.source.disk_cache;
-        let leases = crate::lease::load(&reads, cache_blocks).await?;
+        let leases = crate::lease::load(&reads).await?;
         let auth = match reads.get(crate::auth::KEY).await? {
             Some(data) => serde_json::from_slice(&data)?,
             None => crate::auth::Store::default(),
@@ -489,7 +484,7 @@ impl StateMachine {
         };
         let (members, members_row) = cluster::load(&reads, applied).await?;
         // Each batch stores the counter row with the apply marker, so a base needs no full scan.
-        let logical_bytes = load_logical_size(&reads, applied, cache_blocks).await?;
+        let logical_bytes = load_logical_size(&reads, applied).await?;
         Ok(Self {
             members: Arc::new(members),
             admin,
@@ -497,7 +492,7 @@ impl StateMachine {
             quota: 0,
             quota_flag: 0,
             current: current::CurrentRows::default(),
-            key_index: key_index::KeyIndex::load(&reads, cache_blocks).await?,
+            key_index: key_index::KeyIndex::load(&reads).await?,
             logical_bytes,
             write_batches: 0,
             alarms,

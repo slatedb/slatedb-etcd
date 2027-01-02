@@ -200,8 +200,10 @@ directory, or under `--state-disk-cache-dir` when that is set: `data` for data b
 eighths of the budget, and `meta` for SST metadata with the rest, each with at most 64 files. An
 entry goes to the disk when it leaves the memory, and all entries do when the member stops. So a
 kill loses the part that was in memory only. Reads that miss the memory use the disk before the
-object store. A flush puts the current rows of the new SST into the cache. History rows, and rows
-that a compaction wrote, come in when a read loads them.
+object store. A flush puts the current rows of the new SST into the cache. Other rows, and rows
+that a compaction wrote, come in when a read loads them. That includes the scans of an etcd
+compaction, of a Watch catch-up, and of the start; without a disk cache those leave the memory to
+the requests.
 
 The budget is per member, on the volume of the cache directory. Leave space for the Raft log when
 both share a volume. The files take space only as they fill. A budget of zero stops the caching, but

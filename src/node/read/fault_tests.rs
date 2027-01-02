@@ -190,6 +190,70 @@ async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
     server.shutdown().await.unwrap();
 }
 
+/// Scans that read the same rows again read them from the disk cache, not from the store: Watch
+/// catch-ups from one revision, and the history scans of etcd compactions. The memory holds
+/// nothing here. SlateDB decides what enters the cache, so an upgrade can change this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_scans_read_the_disk_cache() {
+    use crate::proto::etcdserverpb::CompactionRequest;
+    /// The new SSTs and bases of a compaction. The history alone takes several times as many.
+    const NEW: usize = 10;
+    const PUTS: usize = 400;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let gets = || faults.sst_gets.load(std::sync::atomic::Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(config(dir.path(), &faults, 64 << 20))
+        .await
+        .unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    let client = channel(&server).await;
+    let mut kv = KvClient::new(client.clone());
+    let mut last = 0;
+    for put in 0..PUTS {
+        let request = PutRequest {
+            key: format!("k{:03}", put % 200).into_bytes(),
+            value: vec![b'v'; 16 << 10],
+            ..Default::default()
+        };
+        let reply = kv.put(request).await.unwrap().into_inner();
+        last = reply.header.unwrap().revision;
+    }
+    // The history goes to one sorted run, so each scan reads the same SSTs.
+    MaintenanceClient::new(client)
+        .defragment(DefragmentRequest {})
+        .await
+        .unwrap();
+
+    let mut watches = vec![];
+    for _ in 0..2 {
+        let before = gets();
+        let (requests, input) = tokio::sync::mpsc::channel(1);
+        let mut stream = watch_stream(&server, input).await;
+        requests.send(historical()).await.unwrap();
+        let mut events = 0;
+        while events < PUTS {
+            events += reply(&mut stream).await.events.len();
+        }
+        watches.push(gets() - before);
+    }
+    assert!(watches[0] > 2 * NEW && watches[1] <= NEW, "{watches:?}");
+
+    let mut compactions = vec![];
+    for revision in [last - 100, last - 90] {
+        let before = gets();
+        let physical = true;
+        kv.compact(CompactionRequest { revision, physical })
+            .await
+            .unwrap();
+        compactions.push(gets() - before);
+    }
+    assert!(
+        compactions[0] > 2 * NEW && compactions[1] <= NEW,
+        "{compactions:?}"
+    );
+    server.shutdown().await.unwrap();
+}
+
 /// A member on its own in-memory store, with its disk cache in `cache_dir` or its data directory.
 async fn start_cached(
     dir: &std::path::Path,

@@ -73,8 +73,7 @@ pub(crate) struct Source {
     /// The cluster has the mark of `object::retired`. It never turns false.
     retired: std::sync::atomic::AtomicBool,
     pub cache: Arc<dyn slatedb::db_cache::DbCache>,
-    /// The cache has files. The scans at the start then put their blocks there, and the next
-    /// start finds them. Without files they would only push out what requests read.
+    /// The cache has files. See `StateRead::has_disk_cache`.
     pub(crate) disk_cache: bool,
     /// The SlateDB recorder of the writer and of the bases of this member.
     pub metrics: Arc<dyn MetricsRecorder>,
@@ -234,7 +233,7 @@ impl Source {
         #[cfg(test)]
         injected_outage(&self.unavailable_opens)?;
         let opening = self.reserve_open(id)?;
-        let base = Base::open(
+        let mut base = Base::open(
             self.store.clone(),
             &self.state(),
             id,
@@ -242,6 +241,7 @@ impl Source {
             self.metrics.clone(),
         )
         .await?;
+        base.disk_cache = self.disk_cache;
         let base = Arc::new(base);
         // The reservation ends only after the base is pinned.
         self.pins

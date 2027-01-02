@@ -501,8 +501,13 @@ pub(crate) async fn scan(
     if from > through {
         return Ok((rows, through));
     }
+    // Each watcher that catches up reads the same rows.
+    let options = slatedb::config::ScanOptions {
+        cache_blocks: db.has_disk_cache(),
+        ..Default::default()
+    };
     let mut scan = db
-        .scan_range(key(from)..key(through + 1), &Default::default())
+        .scan_range(key(from)..key(through + 1), &options)
         .await
         .map_err(KvError::storage)?;
     loop {

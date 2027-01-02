@@ -1682,7 +1682,7 @@ async fn auto_compaction_survives_leader_changes_mid_compaction() {
         let state = node.worker.state();
         assert_eq!(
             state.logical_usage(),
-            crate::state::maintenance::count_logical_usage(state.applied_state(), false)
+            crate::state::maintenance::count_logical_usage(state.applied_state())
                 .await
                 .unwrap()
         );

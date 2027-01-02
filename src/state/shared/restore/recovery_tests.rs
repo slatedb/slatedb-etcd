@@ -178,7 +178,7 @@ async fn a_recovery_keeps_the_live_keys_and_raises_the_revision() {
         );
         assert_eq!(
             state.logical_usage(),
-            maintenance::count_logical_usage(state.applied_state(), false)
+            maintenance::count_logical_usage(state.applied_state())
                 .await
                 .unwrap()
         );
@@ -353,7 +353,7 @@ async fn a_recovery_finishes_a_partial_compaction() {
         );
         assert_eq!(
             state.logical_usage(),
-            maintenance::count_logical_usage(state.applied_state(), false)
+            maintenance::count_logical_usage(state.applied_state())
                 .await
                 .unwrap()
         );

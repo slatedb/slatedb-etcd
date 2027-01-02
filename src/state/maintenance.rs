@@ -414,12 +414,9 @@ async fn hash_rows<R: StateRead>(
 }
 
 // Rebuild derived quota accounting by row kind when opening stored state.
-pub(crate) async fn count_logical_usage(
-    db: &impl StateRead,
-    cache_blocks: bool,
-) -> Result<crate::state::Usage> {
+pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::state::Usage> {
     let options = slatedb::config::ScanOptions {
-        cache_blocks,
+        cache_blocks: db.has_disk_cache(),
         ..Default::default()
     };
     let mut scan = db.scan_under(b"etcd/", &options).await?;
