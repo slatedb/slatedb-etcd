@@ -13,6 +13,7 @@ use slatedb::db_cache::{DbCache, SplitCache};
 use crate::mvcc::{self, Outcome};
 use crate::proto::etcdserverpb::{CompactionRequest, CompactionResponse, RequestOp};
 use crate::{Command, Operation, Reply};
+use disk_cache::DiskCache;
 
 mod auth;
 pub(crate) mod backup;
@@ -23,6 +24,7 @@ pub(crate) mod compaction;
 pub(crate) mod compaction_tests;
 pub(crate) mod current;
 mod diagnostic;
+mod disk_cache;
 pub mod export;
 pub(crate) mod key_index;
 mod kv;
@@ -214,59 +216,24 @@ impl StateCache {
 
     /// Build the cache with files in `dir` behind its memory, if it has a budget for the disk.
     ///
-    /// An entry goes to the disk when it leaves the memory, and all entries do when the cache
-    /// closes. The files stay valid across restarts, since SSTs never change. Data and metadata
-    /// have files of their own for the reason they have memory of their own. SST metadata is
-    /// about 2% of SST data, so an eighth is plenty.
+    /// An entry goes to the disk when it enters the cache. The files stay valid across restarts,
+    /// since SSTs never change. Data and metadata have files of their own for the reason they
+    /// have memory of their own. SST metadata is about 2% of SST data, so an eighth is plenty.
     pub(crate) async fn build_in(self, dir: Option<&std::path::Path>) -> Result<Arc<dyn DbCache>> {
         let Some(dir) = dir.filter(|_| self.disk_bytes > 0) else {
             return Ok(self.build());
         };
         let meta_disk = self.disk_bytes / 8;
-        let data = hybrid(
-            self.block_bytes,
-            dir.join("data"),
-            self.disk_bytes - meta_disk,
-        );
-        let meta = hybrid(self.meta_bytes, dir.join("meta"), meta_disk);
+        let data_disk = self.disk_bytes - meta_disk;
+        let data = DiskCache::open(self.block_bytes, dir.join("data"), data_disk).await?;
+        let meta = DiskCache::open(self.meta_bytes, dir.join("meta"), meta_disk).await?;
         Ok(Arc::new(crate::metrics::reads::Counted(Arc::new(
             SplitCache::new()
-                .with_block_cache(Some(data.await?))
-                .with_meta_cache(Some(meta.await?))
+                .with_block_cache(Some(Arc::new(data)))
+                .with_meta_cache(Some(Arc::new(meta)))
                 .build(),
         ))))
     }
-}
-
-/// A cache with `memory` bytes in memory and `disk` bytes in `dir`.
-async fn hybrid(memory: u64, dir: std::path::PathBuf, disk: u64) -> Result<Arc<dyn DbCache>> {
-    use foyer::{BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, PsyncIoEngineConfig};
-    const PAGE: u64 = 4096;
-    /// An entry has to fit in one block, and an SST index can have some MiB.
-    const MIN_BLOCK: u64 = 16 * 1024 * 1024;
-    // The cache evicts the disk by blocks. Each is a file that stays open, and the Raft log and
-    // the sockets share the descriptor limit: so there are 64 of them, or fewer.
-    let block = (disk / 64).max(MIN_BLOCK.min(disk / 8)) / PAGE * PAGE;
-    ensure!(block > 0, "the disk cache budget is too small");
-    let (block, disk) = (usize::try_from(block)?, usize::try_from(disk)?);
-    let open = || format!("open the disk cache {}", dir.display());
-    let device = FsDeviceBuilder::new(&dir)
-        .with_capacity(disk / block * block)
-        .build()
-        .with_context(open)?;
-    let cache = foyer::HybridCacheBuilder::new()
-        .with_name("sst-cache")
-        .memory(usize::try_from(memory)?)
-        .with_weighter(|_, entry: &slatedb::db_cache::CachedEntry| entry.size())
-        .storage()
-        .with_io_engine_config(PsyncIoEngineConfig::new())
-        .with_engine_config(BlockEngineConfig::new(device).with_block_size(block))
-        .build()
-        .await
-        .with_context(open)?;
-    Ok(Arc::new(
-        slatedb::db_cache::foyer_hybrid::FoyerHybridCache::new_with_cache(cache),
-    ))
 }
 
 /// Read-ahead buffers per compaction input SST.

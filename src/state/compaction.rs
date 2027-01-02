@@ -119,13 +119,15 @@ pub(crate) async fn load(db: &impl StateRead) -> Result<Option<Progress>> {
     })
 }
 
-/// Sequential compaction scans read several blocks per request. The phases of one compaction read
-/// the same hash records, and a step can end inside a block.
+/// The phases of one compaction read the same hash records, and a step can end inside a read. A
+/// disk cache keeps what a read brings, so each member reads new rows from the store once. Large
+/// reads then cost fewer requests and no more bytes.
 fn scan_options(db: &impl StateRead) -> slatedb::config::ScanOptions {
+    let cache_blocks = db.has_disk_cache();
     slatedb::config::ScanOptions {
-        read_ahead_bytes: 256 * 1024,
+        read_ahead_bytes: if cache_blocks { 1024 } else { 256 } * 1024,
         max_fetch_tasks: 2,
-        cache_blocks: db.has_disk_cache(),
+        cache_blocks,
         ..Default::default()
     }
 }

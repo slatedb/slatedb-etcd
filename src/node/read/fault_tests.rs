@@ -190,21 +190,10 @@ async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
     server.shutdown().await.unwrap();
 }
 
-/// Scans that read the same rows again read them from the disk cache, not from the store: Watch
-/// catch-ups from one revision, and the history scans of etcd compactions. The memory holds
-/// nothing here. SlateDB decides what enters the cache, so an upgrade can change this.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn repeated_scans_read_the_disk_cache() {
-    use crate::proto::etcdserverpb::CompactionRequest;
-    /// The new SSTs and bases of a compaction. The history alone takes several times as many.
-    const NEW: usize = 10;
-    const PUTS: usize = 400;
-    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let gets = || faults.sst_gets.load(std::sync::atomic::Ordering::SeqCst);
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(config(dir.path(), &faults, 64 << 20))
-        .await
-        .unwrap();
+/// A member with a disk cache and a history of `PUTS` puts that fills many SST blocks. Its memory
+/// holds nothing. Return the revision of the last put too.
+async fn with_history(dir: &std::path::Path, faults: &Arc<FaultStore>) -> (Server, i64) {
+    let server = Server::start(config(dir, faults, 64 << 20)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let client = channel(&server).await;
     let mut kv = KvClient::new(client.clone());
@@ -223,7 +212,24 @@ async fn repeated_scans_read_the_disk_cache() {
         .defragment(DefragmentRequest {})
         .await
         .unwrap();
+    (server, last)
+}
 
+const PUTS: usize = 400;
+/// At most this many GETs read the new SSTs and bases of a scan. The history takes more, at 1 MiB
+/// each.
+const NEW: usize = 5;
+
+/// Scans that read the same rows again read them from the disk cache, not from the store: Watch
+/// catch-ups from one revision, and the history scans of etcd compactions, each on a store of its
+/// own. SlateDB decides what enters the cache, so an upgrade can change this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_scans_read_the_disk_cache() {
+    use crate::proto::etcdserverpb::CompactionRequest;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let gets = || faults.sst_gets.load(std::sync::atomic::Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = with_history(dir.path(), &faults).await;
     let mut watches = vec![];
     for _ in 0..2 {
         let before = gets();
@@ -236,8 +242,13 @@ async fn repeated_scans_read_the_disk_cache() {
         }
         watches.push(gets() - before);
     }
-    assert!(watches[0] > 2 * NEW && watches[1] <= NEW, "{watches:?}");
+    server.shutdown().await.unwrap();
 
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let gets = || faults.sst_gets.load(std::sync::atomic::Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, last) = with_history(dir.path(), &faults).await;
+    let mut kv = KvClient::new(channel(&server).await);
     let mut compactions = vec![];
     for revision in [last - 100, last - 90] {
         let before = gets();
@@ -247,11 +258,12 @@ async fn repeated_scans_read_the_disk_cache() {
             .unwrap();
         compactions.push(gets() - before);
     }
-    assert!(
-        compactions[0] > 2 * NEW && compactions[1] <= NEW,
-        "{compactions:?}"
-    );
     server.shutdown().await.unwrap();
+    let cached = |gets: &[usize]| gets[0] > NEW && gets[1] <= NEW;
+    assert!(
+        cached(&watches) && cached(&compactions),
+        "{watches:?} {compactions:?}"
+    );
 }
 
 /// A member on its own in-memory store, with its disk cache in `cache_dir` or its data directory.
