@@ -538,7 +538,7 @@ async fn a_restore_of_many_batches_completes_at_its_index() {
     for state in &states {
         assert_eq!((state.applied, state.applied_term), (index, TERM));
         assert_ne!(state.revision as u64, index);
-        let counted = maintenance::count_logical_usage(state.applied_state()).await;
+        let counted = maintenance::count_logical_usage(state.applied_state(), false).await;
         assert_eq!(counted.unwrap(), stored);
     }
     let mut state = states.pop().unwrap();

@@ -292,7 +292,7 @@ mod tests {
             assert_eq!(grouped.logical_bytes, separate.logical_bytes);
             assert_eq!(
                 grouped.logical_bytes,
-                maintenance::count_logical_usage(grouped.applied_state())
+                maintenance::count_logical_usage(grouped.applied_state(), false)
                     .await
                     .unwrap()
             );

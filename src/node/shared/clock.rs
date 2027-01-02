@@ -164,8 +164,8 @@ impl Clock {
 }
 
 /// The lowest time of a new writer on `manifest`: its `last_l0_clock_tick`, or the time in the
-/// newest L0 SST ID when that is later. SlateDB 0.18.1 takes SST IDs from its clock, and it
-/// refuses a new L0 SST whose ID time is below the newest one (`manifest/invariants.rs:51-83`).
+/// newest L0 SST ID when that is later. SlateDB takes SST IDs from its clock, and it
+/// refuses a new L0 SST whose ID time is below the newest one (`manifest/invariants.rs:52-84`).
 pub(super) fn floor(manifest: &slatedb::VersionedManifest) -> i64 {
     let newest = match manifest.l0().is_empty() {
         true => manifest.last_compacted_l0_sst_view_id(),
@@ -178,7 +178,7 @@ pub(super) fn floor(manifest: &slatedb::VersionedManifest) -> i64 {
 /// The floor of the stored state before a writer opens: `floor` of the latest manifest, or the
 /// time of the newest compaction job ID when that is later.
 ///
-/// SlateDB 0.18.1 refuses a new compaction job whose ID time is below the newest job
+/// SlateDB refuses a new compaction job whose ID time is below the newest job
 /// (`compactions_store/invariants.rs:12-31`). The embedded compactor of a writer takes job IDs
 /// from its clock at once, and a refused job fails the compactor task, which closes the whole
 /// `Db` (`dispatcher.rs`, `TaskMonitor::run`). So the gate starts at this floor before the

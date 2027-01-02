@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build the release server, then copy it into a small runtime image with etcdctl.
 
-FROM rust:1.91.1-bookworm AS build
+FROM rust:1.97.1-bookworm AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*

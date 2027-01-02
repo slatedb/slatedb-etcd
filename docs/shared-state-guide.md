@@ -116,7 +116,7 @@ Raft. Each checkpoint pins its SSTs, so storage grows with the number of kept ch
 | `off` | The leader deletes no checkpoint | Each checkpoint keeps its SSTs |
 
 `fenced` checks the writer epoch before each deletion, and a new leader waits 10 s for member
-reports first. SlateDB 0.18.1 deletes a checkpoint without its own epoch check, so a deposed
+reports first. SlateDB deletes a checkpoint without its own epoch check, so a deposed
 leader can still delete a checkpoint that a member of the new leader pins. That member then
 rebuilds its state from a newer checkpoint, and no read returns wrong data. #81 tracks the exact
 fix. Keep `off` when you cannot accept this race. With `off`, storage grows without a bound: in

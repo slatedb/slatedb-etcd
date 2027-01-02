@@ -7,7 +7,7 @@ use crate::proto::etcdserverpb::*;
 async fn check(state: &StateMachine) {
     assert_eq!(
         state.logical_usage(),
-        maintenance::count_logical_usage(state.applied_state())
+        maintenance::count_logical_usage(state.applied_state(), false)
             .await
             .unwrap()
     );

@@ -88,6 +88,13 @@ async fn flushed_in(
     (server, kv)
 }
 
+/// Wait until the member reads from the newest checkpoint. After its start it publishes one more,
+/// and a stop before it opens that one leaves the next start with SSTs that nobody has read.
+async fn on_the_newest_checkpoint(server: &Server) {
+    let (code, reply) = http(server, "POST", "/checkpoint", "{}").await;
+    assert_eq!(code, 200, "{reply}");
+}
+
 type Channel = tonic::transport::Channel;
 
 fn range(key: &str, range_end: &str, serializable: bool) -> RangeRequest {
@@ -149,15 +156,8 @@ async fn a_failed_object_read_fails_only_its_request() {
     server.shutdown().await.unwrap();
 }
 
-/// The member writes each new SST to its disk cache, and the cache stays across a restart. Reads
-/// of flushed rows then succeed while every SST GET of the store fails.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
-    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let dir = tempfile::tempdir().unwrap();
-    let (server, mut kv) = flushed_with(dir.path(), &faults, 64 << 20).await;
-    assert!(dir.path().join(crate::state::shared::DISK_CACHE).is_dir());
-    faults.set(FAIL_SST_GET);
+/// The reads of the disk cache tests. Each finds rows.
+async fn cached_reads(kv: &mut KvClient<Channel>) {
     for request in [
         range("k1", "", false),
         range("k", "l", false),
@@ -166,6 +166,26 @@ async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
         let reply = kv.range(request.clone()).await.unwrap().into_inner();
         assert!(!reply.kvs.is_empty(), "{request:?}");
     }
+}
+
+/// What a member read stays in its disk cache across a restart. The same reads then succeed while
+/// every SST GET of the store fails from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed_with(dir.path(), &faults, 64 << 20).await;
+    assert!(dir.path().join(crate::state::shared::DISK_CACHE).is_dir());
+    on_the_newest_checkpoint(&server).await;
+    cached_reads(&mut kv).await;
+    server.shutdown().await.unwrap();
+
+    faults.set(FAIL_SST_GET);
+    let server = Server::start(config(dir.path(), &faults, 64 << 20))
+        .await
+        .unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    cached_reads(&mut KvClient::new(channel(&server).await)).await;
     faults.set(0);
     server.shutdown().await.unwrap();
 }
@@ -191,10 +211,12 @@ async fn a_separate_disk_cache_directory_holds_the_cache() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let cache_dir = cache.path().join("member-1");
-    let (server, _) = flushed_in(dir.path(), &faults, 64 << 20, Some(&cache_dir)).await;
+    let (server, mut kv) = flushed_in(dir.path(), &faults, 64 << 20, Some(&cache_dir)).await;
     let cached = cache_dir.join(crate::state::shared::DISK_CACHE);
     assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
     assert!(!dir.path().join(crate::state::shared::DISK_CACHE).exists());
+    on_the_newest_checkpoint(&server).await;
+    cached_reads(&mut kv).await;
     server.shutdown().await.unwrap();
 
     faults.set(FAIL_SST_GET);
@@ -205,11 +227,7 @@ async fn a_separate_disk_cache_directory_holds_the_cache() {
     .await
     .unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
-    let mut kv = KvClient::new(channel(&server).await);
-    for request in [range("k1", "", false), range("k", "l", false)] {
-        let reply = kv.range(request.clone()).await.unwrap().into_inner();
-        assert!(!reply.kvs.is_empty(), "{request:?}");
-    }
+    cached_reads(&mut KvClient::new(channel(&server).await)).await;
     faults.set(0);
     server.shutdown().await.unwrap();
 }

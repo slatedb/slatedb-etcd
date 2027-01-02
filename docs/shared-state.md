@@ -1,7 +1,7 @@
 # Shared state: one writer and read-only followers
 
 **Status:** implemented. Shared state is the only state mode. It changes parts of the
-[architecture](architecture.md) contract. SlateDB facts are from SlateDB 0.18.1.
+[architecture](architecture.md) contract. SlateDB facts are from SlateDB commit `3b4a6adc`.
 
 ## Goals
 
@@ -70,8 +70,8 @@ The design depends on these rules. Later sections refer to them by number.
    writer checkpoints. Compaction commits use the compactor epoch. The publisher calls
    `Db::create_checkpoint`, which writes through the fenced manifest of the writer
    (`memtable_flusher/manifest_writer.rs`). The admin checkpoint create, refresh,
-   and delete calls and SlateDB GC write the manifest without an epoch check (`admin.rs:538-626`,
-   `garbage_collector.rs:427-450`). Retention deletes through the admin, so it must stay safe
+   and delete calls and SlateDB GC write the manifest without an epoch check (`admin.rs:556-631`,
+   `garbage_collector.rs:427-462`). Retention deletes through the admin, so it must stay safe
    when a deposed leader runs it.
 3. **Equal views.** On every member, view `(C, S)` equals the state after entry `S`. Shared mode
    removes the two per-member inputs to apply (see [Determinism](#determinism)).
@@ -122,8 +122,8 @@ the configuration change.
    and it records the send time.
 2. The learner uses the store client of its own writer. It creates
    `shared/state/.probe/<member>-<process>` with `PutMode::Create` and deletes it. The key has no
-   nonce. SlateDB 0.18.1 writes each manifest version with `PutMode::Create`
-   (`slatedb-txn-obj-0.18.1/src/object_store.rs:383`), so a create and a delete show the access
+   nonce. SlateDB writes each manifest version with `PutMode::Create`
+   (`slatedb-txn-obj/src/object_store.rs:395`), so a create and a delete show the access
    of a writer. Any error of that delete fails the probe, also `NotFound`.
 3. The leader accepts only the reply to that nonce, from that process, with the store ID of the
    claim, within 15 s of the send. A proof counts for 60 s from the send. A late or repeated reply
@@ -209,7 +209,7 @@ Watch scans to free memory. Per member, in key and value bytes without map and `
 - **Leader `Db` memtable:** it holds the written batches that SlateDB did not flush yet, with
   the same `Bytes`. A flush can free a memtable before a checkpoint publishes it. Before each
   write, SlateDB waits while its estimate of unflushed memory is above `max_unflushed_bytes`,
-  1 GiB by default in SlateDB 0.18.1. The materializer then waits, and the overlay grows instead.
+  1 GiB by default. The materializer then waits, and the overlay grows instead.
 - **Released segments that backups keep:** `--overlay-max-bytes` is a cancellation threshold.
   Over it, the oldest backup stream gets a stop signal. Its bytes stay charged until its task
   drops the view. See [Backups](#backups).
@@ -223,7 +223,7 @@ Watch scans to free memory. Per member, in key and value bytes without map and `
 
 A view is `(reader(C), segments, S)`. `reader(C)` is a `DbReader` in
 `DbReaderMode::Checkpoint(C)` with `skip_wal_replay = true`. That mode writes no objects and
-does not poll (SlateDB `db_reader.rs:53-75`).
+does not poll (SlateDB `db_reader.rs:50-72`).
 
 - **Point read:** search the segments from newest to oldest for the newest version at or below
   `S`. If none exists, read `reader(C)`.
@@ -386,7 +386,7 @@ deletes no checkpoint, so storage grows until a manual cleanup.
 - Before each deletion, the publisher reads the manifest and checks that it still holds the
   writer epoch. A deposed leader can still race this check (invariant 2). Its worst result is a
   rebase on a lagging member.
-- `list_checkpoints` matches names exactly (`admin.rs:262-290`). The publisher lists all
+- `list_checkpoints` matches names exactly (`admin.rs:277-305`). The publisher lists all
   checkpoints and filters the `view-` prefix itself. It never deletes the compactor's
   checkpoints.
 
@@ -709,19 +709,19 @@ Shared state makes SlateDB use clocks from several hosts. SlateDB reads the writ
 these places:
 
 - **Write tick:** a writer starts its monotonic clock at the manifest's `last_l0_clock_tick`
-  (`db.rs:150-153`). Each batch gets the next tick (`batch_write.rs:204`). If the new leader's
+  (`db.rs:147-150`). Each batch gets the next tick (`batch_write.rs:243`). If the new leader's
   clock is behind, each write sleeps up to 10 s and then fails with `InvalidClockTick`
   (`clock.rs:53-83`).
 - **SST IDs:** SST IDs are ULIDs with a time from the clock: L0 SSTs at a flush
   (`memtable_flusher/tracker.rs:425-437`) and compaction outputs
-  (`compactor_executor.rs:797,856`). A new L0 SST whose ID time is below the newest L0 SST ID
-  fails the manifest update (`manifest/invariants.rs:51-83`).
+  (`compactor_executor.rs:826,886`). A new L0 SST whose ID time is below the newest L0 SST ID
+  fails the manifest update (`manifest/invariants.rs:52-84`).
 - **Compaction jobs:** a job ID is a ULID too. SlateDB refuses a new job below the newest job
   ID, and an output SST below its job ID (`compactions_store/invariants.rs:12-50`). A refused
   job of the embedded compactor fails its task, and that closes the whole writer `Db`
   (`dispatcher.rs`, `TaskMonitor::run`). So a Defragment submits its job with the clock of the
   writer.
-- **Background work:** checkpoint times (`manifest/store.rs:160-175`), GC
+- **Background work:** checkpoint times (`manifest/store.rs:183-189`), GC
   (`garbage_collector.rs:418-450`), and the compactor read the time. GC compares SST ID times
   with its own clock. Its guards are the newest L0 and the compaction low watermark
   (`compacted_gc.rs:200-232`). Retries, polls, and tickers sleep on the clock.
@@ -740,7 +740,7 @@ shows the lag at the writer open as `clock.behind_ms`.
 
 The writer time does not stand still, because SlateDB measures timeouts with it. The compactor
 takes back a running job when its worker's last heartbeat is older than 30 s at this clock
-(`compactor.rs:829`). A fast leader that dies during a compaction leaves a heartbeat in the
+(`compactor.rs:857`). A fast leader that dies during a compaction leaves a heartbeat in the
 future. With a clock that stood still, the next leader waited for its local clock to pass that
 heartbeat. Meanwhile the job kept its L0 slot, L0 filled up, and writes stopped (issue #299). The
 writer time lives in the member's `Clock`, not in one writer `Db`. A writer that reopens, for
@@ -1063,7 +1063,8 @@ snapshot above the held entry. See [Read faults](#read-faults).
 - **Plan A, a shared SST pool:** removes copies only at install. The copies return after
   compaction.
 - **`DbReaderMode::ManagedCheckpoint`:** every follower writes the leader manifest on every
-  poll. A poll error also closes the reader for good (SlateDB `db_reader.rs:561-625, 774-786`).
+  poll. A poll error, except a truncated WAL, also closes the reader for good (SlateDB
+`db_reader.rs:850-906, 962-971`).
 - **`DbReaderMode::FollowLatest`:** no GC protection. A follower can read a deleted SST.
 - **Followers without state:** forwarded writes wait for local apply
   (`grpc/forwarding.rs:82-127`), and followers serve reads and Watch. Sending all of that to the
@@ -1109,37 +1110,41 @@ snapshot above the held entry. See [Read faults](#read-faults).
   backup and a restore have no image size limit. Measure the restore time and the memory of the
   restoring member.
 
-## Appendix: SlateDB 0.18.1 facts
+## Appendix: SlateDB facts
 
-Paths are under `slatedb-0.18.1/src`.
+SlateDB is at commit `3b4a6adc`: 0.19.0 and later fixes. Paths are under `slatedb/src`,
+except those that start with another crate name.
 
 - `WriteOptions.seqnum` sets the batch sequence. It must be above the last sequence:
-  `config.rs:543-552`, `batch_write.rs:211-220`.
+  `config.rs:553-565`, `batch_write.rs:250-259`.
 - A writer opens at `manifest.last_l0_seq`. With the WAL off, unflushed data is lost:
-  `db.rs:141-147`.
+  `db.rs:138-145`.
 - A writer's clock starts at `last_l0_clock_tick`. A lagging clock fails writes:
-  `db.rs:150-153`, `clock.rs:53-83`.
-- A new L0 SST ID time below the newest L0 SST ID fails the manifest update:
-  `manifest/invariants.rs:51-83`.
+  `db.rs:147-150`, `clock.rs:53-83`.
+- A new L0 SST ID time below the newest L0 SST ID fails the manifest update. An equal time
+  passes: `manifest/invariants.rs:52-84`.
 - `DbReaderMode::Checkpoint` stays fixed and writes nothing. `skip_wal_replay` skips WAL reads:
-  `db_reader.rs:53-75, 288-294, 524-526`.
-- `DbReader` has no forced refresh and no read at a sequence: `db_reader.rs:345, 1073-1500`.
-- A missing SST fails the read with no retry: `slatedb-common retry.rs:46-56`,
-  `error.rs:695-701`.
+  `db_reader.rs:50-72, 99-110, 296-303, 568-570`.
+- `DbReader::refresh` does not work on a pinned checkpoint. It returns an `Invalid` error:
+  `db_reader.rs:1153-1177`. `DbReader` has no read at a sequence: `db_reader.rs:337-360`.
+- A missing SST fails the read with no retry: `slatedb-common/src/retry.rs:46-56`,
+  `error.rs:720-727`.
 - GC keeps SSTs that the latest manifest or a checkpoint references. Its time guards are the
-  newest L0 and the compaction low watermark: `garbage_collector/compacted_gc.rs:200-256`.
-- GC removes expired checkpoints: `garbage_collector.rs:427-450`.
+  newest L0 and the compaction low watermark: `garbage_collector/compacted_gc.rs:200-260`.
+- GC removes expired checkpoints with no epoch check: `garbage_collector.rs:427-462`.
 - Opening a writer increments the epoch with a manifest CAS. The old writer gets
-  `Closed(Fenced)`: `manifest/store.rs:36-51`, `manifest_writer.rs:751-787`.
+  `Closed(Fenced)`: `manifest/store.rs:36-51, 72-92`,
+  `slatedb-txn-obj/src/lib.rs:292-332, 416-425`, `memtable_flusher/manifest_writer.rs:754-790`.
 - Admin checkpoint creation, refresh, and deletion write the manifest with no epoch check:
-  `admin.rs:538-626`. `Db::create_checkpoint` goes through the fenced manifest writer:
-  `checkpoint.rs:141-147`, `memtable_flusher/manifest_writer.rs:390-461`.
+  `admin.rs:556-631`. `Db::create_checkpoint` goes through the fenced manifest writer:
+  `checkpoint.rs:141-147`, `memtable_flusher/manifest_writer.rs:390-460, 768-790`.
 - The L0 uploader has no epoch check, so a fenced writer can leave orphan SSTs:
-  `memtable_flusher/uploader.rs:210-230`.
-- The compactor has its own epoch: `manifest/store.rs:53-67`.
+  `memtable_flusher/uploader.rs:209-233`. Each SST records the epoch of its writer or
+  compactor, but only as metadata: `db_state.rs:558-566`.
+- The compactor has its own epoch: `manifest/store.rs:53-70`.
 - With the WAL off there is no time-based flush. A memtable freezes at `l0_sst_size_bytes`:
-  `batch_write.rs:317-352`.
+  `batch_write.rs:356-389`.
 - `create_checkpoint` takes a scope, lifetime, and name. `Durable` does not flush:
-  `checkpoint.rs:118-147`, `config.rs:668-690`. The checkpoint's sequence is fixed when the
-  flusher handles the request: `manifest_writer.rs:401-468`.
-- `list_checkpoints` filters by exact name: `admin.rs:262-290`.
+  `checkpoint.rs:118-147`, `config.rs:673-701`. The checkpoint's sequence is fixed when the
+  flusher handles the request: `memtable_flusher/manifest_writer.rs:401-468`.
+- `list_checkpoints` filters by exact name: `admin.rs:277-305`.

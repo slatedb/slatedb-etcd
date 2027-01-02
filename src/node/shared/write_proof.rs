@@ -4,8 +4,8 @@
 //! A learner can use read-only credentials, but a voter can become the writer. So before the
 //! leader proposes a promotion, the learner creates the scratch object
 //! `shared/state/.probe/<member>-<process>` with `PutMode::Create` and deletes it. It uses the
-//! store client of its own writer. SlateDB 0.18.1 writes each manifest version with
-//! `PutMode::Create` (`slatedb-txn-obj-0.18.1/src/object_store.rs:383`), so a create and a
+//! store client of its own writer. SlateDB writes each manifest version with
+//! `PutMode::Create` (`slatedb-txn-obj/src/object_store.rs:395`), so a create and a
 //! delete show the access that the writer needs. The nonce is only for the freshness check of
 //! the leader.
 //!

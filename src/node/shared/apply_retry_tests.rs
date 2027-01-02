@@ -349,7 +349,7 @@ async fn a_membership_change_reads_its_row_once() {
     outcome.result.unwrap();
     assert_eq!(reads(), before, "the size count read the members row again");
     assert!(state.members.members.contains_key(&8));
-    let counted = crate::state::maintenance::count_logical_usage(state.applied_state())
+    let counted = crate::state::maintenance::count_logical_usage(state.applied_state(), false)
         .await
         .unwrap();
     assert_eq!(state.logical_size(), counted.total());

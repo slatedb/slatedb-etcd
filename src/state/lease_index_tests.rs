@@ -78,7 +78,7 @@ async fn check(state: &StateMachine, leases: &[i64]) {
     }
     assert_eq!(
         state.logical_bytes,
-        maintenance::count_logical_usage(state.applied_state())
+        maintenance::count_logical_usage(state.applied_state(), false)
             .await
             .unwrap()
     );

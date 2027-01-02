@@ -175,7 +175,7 @@ async fn shared_apply_matches_the_apply_only_reference_from_the_overlay() {
     );
     assert_eq!(
         state.logical_bytes,
-        maintenance::count_logical_usage(state.applied_state())
+        maintenance::count_logical_usage(state.applied_state(), false)
             .await
             .unwrap()
     );

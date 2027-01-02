@@ -1643,13 +1643,13 @@ mod tests {
             assert_eq!(grouped.logical_size(), separate.logical_size());
             assert_eq!(
                 grouped.logical_usage(),
-                crate::state::maintenance::count_logical_usage(grouped.applied_state())
+                crate::state::maintenance::count_logical_usage(grouped.applied_state(), false)
                     .await
                     .unwrap()
             );
             assert_eq!(
                 separate.logical_usage(),
-                crate::state::maintenance::count_logical_usage(separate.applied_state())
+                crate::state::maintenance::count_logical_usage(separate.applied_state(), false)
                     .await
                     .unwrap()
             );
@@ -2065,7 +2065,7 @@ mod tests {
             assert_eq!(index_rows(&grouped), index_rows(&separate), "{context}");
             assert_eq!(
                 grouped.logical_usage(),
-                crate::state::maintenance::count_logical_usage(grouped.applied_state())
+                crate::state::maintenance::count_logical_usage(grouped.applied_state(), false)
                     .await
                     .unwrap(),
                 "{context}"

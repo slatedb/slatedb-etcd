@@ -89,13 +89,15 @@ impl KeyIndex {
     /// Scan all current rows once.
     ///
     /// Startup time grows with this scan. It reads several SST blocks per request, and it builds
-    /// the key order in bulk from the sorted rows instead of one tree insertion per key.
-    pub(crate) async fn load(db: &impl StateRead) -> Result<Self> {
+    /// the key order in bulk from the sorted rows instead of one tree insertion per key. With
+    /// `cache_blocks`, the block cache keeps the rows.
+    pub(crate) async fn load(db: &impl StateRead, cache_blocks: bool) -> Result<Self> {
         let started = std::time::Instant::now();
         let mut index = Self::default();
         let options = slatedb::config::ScanOptions {
             read_ahead_bytes: 1024 * 1024,
             max_fetch_tasks: 4,
+            cache_blocks,
             ..Default::default()
         };
         let mut scan = db.scan_under(CURRENT, &options).await?;
@@ -227,7 +229,7 @@ impl KeyIndex {
     /// Compare the index with a full current-row scan.
     #[cfg(test)]
     pub(crate) async fn matches(&self, db: &impl StateRead) -> Result<bool> {
-        let fresh = Self::load(db).await?;
+        let fresh = Self::load(db, false).await?;
         let latest = self.pin(u64::MAX);
         let ordered = self.order.keys.read();
         let visible: Vec<&[u8]> = ordered
@@ -665,7 +667,7 @@ mod tests {
         expected.commit(0);
 
         assert!(expected.matches(&db).await.unwrap());
-        let loaded = KeyIndex::load(&db).await.unwrap();
+        let loaded = KeyIndex::load(&db, false).await.unwrap();
         assert_eq!(loaded.len(), expected.len());
         assert_eq!(
             loaded.pin(u64::MAX).count(b"", &[0]).await,
