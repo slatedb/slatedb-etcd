@@ -43,6 +43,12 @@ pub trait StateRead: Send + Sync + 'static {
     fn get(&self, key: &[u8])
         -> impl Future<Output = Result<Option<Bytes>, slatedb::Error>> + Send;
 
+    /// The member's cache has files, so a scan that other scans repeat can keep its blocks there.
+    /// Without files they would only push out what requests read.
+    fn has_disk_cache(&self) -> bool {
+        false
+    }
+
     /// Scan the rows in `range`.
     fn scan_range(
         &self,

@@ -109,7 +109,7 @@ pub(in crate::node) use crate::state::shared::fenced;
 
 /// Return true when SlateDB refused an ID time or a tick below its newest one: an L0 SST, a
 /// compaction job, or a compaction output (`manifest/invariants.rs`,
-/// `compactions_store/invariants.rs`). SlateDB 0.18.1 reports each as an `Invalid` error whose
+/// `compactions_store/invariants.rs`). SlateDB reports each as an `Invalid` error whose
 /// message starts with this text, also as the stored error of a `Db` that its compactor task
 /// closed. The stored state is sound: the next open reads a higher floor. See
 /// `clock::stored_floor`.

@@ -33,8 +33,11 @@ raft-engine = { git = "https://github.com/tikv/raft-engine", rev = "32b68d36ca",
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-slatedb = { version = "0.18.1", default-features = false, features = ["wal_disable", "aws", "moka"] }
-slatedb-common = "0.18.1"
+# 0.19.0 and the fixes after it. A compaction that was given up as lost can otherwise end the
+# compactor (slatedb#2440). Back to a release once there is one.
+slatedb = { git = "https://github.com/slatedb/slatedb", rev = "3b4a6adc", default-features = false, features = ["wal_disable", "aws", "moka", "foyer"] }
+slatedb-common = { git = "https://github.com/slatedb/slatedb", rev = "3b4a6adc" }
+foyer = "0.22.6"
 slog = "2.7"
 # Already in the tree through SlateDB; reads the cgroup memory limit.
 sysinfo = { version = "0.35.2", default-features = false, features = ["system"] }

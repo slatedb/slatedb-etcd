@@ -13,6 +13,7 @@ use slatedb::db_cache::{DbCache, SplitCache};
 use crate::mvcc::{self, Outcome};
 use crate::proto::etcdserverpb::{CompactionRequest, CompactionResponse, RequestOp};
 use crate::{Command, Operation, Reply};
+use disk_cache::DiskCache;
 
 mod auth;
 pub(crate) mod backup;
@@ -23,6 +24,7 @@ pub(crate) mod compaction;
 pub(crate) mod compaction_tests;
 pub(crate) mod current;
 mod diagnostic;
+mod disk_cache;
 pub mod export;
 pub(crate) mod key_index;
 mod kv;
@@ -210,6 +212,27 @@ impl StateCache {
                 .with_meta_cache(moka(self.meta_bytes))
                 .build(),
         )))
+    }
+
+    /// Build the cache with files in `dir` behind its memory, if it has a budget for the disk.
+    ///
+    /// An entry goes to the disk when it enters the cache. The files stay valid across restarts,
+    /// since SSTs never change. Data and metadata have files of their own for the reason they
+    /// have memory of their own. SST metadata is about 2% of SST data, so an eighth is plenty.
+    pub(crate) async fn build_in(self, dir: Option<&std::path::Path>) -> Result<Arc<dyn DbCache>> {
+        let Some(dir) = dir.filter(|_| self.disk_bytes > 0) else {
+            return Ok(self.build());
+        };
+        let meta_disk = self.disk_bytes / 8;
+        let data_disk = self.disk_bytes - meta_disk;
+        let data = DiskCache::open(self.block_bytes, dir.join("data"), data_disk).await?;
+        let meta = DiskCache::open(self.meta_bytes, dir.join("meta"), meta_disk).await?;
+        Ok(Arc::new(crate::metrics::reads::Counted(Arc::new(
+            SplitCache::new()
+                .with_block_cache(Some(Arc::new(data)))
+                .with_meta_cache(Some(Arc::new(meta)))
+                .build(),
+        ))))
     }
 }
 
@@ -630,8 +653,9 @@ impl StateMachine {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
-        // Raft keeps acknowledged writes durable. A member has no writer of its own here.
-        Ok(())
+        // Raft keeps acknowledged writes durable. A member has no writer of its own here. The
+        // cache writes what it has in memory to its disk.
+        Ok(self.shared.source.cache.close().await?)
     }
 }
 

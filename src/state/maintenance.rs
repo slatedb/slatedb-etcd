@@ -295,7 +295,7 @@ impl HashView {
     ) -> std::result::Result<Value, KvError> {
         let mut hash = crc32c::crc32c(b"key");
         // etcd includes obsolete records when the retention set is empty.
-        let mut empty_hash = Some(hash).filter(|_| self.compact_revision >= 0);
+        let mut empty_hash = (self.compact_revision >= 0).then_some(hash);
         let mut rows = hash_rows(&self.state, revision).await?;
         while let Some(row) = rows.next().await.map_err(KvError::storage)? {
             // A short record key is corrupt data. It fails this request and keeps the member.
@@ -415,7 +415,11 @@ async fn hash_rows<R: StateRead>(
 
 // Rebuild derived quota accounting by row kind when opening stored state.
 pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::state::Usage> {
-    let mut scan = db.scan_under(b"etcd/", &Default::default()).await?;
+    let options = slatedb::config::ScanOptions {
+        cache_blocks: db.has_disk_cache(),
+        ..Default::default()
+    };
+    let mut scan = db.scan_under(b"etcd/", &options).await?;
     let mut size = crate::state::Usage::default();
     while let Some(row) = scan.next().await? {
         size.add_row(&row.key, row.value.len())?;

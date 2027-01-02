@@ -156,7 +156,7 @@ See [Prometheus metrics](docs/metrics.md) for the available signals and example 
 ## Build from source
 
 The [quick start](docs/getting-started.md) has the prerequisites, the RustFS fixture, and one-
-and three-member clusters. In short, with Rust 1.91.1, a C/C++ toolchain, and `protoc`:
+and three-member clusters. In short, with Rust 1.97.1, a C/C++ toolchain, and `protoc`:
 
 ```sh
 scripts/cargo.sh build --locked --release

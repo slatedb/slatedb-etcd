@@ -73,6 +73,8 @@ pub(crate) struct Source {
     /// The cluster has the mark of `object::retired`. It never turns false.
     retired: std::sync::atomic::AtomicBool,
     pub cache: Arc<dyn slatedb::db_cache::DbCache>,
+    /// The cache has files. See `StateRead::has_disk_cache`.
+    pub(crate) disk_cache: bool,
     /// The SlateDB recorder of the writer and of the bases of this member.
     pub metrics: Arc<dyn MetricsRecorder>,
     /// Opens and deletions of checkpoints. One lock orders them. See `Pins`.
@@ -231,7 +233,7 @@ impl Source {
         #[cfg(test)]
         injected_outage(&self.unavailable_opens)?;
         let opening = self.reserve_open(id)?;
-        let base = Base::open(
+        let mut base = Base::open(
             self.store.clone(),
             &self.state(),
             id,
@@ -239,6 +241,7 @@ impl Source {
             self.metrics.clone(),
         )
         .await?;
+        base.disk_cache = self.disk_cache;
         let base = Arc::new(base);
         // The reservation ends only after the base is pinned.
         self.pins
@@ -781,6 +784,7 @@ pub(crate) fn offline_source(
         root: root.to_owned(),
         retired: Default::default(),
         cache: cache.build(),
+        disk_cache: false,
         metrics: Arc::new(slatedb_common::metrics::NoopMetricsRecorder),
         pins: Mutex::default(),
         received: Mutex::default(),
@@ -1262,45 +1266,6 @@ pub(crate) struct Handles {
     pub opened: Arc<Opened>,
 }
 
-/// Put a cache of SST parts on local disk in front of `store`. The writer and every base of the
-/// member read through it. SSTs never change, so a cached part stays valid. SlateDB reads
-/// manifests and other objects without a cache tag, so these reads skip the cache.
-///
-/// The leader also writes each new L0 SST to the cache, so the newest data is local. It does not
-/// write compaction output: that is a second local copy of data that the compactor already
-/// rewrote, and with large values the extra disk writes cut Put throughput (#209). Reads of a
-/// compacted SST fill the cache on demand, as on a follower.
-///
-/// SlateDB 0.18 deprecates `CachedObjectStore` for `slatedb_mirror::ObjectStoreMirror`. The mirror
-/// keeps every SST of the database on disk and has no size bound, so this cache stays for now.
-async fn disk_cache(
-    store: Arc<dyn ObjectStore>,
-    dir: &std::path::Path,
-    bytes: u64,
-) -> Result<Arc<dyn ObjectStore>> {
-    if bytes == 0 {
-        return Ok(store);
-    }
-    #[allow(deprecated)]
-    let cached =
-        slatedb::cached_object_store::CachedObjectStore::builder(dir.join(DISK_CACHE), store)
-            .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
-            .with_cache_on_flush(true)
-            .with_cache_on_compaction(false)
-            // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
-            // part files open by default.
-            .with_max_open_file_handles(DISK_CACHE_FILES)
-            // A periodic scan task keeps the cache and its open files alive after the store
-            // closes. The scan at open still runs, and the member evicts by the bytes it caches.
-            .with_scan_interval(None)
-            .build()
-            .await?;
-    Ok(cached)
-}
-
-/// Open part files of the SST disk cache.
-const DISK_CACHE_FILES: usize = 64;
-
 /// The subdirectory of the SST disk cache, in the data directory or in `--state-disk-cache-dir`.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
 
@@ -1361,8 +1326,18 @@ impl StateMachine {
             }
             None => options.clone(),
         };
-        let store = disk_cache(bound.store, cache_dir.unwrap_or(dir), cache.disk_bytes).await?;
-        Self::open_shared_in(store, &bound.root, cluster, cache, &options, registry).await
+        let disk = cache_dir.unwrap_or(dir).join(DISK_CACHE);
+        let store = bound.store;
+        Self::open_shared_in(
+            store,
+            &bound.root,
+            cluster,
+            cache,
+            Some(&disk),
+            &options,
+            registry,
+        )
+        .await
     }
 
     /// Open the shared state of the cluster at `root` in `store`, with a new registry. See
@@ -1376,18 +1351,21 @@ impl StateMachine {
         options: &Options,
     ) -> Result<Self> {
         let registry = prometheus::Registry::new();
-        Self::open_shared_in(store, root, cluster, cache, options, registry).await
+        Self::open_shared_in(store, root, cluster, cache, None, options, registry).await
     }
 
     /// Open the shared state of the cluster at `root` in `store`, and register its meters in
     /// `registry`. See the module comment.
     ///
-    /// No member opens the writer here. The leader opens it in `node/shared`.
+    /// No member opens the writer here. The leader opens it in `node/shared`. The disk cache
+    /// is in `disk` if `cache` has a budget for it.
+    #[allow(clippy::too_many_arguments)]
     async fn open_shared_in(
         store: Arc<dyn ObjectStore>,
         root: &str,
         cluster: &str,
         cache: StateCache,
+        disk: Option<&std::path::Path>,
         options: &Options,
         registry: prometheus::Registry,
     ) -> Result<Self> {
@@ -1416,7 +1394,8 @@ impl StateMachine {
             store: store.clone(),
             root: root.to_owned(),
             retired: retired.into(),
-            cache: cache.build(),
+            disk_cache: disk.is_some() && cache.disk_bytes > 0,
+            cache: cache.build_in(disk).await?,
             metrics: crate::metrics::SlateDbMetrics::register(&registry, MEMBER_DB)?,
             pins: Mutex::default(),
             received: Mutex::default(),

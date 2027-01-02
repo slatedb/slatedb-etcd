@@ -8,7 +8,7 @@ Use empty data directories for a new cluster. Keep data directories when restart
 ## Prerequisites
 
 - Linux or macOS, a C/C++ compiler, and Git.
-- Rust 1.91.1, selected by `rust-toolchain.toml`.
+- Rust 1.97.1, selected by `rust-toolchain.toml`.
 - A protobuf compiler compatible with the build. CI uses Ubuntu's protobuf-compiler package.
 - Python 3.9 or later for the test drivers; no extra Python packages are needed.
 - Go 1.24 or later for `tests/compat`. Use Go 1.25 or later for `tests/downstream`.
@@ -23,7 +23,9 @@ Set `PROTOC` to use a compiler at a different path.
 
 Use the latest compatible published release for a service dependency.
 Commit the resolved versions in `Cargo.lock`. Run the compatibility and recovery suites after edits.
-SlateDB 0.18.1 comes from crates.io. Its release supports S3, Moka, and disabling the native WAL.
+SlateDB comes from Git commit `3b4a6adc`, which is 0.19.0 and later fixes. Go back to a
+release when one has the fix for slatedb#2440. The build uses its S3, Moka, Foyer, and
+`wal_disable` features.
 The server uses Tonic 0.14 with Prost. The gRPC project maintains Tonic.
 The separate `grpc` 0.9 client crate is a preview. Its server examples use Tonic.
 

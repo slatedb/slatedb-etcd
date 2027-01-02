@@ -88,6 +88,13 @@ async fn flushed_in(
     (server, kv)
 }
 
+/// Wait until the member reads from the newest checkpoint. After its start it publishes one more,
+/// and a stop before it opens that one leaves the next start with SSTs that nobody has read.
+async fn on_the_newest_checkpoint(server: &Server) {
+    let (code, reply) = http(server, "POST", "/checkpoint", "{}").await;
+    assert_eq!(code, 200, "{reply}");
+}
+
 type Channel = tonic::transport::Channel;
 
 fn range(key: &str, range_end: &str, serializable: bool) -> RangeRequest {
@@ -149,15 +156,8 @@ async fn a_failed_object_read_fails_only_its_request() {
     server.shutdown().await.unwrap();
 }
 
-/// The member writes each new SST to its disk cache, and the cache stays across a restart. Reads
-/// of flushed rows then succeed while every SST GET of the store fails.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
-    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let dir = tempfile::tempdir().unwrap();
-    let (server, mut kv) = flushed_with(dir.path(), &faults, 64 << 20).await;
-    assert!(dir.path().join(crate::state::shared::DISK_CACHE).is_dir());
-    faults.set(FAIL_SST_GET);
+/// The reads of the disk cache tests. Each finds rows.
+async fn cached_reads(kv: &mut KvClient<Channel>) {
     for request in [
         range("k1", "", false),
         range("k", "l", false),
@@ -166,8 +166,104 @@ async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
         let reply = kv.range(request.clone()).await.unwrap().into_inner();
         assert!(!reply.kvs.is_empty(), "{request:?}");
     }
+}
+
+/// What a member read stays in its disk cache across a restart. The same reads then succeed while
+/// every SST GET of the store fails from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut kv) = flushed_with(dir.path(), &faults, 64 << 20).await;
+    assert!(dir.path().join(crate::state::shared::DISK_CACHE).is_dir());
+    on_the_newest_checkpoint(&server).await;
+    cached_reads(&mut kv).await;
+    server.shutdown().await.unwrap();
+
+    faults.set(FAIL_SST_GET);
+    let server = Server::start(config(dir.path(), &faults, 64 << 20))
+        .await
+        .unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    cached_reads(&mut KvClient::new(channel(&server).await)).await;
     faults.set(0);
     server.shutdown().await.unwrap();
+}
+
+/// A member with a disk cache and a history of `PUTS` puts that fills many SST blocks. Its memory
+/// holds nothing. Return the revision of the last put too.
+async fn with_history(dir: &std::path::Path, faults: &Arc<FaultStore>) -> (Server, i64) {
+    let server = Server::start(config(dir, faults, 64 << 20)).await.unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    let client = channel(&server).await;
+    let mut kv = KvClient::new(client.clone());
+    let mut last = 0;
+    for put in 0..PUTS {
+        let request = PutRequest {
+            key: format!("k{:03}", put % 200).into_bytes(),
+            value: vec![b'v'; 16 << 10],
+            ..Default::default()
+        };
+        let reply = kv.put(request).await.unwrap().into_inner();
+        last = reply.header.unwrap().revision;
+    }
+    // The history goes to one sorted run, so each scan reads the same SSTs.
+    MaintenanceClient::new(client)
+        .defragment(DefragmentRequest {})
+        .await
+        .unwrap();
+    (server, last)
+}
+
+const PUTS: usize = 400;
+/// At most this many GETs read the new SSTs and bases of a scan. The history takes more, at 1 MiB
+/// each.
+const NEW: usize = 5;
+
+/// Scans that read the same rows again read them from the disk cache, not from the store: Watch
+/// catch-ups from one revision, and the history scans of etcd compactions, each on a store of its
+/// own. SlateDB decides what enters the cache, so an upgrade can change this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_scans_read_the_disk_cache() {
+    use crate::proto::etcdserverpb::CompactionRequest;
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let gets = || faults.sst_gets.load(std::sync::atomic::Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = with_history(dir.path(), &faults).await;
+    let mut watches = vec![];
+    for _ in 0..2 {
+        let before = gets();
+        let (requests, input) = tokio::sync::mpsc::channel(1);
+        let mut stream = watch_stream(&server, input).await;
+        requests.send(historical()).await.unwrap();
+        let mut events = 0;
+        while events < PUTS {
+            events += reply(&mut stream).await.events.len();
+        }
+        watches.push(gets() - before);
+    }
+    server.shutdown().await.unwrap();
+
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let gets = || faults.sst_gets.load(std::sync::atomic::Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, last) = with_history(dir.path(), &faults).await;
+    let mut kv = KvClient::new(channel(&server).await);
+    let mut compactions = vec![];
+    for revision in [last - 100, last - 90] {
+        let before = gets();
+        let physical = true;
+        kv.compact(CompactionRequest { revision, physical })
+            .await
+            .unwrap();
+        compactions.push(gets() - before);
+    }
+    server.shutdown().await.unwrap();
+    let cached = |gets: &[usize]| gets[0] > NEW && gets[1] <= NEW;
+    assert!(
+        cached(&watches) && cached(&compactions),
+        "{watches:?} {compactions:?}"
+    );
 }
 
 /// A member on its own in-memory store, with its disk cache in `cache_dir` or its data directory.
@@ -191,10 +287,12 @@ async fn a_separate_disk_cache_directory_holds_the_cache() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let cache_dir = cache.path().join("member-1");
-    let (server, _) = flushed_in(dir.path(), &faults, 64 << 20, Some(&cache_dir)).await;
+    let (server, mut kv) = flushed_in(dir.path(), &faults, 64 << 20, Some(&cache_dir)).await;
     let cached = cache_dir.join(crate::state::shared::DISK_CACHE);
     assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
     assert!(!dir.path().join(crate::state::shared::DISK_CACHE).exists());
+    on_the_newest_checkpoint(&server).await;
+    cached_reads(&mut kv).await;
     server.shutdown().await.unwrap();
 
     faults.set(FAIL_SST_GET);
@@ -205,11 +303,7 @@ async fn a_separate_disk_cache_directory_holds_the_cache() {
     .await
     .unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
-    let mut kv = KvClient::new(channel(&server).await);
-    for request in [range("k1", "", false), range("k", "l", false)] {
-        let reply = kv.range(request.clone()).await.unwrap().into_inner();
-        assert!(!reply.kvs.is_empty(), "{request:?}");
-    }
+    cached_reads(&mut KvClient::new(channel(&server).await)).await;
     faults.set(0);
     server.shutdown().await.unwrap();
 }

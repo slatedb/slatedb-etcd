@@ -35,6 +35,8 @@ pub(crate) struct FaultStore {
     /// Reads, puts, and lists in the shared database, as each starts. An open writer polls its
     /// manifest, so its tasks add to it all the time.
     pub state_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// The reads of SSTs so far.
+    pub sst_gets: std::sync::atomic::AtomicUsize,
     /// True in `HOLD_COMPACTED_LIST`.
     list_held: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -144,6 +146,7 @@ impl FaultStore {
             wal_in_flight: Default::default(),
             collected: Default::default(),
             state_requests: Default::default(),
+            sst_gets: Default::default(),
             list_held: Arc::new(tokio::sync::watch::channel(false).0),
         }
     }
@@ -370,6 +373,8 @@ impl ObjectStore for FaultStore {
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         self.count(path);
+        let sst = usize::from(path.as_ref().ends_with(".sst"));
+        self.sst_gets.fetch_add(sst, Ordering::SeqCst);
         self.read.lock().unwrap().insert(path.to_string());
         self.lag(path).await;
         if wal_sst(path) {

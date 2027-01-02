@@ -39,6 +39,8 @@ pub(crate) struct Base {
     pub applied: u64,
     /// The SSTs of the checkpoint. The flag is true for an L0 SST.
     ssts: Vec<(SsTableId, bool)>,
+    /// See `StateRead::has_disk_cache`.
+    pub(crate) disk_cache: bool,
 }
 
 impl Base {
@@ -48,6 +50,7 @@ impl Base {
             checkpoint: None,
             applied: 0,
             ssts: vec![],
+            disk_cache: false,
         }
     }
 
@@ -95,6 +98,7 @@ impl Base {
             checkpoint: Some(id),
             applied,
             ssts,
+            disk_cache: false,
         })
     }
 
@@ -367,6 +371,10 @@ impl StateRead for SharedView {
         self.bounded(Box::pin(self.base.get(key))).await
     }
 
+    fn has_disk_cache(&self) -> bool {
+        self.base.disk_cache
+    }
+
     async fn scan_range(
         &self,
         range: Range<Vec<u8>>,
@@ -582,6 +590,14 @@ impl StateRead for StateView {
             Self::Shared(view) => view.get(key).await,
             #[cfg(test)]
             Self::Memory(view) => view.get(key).await,
+        }
+    }
+
+    fn has_disk_cache(&self) -> bool {
+        match self {
+            Self::Shared(view) => view.has_disk_cache(),
+            #[cfg(test)]
+            Self::Memory(_) => false,
         }
     }
 
@@ -999,6 +1015,53 @@ mod tests {
         faults.set(0);
         db.close().await.unwrap();
     }
+
+    /// Watchers that catch up from one revision read the same journal rows. With a disk cache only
+    /// the first scan needs the store. Without one, the scan leaves the memory to the requests.
+    #[tokio::test]
+    async fn a_disk_cache_keeps_the_rows_of_a_watch_catch_up() {
+        use crate::object::faults::{FaultStore, FAIL_SST_GET};
+        let faults = Arc::new(FaultStore::new(Arc::new(
+            slatedb::object_store::memory::InMemory::new(),
+        )));
+        let store: Arc<dyn slatedb::object_store::ObjectStore> = faults.clone();
+        let db = Db::builder("state", store.clone())
+            .with_settings(super::super::slatedb_settings())
+            .build()
+            .await
+            .unwrap();
+        let mut rows = crate::WriteBatch::new();
+        for revision in 1..=300 {
+            rows.put(crate::watch::key(revision), vec![]);
+        }
+        rows.put(super::super::APPLIED, 3_u64.to_be_bytes());
+        db.write_with_options(rows.to_storage(), &WriteOptions { seqnum: 3 })
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        let id = db
+            .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
+            .await
+            .unwrap()
+            .id;
+        for disk_cache in [false, true] {
+            let cache = crate::state::StateCache::default().build();
+            let metrics = Arc::new(slatedb_common::metrics::NoopMetricsRecorder);
+            let mut base = Base::open(store.clone(), "state", id, Some(cache), metrics)
+                .await
+                .unwrap();
+            base.disk_cache = disk_cache;
+            let view = SharedView::new(Arc::new(base), [].into(), 3);
+            let first = crate::watch::scan(&view, 1, 300, 1000).await.unwrap();
+            assert_eq!((first.0.len(), first.1), (300, 300));
+            faults.set(FAIL_SST_GET);
+            let again = crate::watch::scan(&view, 1, 300, 1000).await;
+            faults.set(0);
+            assert_eq!(again.is_ok_and(|again| again.0.len() == 300), disk_cache);
+        }
+        db.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn memory_scans_follow_the_range_prefix_and_order() {
         let mut view = MemoryView::default();

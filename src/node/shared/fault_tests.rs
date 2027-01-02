@@ -1073,7 +1073,7 @@ async fn jobs(leader: &Leader) -> usize {
     compactions.map_or(0, |compactions| compactions.recent_compactions().count())
 }
 
-/// SlateDB 0.18.1 reports a refused ID time as an `Invalid` error. It is a clock condition. The
+/// SlateDB reports a refused ID time as an `Invalid` error. It is a clock condition. The
 /// writer opens again at once a few times with no fault, and then counts a clock fault.
 #[test]
 fn an_id_time_refusal_opens_the_writer_again_a_few_times() {

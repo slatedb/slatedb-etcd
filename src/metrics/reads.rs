@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use prometheus::{
     exponential_buckets, Histogram, HistogramOpts, IntCounter, IntCounterVec, Opts, Registry,
 };
-use slatedb::db_cache::{CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache};
+use slatedb::db_cache::{
+    CacheFetch, CacheKind, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache,
+};
 
 /// Hit and miss counters of one entry kind.
 pub(crate) struct Lookups {
@@ -105,42 +107,25 @@ pub(crate) static READS: LazyLock<ReadMeters> =
 /// This wrapper sees the lookups of the writer and of every shared-mode base.
 pub(crate) struct Counted(pub Arc<dyn DbCache>);
 
-fn counted(
-    lookups: &Lookups,
-    result: Result<Option<CachedEntry>, slatedb::Error>,
-) -> Result<Option<CachedEntry>, slatedb::Error> {
-    if let Ok(entry) = &result {
-        lookups.record(entry.is_some());
+fn lookups(kind: CacheKind) -> &'static Lookups {
+    match kind {
+        CacheKind::Block => &READS.data,
+        CacheKind::Index => &READS.index,
+        CacheKind::Filter => &READS.filter,
+        CacheKind::Stats => &READS.stats,
     }
-    result
-}
-
-fn fetched(
-    lookups: &Lookups,
-    result: Result<CacheFetch, slatedb::Error>,
-) -> Result<CacheFetch, slatedb::Error> {
-    if let Ok(fetch) = &result {
-        lookups.record(fetch.lookup == CacheLookup::Hit);
-    }
-    result
 }
 
 #[async_trait]
 impl DbCache for Counted {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        counted(&READS.data, self.0.get_block(key).await)
-    }
-
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        counted(&READS.index, self.0.get_index(key).await)
-    }
-
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        counted(&READS.filter, self.0.get_filter(key).await)
-    }
-
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        counted(&READS.stats, self.0.get_stats(key).await)
+    async fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, slatedb::Error> {
+        let entry = self.0.get(kind, key).await?;
+        lookups(kind).record(entry.is_some());
+        Ok(entry)
     }
 
     async fn insert(&self, key: CachedKey, value: CachedEntry) {
@@ -167,35 +152,14 @@ impl DbCache for Counted {
         self.0.flush_to_disk().await
     }
 
-    async fn fetch_block(
+    async fn fetch(
         &self,
+        kind: CacheKind,
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, slatedb::Error> {
-        fetched(&READS.data, self.0.fetch_block(key, loader).await)
-    }
-
-    async fn fetch_index(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, slatedb::Error> {
-        fetched(&READS.index, self.0.fetch_index(key, loader).await)
-    }
-
-    async fn fetch_filter(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, slatedb::Error> {
-        fetched(&READS.filter, self.0.fetch_filter(key, loader).await)
-    }
-
-    async fn fetch_stats(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, slatedb::Error> {
-        fetched(&READS.stats, self.0.fetch_stats(key, loader).await)
+        let fetch = self.0.fetch(kind, key, loader).await?;
+        lookups(kind).record(fetch.lookup == CacheLookup::Hit);
+        Ok(fetch)
     }
 }

@@ -89,13 +89,15 @@ impl KeyIndex {
     /// Scan all current rows once.
     ///
     /// Startup time grows with this scan. It reads several SST blocks per request, and it builds
-    /// the key order in bulk from the sorted rows instead of one tree insertion per key.
+    /// the key order in bulk from the sorted rows instead of one tree insertion per key. The
+    /// blocks go to the disk cache, and the next start finds them there.
     pub(crate) async fn load(db: &impl StateRead) -> Result<Self> {
         let started = std::time::Instant::now();
         let mut index = Self::default();
         let options = slatedb::config::ScanOptions {
             read_ahead_bytes: 1024 * 1024,
             max_fetch_tasks: 4,
+            cache_blocks: db.has_disk_cache(),
             ..Default::default()
         };
         let mut scan = db.scan_under(CURRENT, &options).await?;
